@@ -439,7 +439,12 @@ impl Parameter {
 
     /// Set lower and upper bounds, clamping `value` inside `[min, max]`.
     pub fn bounds(&mut self, min: f64, max: f64) -> Result<&mut Self> {
-        if min.is_nan() || max.is_nan() || min > max {
+        if min.is_nan()
+            || max.is_nan()
+            || min > max
+            || min == f64::INFINITY
+            || max == f64::NEG_INFINITY
+        {
             return Err(FitError::InvalidBounds {
                 name: self.name.clone(),
                 min,
@@ -602,7 +607,12 @@ pub(crate) enum BoundTransform {
 
 impl BoundTransform {
     pub(crate) fn from_bounds(name: &str, min: f64, max: f64) -> Result<Self> {
-        if min.is_nan() || max.is_nan() || min > max {
+        if min.is_nan()
+            || max.is_nan()
+            || min > max
+            || min == f64::INFINITY
+            || max == f64::NEG_INFINITY
+        {
             return Err(FitError::InvalidBounds {
                 name: name.to_owned(),
                 min,
@@ -1184,5 +1194,26 @@ mod tests {
         params.tie("b", Tie::alias("a")).unwrap();
         let err = ParamMapping::compile(&params.names(), &params).unwrap_err();
         assert!(matches!(err, FitError::CyclicTie(_)));
+    }
+
+    #[test]
+    fn bounds_reject_degenerate_infinities() {
+        let mut p = Parameter::new("x", 0.0);
+        assert!(matches!(
+            p.bounds(f64::INFINITY, f64::INFINITY),
+            Err(FitError::InvalidBounds { .. })
+        ));
+        assert!(matches!(
+            p.bounds(f64::NEG_INFINITY, f64::NEG_INFINITY),
+            Err(FitError::InvalidBounds { .. })
+        ));
+        assert!(matches!(
+            BoundTransform::from_bounds("x", f64::INFINITY, f64::INFINITY),
+            Err(FitError::InvalidBounds { .. })
+        ));
+        assert!(matches!(
+            BoundTransform::from_bounds("x", f64::NEG_INFINITY, f64::NEG_INFINITY),
+            Err(FitError::InvalidBounds { .. })
+        ));
     }
 }

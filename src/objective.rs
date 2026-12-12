@@ -154,7 +154,8 @@ impl Loss {
             Self::SoftL1(c) => {
                 let c2 = c * c;
                 let t = (1.0 + s / c2).sqrt();
-                (2.0 * c2 * (t - 1.0), 1.0 / t)
+                // 2*c^2*(sqrt(1 + s/c^2) - 1) = 2*s / (sqrt(1 + s/c^2) + 1) avoids cancellation
+                (2.0 * s / (t + 1.0), 1.0 / t)
             }
             Self::Huber(c) => {
                 let c2 = c * c;
@@ -167,8 +168,8 @@ impl Loss {
             }
             Self::Cauchy(c) => {
                 let c2 = c * c;
-                let denom = 1.0 + s / c2;
-                (c2 * denom.ln(), 1.0 / denom)
+                let z = s / c2;
+                (c2 * z.ln_1p(), 1.0 / (1.0 + z))
             }
             Self::Arctan(c) => {
                 let c2 = c * c;

@@ -42,20 +42,40 @@ pub trait Scalar:
 
     /// Exponential function $e^x$.
     fn exp(self) -> Self;
+    /// Exponential minus one $e^x - 1$ (accurate near $x = 0$).
+    fn exp_m1(self) -> Self;
     /// Natural logarithm $\ln(x)$.
     fn ln(self) -> Self;
+    /// Natural logarithm of $1 + x$ (accurate near $x = 0$).
+    fn ln_1p(self) -> Self;
     /// Square root $\sqrt{x}$.
     fn sqrt(self) -> Self;
     /// Sine $\sin(x)$.
     fn sin(self) -> Self;
     /// Cosine $\cos(x)$.
     fn cos(self) -> Self;
+    /// Tangent $\tan(x)$.
+    fn tan(self) -> Self;
+    /// Hyperbolic sine $\sinh(x)$.
+    fn sinh(self) -> Self;
+    /// Hyperbolic cosine $\cosh(x)$.
+    fn cosh(self) -> Self;
+    /// Hyperbolic tangent $\tanh(x)$.
+    fn tanh(self) -> Self;
+    /// Inverse sine $\arcsin(x)$.
+    fn asin(self) -> Self;
+    /// Inverse cosine $\arccos(x)$.
+    fn acos(self) -> Self;
+    /// Inverse tangent $\arctan(x)$.
+    fn atan(self) -> Self;
     /// Absolute value $|x|$.
     fn abs(self) -> Self;
     /// Integer power $x^n$.
     fn powi(self, n: i32) -> Self;
-    /// Real power $x^p$.
+    /// Real constant power $x^p$.
     fn powf(self, p: f64) -> Self;
+    /// Variable power $x^y$ where both base and exponent may be differentiable.
+    fn pow(self, exp: Self) -> Self;
     /// Gauss error function $\operatorname{erf}(x)$.
     fn erf(self) -> Self;
     /// Complementary error function $\operatorname{erfc}(x) = 1 - \operatorname{erf}(x)$.
@@ -84,8 +104,16 @@ impl Scalar for f64 {
         Self::exp(self)
     }
     #[inline]
+    fn exp_m1(self) -> Self {
+        Self::exp_m1(self)
+    }
+    #[inline]
     fn ln(self) -> Self {
         Self::ln(self)
+    }
+    #[inline]
+    fn ln_1p(self) -> Self {
+        Self::ln_1p(self)
     }
     #[inline]
     fn sqrt(self) -> Self {
@@ -100,6 +128,34 @@ impl Scalar for f64 {
         Self::cos(self)
     }
     #[inline]
+    fn tan(self) -> Self {
+        Self::tan(self)
+    }
+    #[inline]
+    fn sinh(self) -> Self {
+        Self::sinh(self)
+    }
+    #[inline]
+    fn cosh(self) -> Self {
+        Self::cosh(self)
+    }
+    #[inline]
+    fn tanh(self) -> Self {
+        Self::tanh(self)
+    }
+    #[inline]
+    fn asin(self) -> Self {
+        Self::asin(self)
+    }
+    #[inline]
+    fn acos(self) -> Self {
+        Self::acos(self)
+    }
+    #[inline]
+    fn atan(self) -> Self {
+        Self::atan(self)
+    }
+    #[inline]
     fn abs(self) -> Self {
         Self::abs(self)
     }
@@ -110,6 +166,10 @@ impl Scalar for f64 {
     #[inline]
     fn powf(self, p: f64) -> Self {
         Self::powf(self, p)
+    }
+    #[inline]
+    fn pow(self, exp: Self) -> Self {
+        Self::powf(self, exp)
     }
     #[inline]
     fn erf(self) -> Self {
@@ -173,7 +233,10 @@ impl Dual {
 impl PartialOrd for Dual {
     #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.re.partial_cmp(&other.re)
+        match self.re.partial_cmp(&other.re) {
+            Some(std::cmp::Ordering::Equal) => self.eps.partial_cmp(&other.eps),
+            ord => ord,
+        }
     }
 }
 
@@ -258,8 +321,16 @@ impl Scalar for Dual {
         self.chain(e, e)
     }
     #[inline]
+    fn exp_m1(self) -> Self {
+        self.chain(self.re.exp_m1(), self.re.exp())
+    }
+    #[inline]
     fn ln(self) -> Self {
         self.chain(self.re.ln(), 1.0 / self.re)
+    }
+    #[inline]
+    fn ln_1p(self) -> Self {
+        self.chain(self.re.ln_1p(), 1.0 / (1.0 + self.re))
     }
     #[inline]
     fn sqrt(self) -> Self {
@@ -275,6 +346,42 @@ impl Scalar for Dual {
     fn cos(self) -> Self {
         let (s, c) = self.re.sin_cos();
         self.chain(c, -s)
+    }
+    #[inline]
+    fn tan(self) -> Self {
+        let t = self.re.tan();
+        self.chain(t, t.mul_add(t, 1.0))
+    }
+    #[inline]
+    fn sinh(self) -> Self {
+        self.chain(self.re.sinh(), self.re.cosh())
+    }
+    #[inline]
+    fn cosh(self) -> Self {
+        self.chain(self.re.cosh(), self.re.sinh())
+    }
+    #[inline]
+    fn tanh(self) -> Self {
+        let t = self.re.tanh();
+        self.chain(t, (-t).mul_add(t, 1.0))
+    }
+    #[inline]
+    fn asin(self) -> Self {
+        self.chain(
+            self.re.asin(),
+            1.0 / (-self.re).mul_add(self.re, 1.0).sqrt(),
+        )
+    }
+    #[inline]
+    fn acos(self) -> Self {
+        self.chain(
+            self.re.acos(),
+            -1.0 / (-self.re).mul_add(self.re, 1.0).sqrt(),
+        )
+    }
+    #[inline]
+    fn atan(self) -> Self {
+        self.chain(self.re.atan(), 1.0 / self.re.mul_add(self.re, 1.0))
     }
     #[inline]
     fn abs(self) -> Self {
@@ -300,6 +407,13 @@ impl Scalar for Dual {
             return Self::constant(1.0);
         }
         self.chain(self.re.powf(p), p * self.re.powf(p - 1.0))
+    }
+    #[inline]
+    fn pow(self, exp: Self) -> Self {
+        if exp.eps == 0.0 {
+            return self.powf(exp.re);
+        }
+        (exp * self.ln()).exp()
     }
     #[inline]
     fn erf(self) -> Self {
@@ -363,7 +477,13 @@ impl Jet2 {
 impl PartialOrd for Jet2 {
     #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.val.partial_cmp(&other.val)
+        match self.val.partial_cmp(&other.val) {
+            Some(std::cmp::Ordering::Equal) => match self.d1.partial_cmp(&other.d1) {
+                Some(std::cmp::Ordering::Equal) => self.d2.partial_cmp(&other.d2),
+                ord => ord,
+            },
+            ord => ord,
+        }
     }
 }
 
@@ -454,9 +574,19 @@ impl Scalar for Jet2 {
         self.chain(e, e, e)
     }
     #[inline]
+    fn exp_m1(self) -> Self {
+        let e = self.val.exp();
+        self.chain(self.val.exp_m1(), e, e)
+    }
+    #[inline]
     fn ln(self) -> Self {
         let inv = 1.0 / self.val;
         self.chain(self.val.ln(), inv, -inv * inv)
+    }
+    #[inline]
+    fn ln_1p(self) -> Self {
+        let inv = 1.0 / (1.0 + self.val);
+        self.chain(self.val.ln_1p(), inv, -inv * inv)
     }
     #[inline]
     fn sqrt(self) -> Self {
@@ -473,6 +603,48 @@ impl Scalar for Jet2 {
     fn cos(self) -> Self {
         let (s, c) = self.val.sin_cos();
         self.chain(c, -s, -c)
+    }
+    #[inline]
+    fn tan(self) -> Self {
+        let t = self.val.tan();
+        let sec2 = t.mul_add(t, 1.0);
+        self.chain(t, sec2, 2.0 * t * sec2)
+    }
+    #[inline]
+    fn sinh(self) -> Self {
+        let s = self.val.sinh();
+        let c = self.val.cosh();
+        self.chain(s, c, s)
+    }
+    #[inline]
+    fn cosh(self) -> Self {
+        let c = self.val.cosh();
+        let s = self.val.sinh();
+        self.chain(c, s, c)
+    }
+    #[inline]
+    fn tanh(self) -> Self {
+        let t = self.val.tanh();
+        let sech2 = (-t).mul_add(t, 1.0);
+        self.chain(t, sech2, -2.0 * t * sech2)
+    }
+    #[inline]
+    fn asin(self) -> Self {
+        let g1 = 1.0 / (-self.val).mul_add(self.val, 1.0).sqrt();
+        let g2 = self.val * g1 * g1 * g1;
+        self.chain(self.val.asin(), g1, g2)
+    }
+    #[inline]
+    fn acos(self) -> Self {
+        let g1 = -1.0 / (-self.val).mul_add(self.val, 1.0).sqrt();
+        let g2 = self.val * g1 * g1 * g1;
+        self.chain(self.val.acos(), g1, g2)
+    }
+    #[inline]
+    fn atan(self) -> Self {
+        let g1 = 1.0 / self.val.mul_add(self.val, 1.0);
+        let g2 = -2.0 * self.val * g1 * g1;
+        self.chain(self.val.atan(), g1, g2)
     }
     #[inline]
     fn abs(self) -> Self {
@@ -505,8 +677,19 @@ impl Scalar for Jet2 {
             return Self::constant(1.0);
         }
         let g1 = p * self.val.powf(p - 1.0);
-        let g2 = p * (p - 1.0) * self.val.powf(p - 2.0);
+        let g2 = if p == 1.0 {
+            0.0
+        } else {
+            p * (p - 1.0) * self.val.powf(p - 2.0)
+        };
         self.chain(self.val.powf(p), g1, g2)
+    }
+    #[inline]
+    fn pow(self, exp: Self) -> Self {
+        if exp.d1 == 0.0 && exp.d2 == 0.0 {
+            return self.powf(exp.val);
+        }
+        (exp * self.ln()).exp()
     }
     #[inline]
     fn erf(self) -> Self {
@@ -563,5 +746,52 @@ mod tests {
         assert_eq!(j_zero.val, 0.0);
         assert_eq!(j_zero.d1, 0.0);
         assert_eq!(j_zero.d2, 0.0);
+
+        // Jet2::powf(1.0) at val == 0.0 must not produce 0.0 * inf = NaN
+        let j_pow1 = Jet2::new(0.0, 2.0, 3.0).powf(1.0);
+        assert_eq!(j_pow1.val, 0.0);
+        assert_eq!(j_pow1.d1, 2.0);
+        assert_eq!(j_pow1.d2, 3.0);
+
+        // PartialOrd / PartialEq consistency on Dual and Jet2
+        let d_a = Dual::new(1.0, 0.0);
+        let d_b = Dual::new(1.0, 1.0);
+        assert_ne!(d_a, d_b);
+        assert!(d_a < d_b);
+        assert_eq!(d_a.partial_cmp(&d_a), Some(std::cmp::Ordering::Equal));
+        let j_a = Jet2::new(1.0, 2.0, 0.0);
+        let j_b = Jet2::new(1.0, 2.0, 1.0);
+        assert_ne!(j_a, j_b);
+        assert!(j_a < j_b);
+        assert_eq!(j_a.partial_cmp(&j_a), Some(std::cmp::Ordering::Equal));
+    }
+
+    #[test]
+    fn extended_scalar_primitives_match_central_differences() {
+        let x0 = 0.42_f64;
+        let h = 1e-5;
+        fn eval_all<S: Scalar>(x: S) -> S {
+            x.tan()
+                + x.tanh()
+                + x.sinh()
+                + x.cosh()
+                + x.asin()
+                + x.acos()
+                + x.atan()
+                + x.ln_1p()
+                + x.exp_m1()
+                + (x + S::constant(1.5)).pow(x + S::constant(0.7))
+        }
+        let d = eval_all(Dual::variable(x0));
+        let j = eval_all(Jet2::new(x0, 1.0, 0.0));
+        let fd1 = (eval_all(x0 + h) - eval_all(x0 - h)) / (2.0 * h);
+        let fd2 =
+            (eval_all(Dual::variable(x0 + h)).eps - eval_all(Dual::variable(x0 - h)).eps) / (2.0 * h);
+
+        assert!((d.re - eval_all(x0)).abs() < 1e-13);
+        assert!((d.eps - fd1).abs() / fd1.abs() < 1e-8);
+        assert!((j.val - eval_all(x0)).abs() < 1e-13);
+        assert!((j.d1 - d.eps).abs() < 1e-13);
+        assert!((j.d2 - fd2).abs() / fd2.abs() < 1e-8);
     }
 }

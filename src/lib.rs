@@ -72,10 +72,6 @@
 //! assert!((report.value(p2.sigma()).unwrap() - 2.2).abs() < 1e-6);
 //! ```
 
-#![expect(
-    clippy::cargo_common_metadata,
-    reason = "Clippy checks all workspace member manifests; sibling internal crates omit crates.io metadata"
-)]
 #![allow(clippy::multiple_crate_versions)]
 
 pub mod autodiff;
