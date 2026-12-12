@@ -25,8 +25,8 @@ Copyright (c) 2026 Malte Axner
 - Forward-mode automatic differentiation (`Dual` for exact Jacobians, `Jet2` for exact second-order geodesic acceleration) plus `DualComponent` (`dual_component!`) and finite-difference `FdComponent` (Forward, Central, Ridders)
 - Unweighted OLS fast path, weighted least squares, Triggs robust M-estimator losses (`SoftL1`, `Huber`, `Cauchy`, `Arctan`), and exact Poisson Cash deviance ($C$-statistic)
 - Seven pluggable optimization backends covering local trust-region, separable variable projection, quasi-Newton, derivative-free simplex, and global evolutionary search
-- Parallel batch fitting across datasets sharing a compiled model (`CompiledModel::fit_batch`)
-- Full post-fit inference: covariance/correlation matrices, delta-method derived quantities (`fwhm`, `area`, `centroid`), goodness-of-fit statistics ($\chi^2$, $\chi^2_\nu$, $p$-value, $R^2$, AIC/AICc/BIC), nested-model $F$-tests, prediction uncertainty bands, and 1D/2D profile-likelihood confidence regions
+- Parallel batch fitting across shared-grid (`CompiledModel::fit_batch`), heterogeneous (`CompiledModel::fit_batch_heterogeneous`), or per-dataset-parameter (`Model::fit_batch_with_params`) datasets
+- Full post-fit inference: human-readable `Display` reports, serializable `FitSummary`, covariance/correlation matrices, delta-method derived quantities (`fwhm`, `area`, `centroid`, `volume`), goodness-of-fit statistics ($\chi^2$, $\chi^2_\nu$, $p$-value, $R^2$, AIC/AICc/BIC), nested-model $F$-tests and likelihood-ratio tests (`FitReport::f_test`, `FitReport::likelihood_ratio_test`), residuals, confidence/prediction bands, and 1D/2D profile-likelihood confidence regions
 
 ### Composable Models & Compiled Tape
 Leaf components implement `Component<X>` and combine directly with standard Rust operators (`p1 + p2 + bkg`, `env * (p1 + p2)`), dynamic mutation (`model += peak`), or `Iterator::sum()`. Calling `Model::compile` flattens the expression DAG and resolves parameter bounds and tie dependencies in topological order into a `Send + Sync` `CompiledModel<X>` tape so solver inner loops perform zero heap allocations.
@@ -34,12 +34,13 @@ Leaf components implement `Component<X>` and combine directly with standard Rust
 ### Built-in Model Catalog
 | Module | Components |
 |---|---|
-| `models::gaussian` | `Gaussian`, `SplitGaussian` |
+| `models::gaussian` | `Gaussian`, `SplitGaussian`, `SkewedGaussian`, `Gaussian2D` |
 | `models::lorentzian` | `Lorentzian`, `PseudoVoigt` |
 | `models::voigt` | `Voigt` (exact Faddeeva profile) |
 | `models::bortel` | `Bortel` (low-energy exponentially modified Gaussian) |
 | `models::step` | `ErfcStep`, `LogisticStep` |
 | `models::polynomial` | `Constant`, `Linear`, `Quadratic`, `Polynomial`, `Chebyshev` |
+| `models::periodic` | `Sine`, `DampedSine` |
 | `models::physics` | `Exponential`, `BiExponential`, `PowerLaw`, `LogPolynomial`, `ResolutionCurve` |
 
 ### Optimization Backends
@@ -54,13 +55,13 @@ Leaf components implement `Component<X>` and combine directly with standard Rust
 | `DifferentialEvolution` | Least Squares, Poisson Cash | Box bounds + ties | Derivative-free + optional local polish | Multimodal landscapes / poor initial guesses |
 
 ### Statistical Inference
-Every solver returns a `FitReport<X>` containing converged parameters, marginal $1\sigma$ uncertainties, physical covariance and correlation matrices, condition number, delta-method derived quantities, goodness-of-fit diagnostics ($\text{RSS}$, $\chi^2$, $\chi^2_\nu$, $p$-value, $R^2$, $R^2_{\text{adj}}$, $\text{AIC}$, $\text{AICc}$, $\text{BIC}$), Student-$t$ / normal Wald confidence intervals, nested-model $F$-tests (`FitReport::f_test`), pointwise prediction uncertainty bands (`FitReport::eval_uncertainty_band`), and nonlinear 1D/2D profile-likelihood scans (`FitReport::profile_confidence_interval`, `FitReport::confidence_ellipse_2d`, `FitReport::profile_contour_grid_2d`).
+Every solver returns a `FitReport<X>` (with `Display` formatting and a serializable `FitSummary` via `FitReport::summary`) containing converged parameters, marginal $1\sigma$ uncertainties, physical covariance and correlation matrices, condition number, delta-method derived quantities, goodness-of-fit diagnostics ($\text{RSS}$, $\chi^2$, $\chi^2_\nu$, $p$-value, $R^2$, $R^2_{\text{adj}}$, $\text{AIC}$, $\text{AICc}$, $\text{BIC}$), Student-$t$ / normal Wald confidence intervals, nested-model $F$-tests (`FitReport::f_test`) and likelihood-ratio tests (`FitReport::likelihood_ratio_test`), residuals (`FitReport::residuals`, `FitReport::weighted_residuals`), pointwise confidence and prediction bands (`FitReport::eval_uncertainty_band`, `FitReport::eval_confidence_band`, `FitReport::eval_prediction_band`), and nonlinear 1D/2D profile-likelihood scans (`FitReport::profile_confidence_interval`, `FitReport::covariance_contour`, `FitReport::profile_contour_grid`).
 
 ### Cargo Features
 | Feature | Default | Description |
 |---|---|---|
-| `parallel` | Yes | Parallelizes `CompiledModel::fit_batch` and `DifferentialEvolution` via `rayon` |
-| `serde` | Yes | Enables `serde::Serialize` / `serde::Deserialize` on `Parameters`, `Tie`, `Objective`, `Weights`, `Loss`, `BatchConfig`, and report/confidence types |
+| `parallel` | Yes | Parallelizes batch fitting, `DifferentialEvolution`, and `FitReport::profile_contour_grid` via `rayon` |
+| `serde` | Yes | Enables `serde::Serialize` / `serde::Deserialize` on `Parameters`, `Tie`, `Objective`, `Weights`, `Loss`, `BatchConfig`, `FitSummary`, `DerivedValue`, `FTestResult`, `LrtResult`, `TerminationReason`, and confidence types |
 
 ## Installation
 Requires a recent [Rust toolchain](https://rustup.rs/) (edition 2024).
