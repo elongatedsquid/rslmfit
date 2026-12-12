@@ -282,13 +282,46 @@ pub(crate) fn subset_weights(weights: &Weights, indices: &[usize]) -> Result<Wei
     match weights {
         Weights::Unweighted => Ok(Weights::Unweighted),
         Weights::PoissonNeyman { floor } => Ok(Weights::PoissonNeyman { floor: *floor }),
-        Weights::Sigma(s) => Ok(Weights::Sigma(indices.iter().map(|&i| s[i]).collect())),
-        Weights::Direct(w) => Ok(Weights::Direct(indices.iter().map(|&i| w[i]).collect())),
+        Weights::Sigma(s) => {
+            let mut out = Vec::with_capacity(indices.len());
+            for &i in indices {
+                let Some(&v) = s.get(i) else {
+                    return Err(FitError::LengthMismatch {
+                        field: "sigma",
+                        expected: i + 1,
+                        got: s.len(),
+                    });
+                };
+                out.push(v);
+            }
+            Ok(Weights::Sigma(out))
+        }
+        Weights::Direct(w) => {
+            let mut out = Vec::with_capacity(indices.len());
+            for &i in indices {
+                let Some(&v) = w.get(i) else {
+                    return Err(FitError::LengthMismatch {
+                        field: "weights",
+                        expected: i + 1,
+                        got: w.len(),
+                    });
+                };
+                out.push(v);
+            }
+            Ok(Weights::Direct(out))
+        }
         Weights::Covariance(cov) => {
             let n = indices.len();
             let mut sub = DMatrix::<f64>::zeros(n, n);
             for (r, &ir) in indices.iter().enumerate() {
                 for (c, &ic) in indices.iter().enumerate() {
+                    if ir >= cov.nrows() || ic >= cov.ncols() {
+                        return Err(FitError::LengthMismatch {
+                            field: "covariance",
+                            expected: ir.max(ic) + 1,
+                            got: cov.nrows().min(cov.ncols()),
+                        });
+                    }
                     sub[(r, c)] = cov[(ir, ic)];
                 }
             }
@@ -350,7 +383,8 @@ where
         }
     };
 
-    // Pre-compile once to validate model + params and avoid redundant compilation.
+    // Validate weights and pre-compile once to catch config errors upfront.
+    drop(weights.resolve_whitening(y)?);
     let compiled = model.compile(params)?;
 
     let eval_fold = |val_indices: &Vec<usize>| -> std::result::Result<(Vec<(usize, f64)>, f64), ()> {

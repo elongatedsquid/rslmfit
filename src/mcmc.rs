@@ -1,5 +1,5 @@
 //! Affine-invariant Goodman–Weare (2010) stretch-move MCMC ensemble sampler
-//! operating directly on [`CompiledModel`] + [`Objective`] + [`Weights`] + [`Prior`]s.
+//! operating directly on [`crate::CompiledModel`] + [`Objective`] + [`Weights`] + [`Prior`]s.
 
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;

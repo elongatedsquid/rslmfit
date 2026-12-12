@@ -193,30 +193,34 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         Self::validate_confidence(config.confidence)?;
 
         let m = x.len();
+        let resolved_full = weights.resolve_whitening(y)?;
         let fitted = self.eval(x)?;
         let residuals: Vec<f64> = y.iter().zip(fitted.iter()).map(|(&yi, &fi)| yi - fi).collect();
 
-        // Determine per-point noise std for ParametricNormal.
-        let sigma_vec: Vec<f64> = if config.method == BootstrapMethod::ParametricNormal {
-            weights.resolve_sqrt_weights(y)?.map_or_else(
-                || {
-                    let s = self.reduced_chisq.unwrap_or(1.0).max(0.0).sqrt();
-                    vec![s; m]
-                },
-                |sw| {
-                    let scale = if self.scale_covar {
-                        self.reduced_chisq.unwrap_or(1.0).max(0.0).sqrt()
-                    } else {
-                        1.0
-                    };
-                    sw.iter()
-                        .map(|&s| if s > 0.0 { scale / s } else { 0.0 })
-                        .collect()
-                },
-            )
+        // Determine per-point noise std or GLS Cholesky factor for ParametricNormal.
+        let param_normal_scale = if self.scale_covar {
+            self.reduced_chisq.unwrap_or(1.0).max(0.0).sqrt()
         } else {
-            Vec::new()
+            1.0
         };
+        let (sigma_vec, gls_cholesky): (Vec<f64>, Option<DMatrix<f64>>) =
+            if config.method == BootstrapMethod::ParametricNormal {
+                match &resolved_full {
+                    ResolvedWeights::Unweighted => (
+                        vec![self.reduced_chisq.unwrap_or(1.0).max(0.0).sqrt(); m],
+                        None,
+                    ),
+                    ResolvedWeights::Diag(sw) => (
+                        sw.iter()
+                            .map(|&s| if s > 0.0 { param_normal_scale / s } else { 0.0 })
+                            .collect(),
+                        None,
+                    ),
+                    ResolvedWeights::Cholesky(l) => (Vec::new(), Some(l.clone())),
+                }
+            } else {
+                (Vec::new(), None)
+            };
 
         // Warm-start every replicate at the converged solution for speed and stability.
         let warm_compiled = self.compiled.with_initial_phi(&self.phi)?;
@@ -250,9 +254,20 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 }
                 BootstrapMethod::ParametricNormal => {
                     let mut yb = Vec::with_capacity(m);
-                    for i in 0..m {
-                        let z = rng.next_normal();
-                        yb.push(sigma_vec[i].mul_add(z, fitted[i]));
+                    if let Some(ref l) = gls_cholesky {
+                        let z: Vec<f64> = (0..m).map(|_| rng.next_normal()).collect();
+                        for i in 0..m {
+                            let mut noise = 0.0_f64;
+                            for j in 0..=i {
+                                noise = l[(i, j)].mul_add(z[j], noise);
+                            }
+                            yb.push(param_normal_scale.mul_add(noise, fitted[i]));
+                        }
+                    } else {
+                        for i in 0..m {
+                            let z = rng.next_normal();
+                            yb.push(sigma_vec[i].mul_add(z, fitted[i]));
+                        }
                     }
                     (x.to_vec(), yb, weights.clone())
                 }

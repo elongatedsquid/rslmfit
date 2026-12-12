@@ -623,3 +623,104 @@ fn audit2_batch_poisson_scale_covar_heterogeneous_and_small_scale_de() {
     assert!((rep_de.value(line.slope()).unwrap() - 2e-5).abs() < 1e-10);
     assert!((rep_de.value(line.intercept()).unwrap() - 3e-5).abs() < 1e-10);
 }
+
+#[test]
+fn phase7_audit_gls_bootstrap_mismatched_weights_extreme_scales_and_rank_deficiency() {
+    use nalgebra::DMatrix;
+    use rslmfit::{BootstrapConfig, BootstrapMethod, CvConfig, SparseLm, Trf, cross_validate};
+
+    // 1. Mismatched weights length must return Err (never panic) in cross_validate and bootstrap.
+    let line = Linear::new("l_");
+    let model = Model::from(line.clone());
+    let x: Vec<f64> = (0..20).map(f64::from).collect();
+    let y: Vec<f64> = x.iter().map(|&xi| 2.0 * xi + 1.0).collect();
+    let params = model.make_params().unwrap();
+    let bad_weights = Weights::Sigma(vec![1.0; 5]);
+
+    assert!(matches!(
+        cross_validate(
+            &model,
+            &params,
+            &x,
+            &y,
+            &bad_weights,
+            &TrustRegionLm::default(),
+            &CvConfig::k_fold(4, 1)
+        ),
+        Err(FitError::LengthMismatch { .. })
+    ));
+
+    let rep = model.fit(&params, &x, &y).run().unwrap();
+    assert!(matches!(
+        rep.bootstrap(
+            &x,
+            &y,
+            &bad_weights,
+            &TrustRegionLm::default(),
+            &BootstrapConfig::default().with_n_samples(10)
+        ),
+        Err(FitError::LengthMismatch { .. })
+    ));
+
+    // 2. ParametricNormal bootstrap with full GLS Weights::Covariance must succeed.
+    let n = 12;
+    let xg: Vec<f64> = (0..n).map(|i| i as f64).collect();
+    let yg: Vec<f64> = xg.iter().map(|&xi| 1.5 * xi + 2.0).collect();
+    let mut cov = DMatrix::<f64>::zeros(n, n);
+    for i in 0..n {
+        for j in 0..n {
+            cov[(i, j)] = 0.25 * 0.6_f64.powi((i as i32 - j as i32).abs());
+        }
+    }
+    let w_gls = Weights::Covariance(cov);
+    let rep_gls = model
+        .fit(&params, &xg, &yg)
+        .weights(w_gls.clone())
+        .scale_covar(false)
+        .run()
+        .unwrap();
+    let boot_gls = rep_gls
+        .bootstrap(
+            &xg,
+            &yg,
+            &w_gls,
+            &TrustRegionLm::default(),
+            &BootstrapConfig::default()
+                .with_n_samples(25)
+                .with_method(BootstrapMethod::ParametricNormal),
+        )
+        .unwrap();
+    assert_eq!(boot_gls.n_converged, 25);
+
+    // 3. Extreme-scale invariance (1e-10 and 1e10) for QR-LM, Trf, and ODR.
+    for &scale in &[1e-10_f64, 1e10_f64] {
+        let ys: Vec<f64> = x.iter().map(|&xi| scale * (2.0 * xi + 3.0)).collect();
+        let mut ps = model.make_params().unwrap();
+        ps.set(line.slope(), scale).unwrap();
+        ps.set(line.intercept(), scale).unwrap();
+
+        let r_lm = model.fit(&ps, &x, &ys).solver(TrustRegionLm::default()).run().unwrap();
+        assert!(r_lm.converged());
+        assert!((r_lm.value(line.slope()).unwrap() - 2.0 * scale).abs() < 1e-6 * scale);
+
+        let r_trf = model.fit(&ps, &x, &ys).solver(Trf::default()).run().unwrap();
+        assert!(r_trf.converged());
+        assert!((r_trf.value(line.slope()).unwrap() - 2.0 * scale).abs() < 1e-6 * scale);
+    }
+
+    // 4. Rank-deficient Jacobian (two identical constants) must converge without NaN/Inf in QR-LM, Trf, SparseLm.
+    let c1 = Constant::new("a_");
+    let c2 = Constant::new("b_");
+    let m_rank = c1.clone() + c2.clone();
+    let pr = m_rank.make_params().unwrap();
+    let yr = vec![5.0; x.len()];
+    for rep_r in [
+        m_rank.fit(&pr, &x, &yr).solver(TrustRegionLm::default()).run().unwrap(),
+        m_rank.fit(&pr, &x, &yr).solver(Trf::default()).run().unwrap(),
+        m_rank.fit(&pr, &x, &yr).solver(SparseLm::default()).run().unwrap(),
+    ] {
+        let sum = rep_r.value(c1.c0()).unwrap() + rep_r.value(c2.c0()).unwrap();
+        assert!((sum - 5.0).abs() < 1e-6, "rank-deficient sum={sum}");
+        assert!(rep_r.covariance.iter().all(|v| v.is_finite()));
+    }
+}

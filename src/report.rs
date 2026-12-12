@@ -776,6 +776,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         let m = x.len();
         let p = self.compiled.n_free();
         let n_total = self.compiled.n_total_params();
+        if p == 0 {
+            return Ok(DMatrix::zeros(n_total, n_total));
+        }
 
         let mut scratch = EvalScratch::new(&self.compiled, m);
         let _ = self.compiled.eval_and_jacobian(&mut scratch, x, &self.phi)?;
@@ -1277,7 +1280,7 @@ pub(crate) fn kaastra_bin_moments(mu: f64) -> (f64, f64) {
             1.0,
         );
         let cv = inv.mul_add(
-            inv.mul_add(inv.mul_add(40.0 / 3.0, 13.0 / 3.0), 2.0),
+            inv.mul_add(inv.mul_add(4.0, 4.0 / 3.0), 2.0 / 3.0),
             2.0,
         );
         (ce, cv)
@@ -1352,4 +1355,23 @@ fn anderson_darling_normal(res: &[f64]) -> f64 {
     }
     let a2 = (-nf - s / nf).max(0.0);
     a2 * (1.0 + 0.75 / nf + 2.25 / (nf * nf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::kaastra_bin_moments;
+
+    #[test]
+    fn kaastra_bin_moments_continuous_at_asymptotic_crossover() {
+        let (ce_lo, cv_lo) = kaastra_bin_moments(24.9999);
+        let (ce_hi, cv_hi) = kaastra_bin_moments(25.0001);
+        assert!(
+            (ce_lo - ce_hi).abs() < 1e-4,
+            "Kaastra C_e discontinuity at mu=25: exact={ce_lo}, asymp={ce_hi}"
+        );
+        assert!(
+            (cv_lo - cv_hi).abs() < 1e-3,
+            "Kaastra C_v discontinuity at mu=25: exact={cv_lo}, asymp={cv_hi}"
+        );
+    }
 }
