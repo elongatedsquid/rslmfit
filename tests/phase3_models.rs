@@ -366,3 +366,113 @@ fn profile_confidence_interval_brackets_best_fit_for_ols_and_poisson_cash() {
         x.len()
     );
 }
+
+#[test]
+fn periodic_skewed_gaussian_and_gaussian2d_jacobians_and_fits() {
+    use rslmfit::models::{DampedSine, Gaussian2D, Sine, SkewedGaussian};
+
+    let x: Vec<f64> = (0..60).map(|i| 0.1 * f64::from(i)).collect();
+
+    // 1. Sine + DampedSine + SkewedGaussian analytical Jacobians vs central FD
+    let s = Sine::new("s_");
+    let ds = DampedSine::new("ds_");
+    let sk = SkewedGaussian::new("sk_");
+
+    let cases: [(&dyn Component<f64>, Vec<f64>); 3] = [
+        (&s, vec![3.0, 2.1, 0.4]),
+        (&ds, vec![4.0, 0.3, 1.8, -0.5]),
+        (&sk, vec![5.0, 2.5, 0.8, 1.7]),
+    ];
+    for (comp, p) in cases {
+        let m = x.len();
+        let k = p.len();
+        let mut out = vec![0.0; m];
+        let mut jac = vec![0.0; k * m];
+        assert!(comp.eval_and_jacobian_into(&x, &p, &mut out, &mut jac));
+        let h = 1e-6;
+        let mut fp = vec![0.0; m];
+        let mut fm = vec![0.0; m];
+        for j in 0..k {
+            let mut pp = p.clone();
+            let mut pm = p.clone();
+            pp[j] += h;
+            pm[j] -= h;
+            comp.eval_into(&x, &pp, &mut fp);
+            comp.eval_into(&x, &pm, &mut fm);
+            for i in 0..m {
+                let fd = (fp[i] - fm[i]) / (2.0 * h);
+                let ex = jac[j * m + i];
+                assert!(
+                    (fd - ex).abs() < 1e-6 * ex.abs().max(1.0),
+                    "{} param {j} pt {i}: exact={ex}, fd={fd}",
+                    comp.kind_name()
+                );
+            }
+        }
+    }
+
+    // 2. End-to-end DampedSine fit
+    let y_ds: Vec<f64> = x
+        .iter()
+        .map(|&xi| 4.5 * (-0.35 * xi).exp() * (2.2 * xi + 0.4).sin())
+        .collect();
+    let m_ds = Model::from(ds.clone());
+    let mut p_ds = m_ds.make_params().unwrap();
+    m_ds.guess(&x, &y_ds, &mut p_ds);
+    p_ds.set(ds.frequency(), 2.0).unwrap();
+    let rep_ds = m_ds.fit(&p_ds, &x, &y_ds).run().unwrap();
+    assert!(rep_ds.converged());
+    assert!((rep_ds.value(ds.amplitude()).unwrap() - 4.5).abs() < 1e-6);
+    assert!((rep_ds.value(ds.decay()).unwrap() - 0.35).abs() < 1e-6);
+    assert!((rep_ds.value(ds.frequency()).unwrap() - 2.2).abs() < 1e-6);
+
+    // 3. End-to-end SkewedGaussian fit + derived area
+    let y_sk: Vec<f64> = x
+        .iter()
+        .map(|&xi| {
+            let z = (xi - 2.8) / 0.7;
+            10.0 * (-0.5 * z * z).exp() * (1.0 + rslmfit::special::erf(1.5 * z / std::f64::consts::SQRT_2))
+        })
+        .collect();
+    let m_sk = Model::from(sk.clone());
+    let mut p_sk = m_sk.make_params().unwrap();
+    m_sk.guess(&x, &y_sk, &mut p_sk);
+    let rep_sk = m_sk.fit(&p_sk, &x, &y_sk).run().unwrap();
+    assert!(rep_sk.converged());
+    assert!((rep_sk.value(sk.gamma()).unwrap() - 1.5).abs() < 1e-5);
+    let expected_area = std::f64::consts::TAU.sqrt() * 10.0 * 0.7;
+    assert!((rep_sk.derived(sk.area()).unwrap().value - expected_area).abs() < 1e-4);
+
+    // 4. Rotated Gaussian2D Jacobian + fit + derived volume
+    let g2 = Gaussian2D::new("g2_");
+    let mut pts = Vec::new();
+    let mut z_vals = Vec::new();
+    let (a0, cx0, cy0, sx0, sy0, th0) = (25.0, 1.2, -0.8, 1.5, 0.7, 0.45_f64);
+    let (st, ct) = th0.sin_cos();
+    for ix in -4..=6 {
+        for iy in -5..=4 {
+            let px = 0.7 * f64::from(ix);
+            let py = 0.7 * f64::from(iy);
+            pts.push([px, py]);
+            let dx = px - cx0;
+            let dy = py - cy0;
+            let u = dx * ct + dy * st;
+            let v = -dx * st + dy * ct;
+            z_vals.push(a0 * (-0.5 * ((u / sx0).powi(2) + (v / sy0).powi(2))).exp());
+        }
+    }
+    let m2 = Model::from(g2.clone());
+    let mut p2 = m2.make_params().unwrap();
+    m2.guess(&pts, &z_vals, &mut p2);
+    p2.set(g2.theta(), 0.2).unwrap();
+    let rep2 = m2.fit(&p2, &pts, &z_vals).run().unwrap();
+    assert!(rep2.converged());
+    assert!((rep2.value(g2.amplitude()).unwrap() - a0).abs() < 1e-5);
+    assert!((rep2.value(g2.center_x()).unwrap() - cx0).abs() < 1e-5);
+    assert!((rep2.value(g2.center_y()).unwrap() - cy0).abs() < 1e-5);
+    assert!((rep2.value(g2.sigma_x()).unwrap() - sx0).abs() < 1e-5);
+    assert!((rep2.value(g2.sigma_y()).unwrap() - sy0).abs() < 1e-5);
+    assert!((rep2.value(g2.theta()).unwrap() - th0).abs() < 1e-5);
+    let expected_vol = std::f64::consts::TAU * a0 * sx0 * sy0;
+    assert!((rep2.derived(g2.volume()).unwrap().value - expected_vol).abs() < 1e-4);
+}
