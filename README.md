@@ -78,7 +78,7 @@ Add `rslmfit` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rslmfit = "0.1"
+rslmfit = "0.2"
 ```
 
 Or build and test from source:
