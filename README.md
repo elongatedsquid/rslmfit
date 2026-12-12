@@ -3,7 +3,7 @@
 
 Copyright (c) 2026 Malte Axner
 
-`rslmfit` is a free, open-source, `lmfit`-inspired nonlinear model-fitting and optimization library written in pure Rust. It combines composable algebraic model expressions (`+`, `-`, `*`, `/`, `+=`, `Iterator::sum`), a zero-allocation compiled bytecode tape evaluator, built-in forward-mode automatic differentiation (`Dual` and `Jet2`), exact Poisson Cash maximum-likelihood fitting, seven pluggable optimization backends, and full statistical inference (covariances, delta-method derived quantities, nested-model $F$-tests, and asymmetric 1D/2D profile-likelihood confidence regions).
+`rslmfit` is a free, open-source, `lmfit`-inspired general-purpose nonlinear model-fitting and optimization library written in pure Rust. It combines composable algebraic model expressions (`+`, `-`, `*`, `/`, `+=`, `Iterator::sum`), a zero-allocation compiled bytecode tape evaluator, built-in forward-mode automatic differentiation (`Dual` and `Jet2`), generalized likelihood objectives and Bayesian MAP priors, errors-in-variables Orthogonal Distance Regression (ODR), global multi-dataset Schur-complement fitting, eleven pluggable optimization backends, and full statistical inference (Huber–White sandwich covariances, Kaastra low-count Poisson GoF, influence diagnostics, model selection & cross-validation, bootstrap resampling, 1D/2D profile-likelihood regions, and Goodman–Weare MCMC).
 
 - [rslmfit - *Composable nonlinear model fitting and optimization in pure Rust*](#rslmfit---composable-nonlinear-model-fitting-and-optimization-in-pure-rust)
   - [Features](#features)
@@ -19,14 +19,16 @@ Copyright (c) 2026 Malte Axner
   - [Acknowledgements \& Affiliation](#acknowledgements--affiliation)
 
 ## Features
-- Composable algebraic `Model<X>` DAG over arbitrary domains (`f64`, `[f64; 2]`, or custom coordinate types via `MapDomain`)
+- Composable algebraic `Model<X>` DAG over arbitrary domains (`f64`, `[f64; 2]`, or custom coordinate types via `MapDomain`), plus coupled vector/complex responses (`MultiOutputModel<X, D>`, `ComplexModel<X>`)
 - Zero-allocation compiled post-order bytecode tape (`CompiledModel`) with reusable `EvalScratch` memory slab
-- Typed (`ParamId`, `DerivedId`) and string (`&str`) parameter addressing with smooth box bounds, fixed parameters, linear ties, and autodiff nonlinear ties (`tie_expr!`)
+- Typed (`ParamId`, `DerivedId`) and string (`&str`) parameter addressing with smooth box bounds, fixed parameters, linear ties, and autodiff nonlinear ties (`tie_expr!`), plus general nonlinear equality/inequality constraints (`Constraint`, `AugmentedLagrangian`)
 - Forward-mode automatic differentiation (`Dual` for exact Jacobians, `Jet2` for exact second-order geodesic acceleration) plus `DualComponent` (`dual_component!`) and finite-difference `FdComponent` (Forward, Central, Ridders)
-- Unweighted OLS fast path, weighted least squares, Triggs robust M-estimator losses (`SoftL1`, `Huber`, `Cauchy`, `Arctan`), and exact Poisson Cash deviance ($C$-statistic)
-- Seven pluggable optimization backends covering local trust-region, separable variable projection, quasi-Newton, derivative-free simplex, and global evolutionary search
-- Parallel batch fitting across shared-grid (`CompiledModel::fit_batch`), heterogeneous (`CompiledModel::fit_batch_heterogeneous`), or per-dataset-parameter (`Model::fit_batch_with_params`) datasets
-- Full post-fit inference: human-readable `Display` reports, serializable `FitSummary`, covariance/correlation matrices, delta-method derived quantities (`fwhm`, `area`, `centroid`, `volume`), goodness-of-fit statistics ($\chi^2$, $\chi^2_\nu$, $p$-value, $R^2$, AIC/AICc/BIC), nested-model $F$-tests and likelihood-ratio tests (`FitReport::f_test`, `FitReport::likelihood_ratio_test`), residuals, confidence/prediction bands, and 1D/2D profile-likelihood confidence regions
+- Unweighted OLS fast path, weighted least squares, full-covariance Generalized Least Squares (`Weights::Covariance` Cholesky whitening), Triggs robust M-estimator losses (`SoftL1`, `Huber`, `Cauchy`, `Arctan`), and generalized likelihoods (`PoissonCash`, `StudentT`, `NegativeBinomial`, `Binomial`, `PoissonGaussianBg`, `CensoredNormal`)
+- Composable Bayesian MAP `Prior`s (`Gaussian`, `SmoothnessL2` for penalized P-splines, and `Custom`) integrated across all solvers
+- Exact Boggs–Byrd–Schnabel Orthogonal Distance Regression (`OdrBuilder`, `OdrMethod::ExactOdr`) and iterative effective-variance errors-in-variables fitting (`OdrMethod::EffectiveVariance`)
+- Global multi-dataset fitting (`GlobalFit`) with block-angular Schur-complement elimination and parallel batch fitting (`fit_batch`, `fit_batch_heterogeneous`, `fit_batch_with_params`)
+- Pluggable optimization backends: QR/SVD `TrustRegionLm` (with geodesic acceleration & optional `NL2SOL` large-residual curvature), native Coleman–Li `Trf`, `VarPro`, `PoissonFisher`, matrix-free `SparseLm`, `Lbfgs`, `LbfgsB`, `NelderMead`, `DifferentialEvolution`, `MultiStart` (Sobol / Latin Hypercube), and `BasinHopping`
+- Full post-fit inference: `Display` reports, serializable `FitSummary`, equilibrated SVD and Huber–White sandwich covariances, cross-component autodiff `eval_derived`, Kaastra (2017) low-count Poisson GoF, leverage / Cook's distance / Durbin–Watson / runs / Anderson–Darling `diagnostics`, `compare_models` (Akaike/BIC weights) & `cross_validate` ($k$-fold / LOO-CV), parallel `bootstrap`, 1D/2D profile-likelihood scans, and Goodman–Weare affine-invariant `EnsembleSampler` MCMC
 
 ### Composable Models & Compiled Tape
 Leaf components implement `Component<X>` and combine directly with standard Rust operators (`p1 + p2 + bkg`, `env * (p1 + p2)`), dynamic mutation (`model += peak`), or `Iterator::sum()`. Calling `Model::compile` flattens the expression DAG and resolves parameter bounds and tie dependencies in topological order into a `Send + Sync` `CompiledModel<X>` tape so solver inner loops perform zero heap allocations.
@@ -40,28 +42,34 @@ Leaf components implement `Component<X>` and combine directly with standard Rust
 | `models::bortel` | `Bortel` (low-energy exponentially modified Gaussian) |
 | `models::step` | `ErfcStep`, `LogisticStep` |
 | `models::polynomial` | `Constant`, `Linear`, `Quadratic`, `Polynomial`, `Chebyshev` |
+| `models::spline` | `BSpline` (arbitrary-degree Cox–de Boor B-splines & penalized P-splines) |
 | `models::periodic` | `Sine`, `DampedSine` |
 | `models::physics` | `Exponential`, `BiExponential`, `PowerLaw`, `LogPolynomial`, `ResolutionCurve` |
 
 ### Optimization Backends
 | Solver | Objectives | Bounds / Ties | Derivatives | Best Use Case |
 |---|---|---|---|---|
-| `TrustRegionLm` | Least Squares, Poisson Cash | Smooth bijection + ties | Exact / `Jet2` geodesic accel. | General-purpose default nonlinear least squares |
-| `VarPro` | Least Squares (linear loss) | Smooth bijection + ties | Exact + thin-SVD projection | Multi-peak + baseline models with linear amplitudes |
-| `PoissonFisher` | Poisson Cash ($C$-stat) | Smooth bijection + ties | Expected Fisher information | Low-count spectra (eliminates Neyman $\chi^2$ bias) |
-| `Lbfgs` | Least Squares, Poisson Cash | Smooth bijection + ties | Exact gradient | High-dimensional smooth objectives ($O(m \cdot p)$) |
-| `LbfgsB` | Least Squares, Poisson Cash | Native projected box bounds + ties | Exact gradient | Exact active-set boundary solutions (e.g. $\theta_j = 0$) |
-| `NelderMead` | Least Squares, Poisson Cash | Smooth bijection + ties | Derivative-free | Non-smooth or noisy objectives |
-| `DifferentialEvolution` | Least Squares, Poisson Cash | Box bounds + ties | Derivative-free + optional local polish | Multimodal landscapes / poor initial guesses |
+| `TrustRegionLm` | All objectives + MAP priors | Smooth bijection + ties | Direct QR/SVD + `Jet2` accel. + optional `NL2SOL` | General-purpose default nonlinear least squares & MLE |
+| `Trf` | All objectives + MAP priors | Native Coleman–Li reflective box bounds + ties | Exact Jacobian | Exact active-set boundary solutions (e.g. $\theta_j = 0$) |
+| `VarPro` | Least Squares (linear loss) + quadratic priors | Smooth bijection + ties | Exact + thin-SVD projection | Multi-peak + polynomial/`BSpline` baseline models |
+| `PoissonFisher` | Poisson Cash ($C$-stat) + priors | Smooth bijection + ties | Expected Fisher information | Low-count spectra (eliminates Neyman $\chi^2$ bias) |
+| `SparseLm` | Least Squares + quadratic priors | Smooth bijection + ties | Matrix-free CSR Jacobi-PCG | Large sparse / banded Jacobians ($p \gtrsim 200$) |
+| `Lbfgs` | All objectives + MAP priors | Smooth bijection + ties | Exact gradient | High-dimensional smooth objectives ($O(m \cdot p)$) |
+| `LbfgsB` | All objectives + MAP priors | Native projected box bounds + ties | Exact gradient | High-dimensional active-set bounded problems |
+| `NelderMead` | All objectives + MAP priors | Smooth bijection + ties | Derivative-free | Non-smooth or noisy objectives |
+| `DifferentialEvolution` | All objectives + MAP priors | Box bounds + ties | Derivative-free + local polish | Multimodal landscapes / poor initial guesses |
+| `MultiStart` | Wraps any `Solver` | Sobol / Latin Hypercube starts | Uses inner solver | Parallel global exploration of multimodal models |
+| `BasinHopping` | Wraps any `Solver` | Perturb + local polish + Metropolis | Uses inner solver | Escaping deep local minima on rugged landscapes |
+| `AugmentedLagrangian` | Wraps any `Solver` | General nonlinear `Constraint`s | Exact `Dual` constraint Jacobians | Nonlinear equality & inequality constrained fits |
 
 ### Statistical Inference
-Every solver returns a `FitReport<X>` (with `Display` formatting and a serializable `FitSummary` via `FitReport::summary`) containing converged parameters, marginal $1\sigma$ uncertainties, physical covariance and correlation matrices, condition number, delta-method derived quantities, goodness-of-fit diagnostics ($\text{RSS}$, $\chi^2$, $\chi^2_\nu$, $p$-value, $R^2$, $R^2_{\text{adj}}$, $\text{AIC}$, $\text{AICc}$, $\text{BIC}$), Student-$t$ / normal Wald confidence intervals, nested-model $F$-tests (`FitReport::f_test`) and likelihood-ratio tests (`FitReport::likelihood_ratio_test`), residuals (`FitReport::residuals`, `FitReport::weighted_residuals`), pointwise confidence and prediction bands (`FitReport::eval_uncertainty_band`, `FitReport::eval_confidence_band`, `FitReport::eval_prediction_band`), and nonlinear 1D/2D profile-likelihood scans (`FitReport::profile_confidence_interval`, `FitReport::covariance_contour`, `FitReport::profile_contour_grid`).
+Every solver returns a `FitReport<X>` (with `Display` formatting and a serializable `FitSummary` via `FitReport::summary`) containing converged parameters, marginal $1\sigma$ uncertainties, equilibrated thin-SVD covariance/correlation matrices, Huber–White sandwich covariance (`FitReport::sandwich_covariance`, `FitReport::sandwich_stderr`), condition number, delta-method derived quantities (including arbitrary cross-component expressions via `FitReport::eval_derived`), goodness-of-fit diagnostics ($\text{RSS}$, $\chi^2$, $\chi^2_\nu$, $p$-value, Kaastra 2017 low-count Poisson GoF via `FitReport::kaastra_gof`, $R^2$, $R^2_{\text{adj}}$, $\text{AIC}$, $\text{AICc}$, $\text{BIC}$), influence & residual diagnostics (`FitReport::diagnostics`: hat-matrix leverage, Studentized residuals, Cook's distance, Durbin–Watson, Wald–Wolfowitz runs test, Anderson–Darling $A^{*2}$), Student-$t$ / normal Wald CIs, nested-model $F$-tests (`FitReport::f_test`) and LRT (`FitReport::likelihood_ratio_test`), multi-model comparison (`compare_models`) and $k$-fold / LOO cross-validation (`cross_validate`), parallel bootstrap resampling (`FitReport::bootstrap`), pointwise confidence/prediction bands, 1D/2D profile-likelihood scans, and Goodman–Weare affine-invariant MCMC (`EnsembleSampler`).
 
 ### Cargo Features
 | Feature | Default | Description |
 |---|---|---|
-| `parallel` | Yes | Parallelizes batch fitting, `DifferentialEvolution`, and `FitReport::profile_contour_grid` via `rayon` |
-| `serde` | Yes | Enables `serde::Serialize` / `serde::Deserialize` on `Parameters`, `Tie`, `Objective`, `Weights`, `Loss`, `BatchConfig`, `FitSummary`, `DerivedValue`, `FTestResult`, `LrtResult`, `TerminationReason`, and confidence types |
+| `parallel` | Yes | Parallelizes batch fitting, `DifferentialEvolution`, `MultiStart`, `cross_validate`, `FitReport::bootstrap`, `EnsembleSampler`, and `FitReport::profile_contour_grid` via `rayon` |
+| `serde` | Yes | Enables `serde::Serialize` / `serde::Deserialize` on `Parameters`, `Tie`, `Objective`, `Weights`, `Loss`, `BatchConfig`, `FitSummary`, `DerivedValue`, `FTestResult`, `LrtResult`, `KaastraGof`, `FitDiagnostics`, `ModelComparison`, `CvReport`, `BootstrapResult`, `McmcChain`, `TerminationReason`, and confidence types |
 
 ## Installation
 Requires a recent [Rust toolchain](https://rustup.rs/) (edition 2024).
