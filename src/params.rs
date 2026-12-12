@@ -1099,6 +1099,24 @@ impl ParamMapping {
         }
         pinned
     }
+
+    /// Log-Jacobian determinant $\sum_k \ln |d\theta_k / d\phi_k|$ of the smooth
+    /// bound bijection at latent vector `phi` (used to maintain exact physical-space
+    /// posterior densities during latent-space MCMC sampling).
+    pub(crate) fn log_jacobian_det(&self, phi: &[f64]) -> f64 {
+        let mut acc = 0.0_f64;
+        for (free_idx, &param_idx) in self.free_to_param.iter().enumerate() {
+            if let ParamRole::Free { transform, .. } = self.roles[param_idx] {
+                let (_, d1, _) = transform.decode_jet2(phi[free_idx]);
+                let ad1 = d1.abs();
+                if ad1 <= 1e-300 {
+                    return f64::NEG_INFINITY;
+                }
+                acc += ad1.ln();
+            }
+        }
+        acc
+    }
 }
 
 fn topo_dfs(

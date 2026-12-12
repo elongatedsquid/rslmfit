@@ -3,14 +3,15 @@
 
 use std::collections::BTreeMap;
 
-use nalgebra::DMatrix;
+use nalgebra::{DMatrix, DVector};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use statrs::distribution::{ChiSquared, ContinuousCDF, FisherSnedecor, Normal, StudentsT};
 
+use crate::autodiff::Dual;
 use crate::error::{FitError, Result};
-use crate::objective::{Objective, Weights};
-use crate::params::{ParamKey, Parameters};
+use crate::objective::{Loss, Objective, ResolvedWeights, Weights};
+use crate::params::{ParamKey, Parameters, Tie};
 use crate::tape::{CompiledModel, EvalScratch};
 
 /// Reason the optimizer stopped.
@@ -77,6 +78,46 @@ pub struct LrtResult {
     pub p_value: f64,
     /// Degrees of freedom (extra free parameters in the full model).
     pub df: usize,
+}
+
+/// Kaastra (2017) exact low-count Poisson Cash-statistic goodness-of-fit test.
+///
+/// Computes the exact expected value $C_e = \sum_i C_e(\hat{\mu}_i)$ and variance
+/// $C_v = \sum_i C_v(\hat{\mu}_i)$ of the Cash statistic under the fitted Poisson
+/// rates $\hat{\mu}_i$, avoiding the $\chi^2$ breakdown when expected counts are small.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct KaastraGof {
+    /// Observed Cash deviance $C$.
+    pub c_stat: f64,
+    /// Expected Cash deviance $C_e = \sum_i C_e(\hat{\mu}_i)$ under the fitted model.
+    pub expected_c: f64,
+    /// Variance of the Cash deviance $C_v = \sum_i C_v(\hat{\mu}_i)$ under the fitted model.
+    pub variance_c: f64,
+    /// Standardized $z$-score $(C - C_e) / \sqrt{C_v}$.
+    pub z_score: f64,
+    /// Upper-tail normal-approximation goodness-of-fit $p$-value $P(Z \ge z)$.
+    pub p_value: f64,
+}
+
+/// Residual and influence diagnostics for a converged fit.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct FitDiagnostics {
+    /// Hat-matrix diagonal leverages $h_{ii} \in [0, 1]$ for each observation.
+    pub leverage: Vec<f64>,
+    /// Internally Studentized residuals $r_i / (\hat{\sigma} \sqrt{1 - h_{ii}})$.
+    pub studentized_residuals: Vec<f64>,
+    /// Cook's distance $D_i = \frac{r_i^2}{p \hat{\sigma}^2} \frac{h_{ii}}{(1 - h_{ii})^2}$ for each observation.
+    pub cooks_distance: Vec<f64>,
+    /// Durbin–Watson autocorrelation statistic ($\approx 2$ for uncorrelated residuals).
+    pub durbin_watson: f64,
+    /// Wald–Wolfowitz runs-test $z$-score on the signs of active weighted residuals.
+    pub runs_z: f64,
+    /// Two-sided Wald–Wolfowitz runs-test $p$-value.
+    pub runs_p_value: f64,
+    /// Stephens-adjusted Anderson–Darling $A^{*2}$ normality statistic on active weighted residuals.
+    pub anderson_darling: f64,
 }
 
 /// Serializable, model-independent snapshot of a [`FitReport`].
@@ -618,6 +659,451 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             df,
         })
     }
+
+    /// Evaluate an arbitrary cross-component derived quantity defined by a [`Tie`]
+    /// (typically created via [`crate::tie_expr!`]) and propagate its $1\sigma$
+    /// uncertainty via exact forward-mode [`Dual`] autodiff and the delta method:
+    /// $\sigma_g = \sqrt{\nabla_\theta g^T \Sigma_\theta \nabla_\theta g}$.
+    pub fn eval_derived(&self, expr: &Tie) -> Result<DerivedValue> {
+        let n_total = self.param_names.len();
+        let mut grad = vec![0.0_f64; n_total];
+
+        let value = match expr {
+            Tie::Alias(target) => {
+                let idx = self.param_index(target)?;
+                grad[idx] = 1.0;
+                self.params.value(target.as_str())?
+            }
+            Tie::Scale { target, factor } => {
+                let idx = self.param_index(target)?;
+                grad[idx] = *factor;
+                factor * self.params.value(target.as_str())?
+            }
+            Tie::Affine {
+                target,
+                scale,
+                offset,
+            } => {
+                let idx = self.param_index(target)?;
+                grad[idx] = *scale;
+                scale.mul_add(self.params.value(target.as_str())?, *offset)
+            }
+            Tie::LinearComb { terms, offset } => {
+                let mut v = *offset;
+                for (name, coeff) in terms {
+                    let idx = self.param_index(name)?;
+                    grad[idx] += coeff;
+                    v = coeff.mul_add(self.params.value(name.as_str())?, v);
+                }
+                v
+            }
+            Tie::Expr(nl) => {
+                let k = nl.inputs.len();
+                let mut indices = Vec::with_capacity(k);
+                let mut vals = Vec::with_capacity(k);
+                for name in &nl.inputs {
+                    indices.push(self.param_index(name)?);
+                    vals.push(self.params.value(name.as_str())?);
+                }
+                let val = nl.kernel.eval_f64(&vals);
+                if !val.is_finite() {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                let mut dual_inputs: Vec<Dual> =
+                    vals.iter().map(|&v| Dual::constant(v)).collect();
+                for j in 0..k {
+                    dual_inputs[j] = Dual::variable(vals[j]);
+                    let out = nl.kernel.eval_dual(&dual_inputs);
+                    if !out.eps.is_finite() {
+                        return Err(FitError::NonFiniteEvaluation);
+                    }
+                    grad[indices[j]] += out.eps;
+                    dual_inputs[j] = Dual::constant(vals[j]);
+                }
+                val
+            }
+        };
+
+        let mut var = 0.0_f64;
+        for i in 0..n_total {
+            if grad[i] == 0.0 {
+                continue;
+            }
+            let mut sum_j = 0.0_f64;
+            for j in 0..n_total {
+                if grad[j] != 0.0 {
+                    sum_j = self.covariance[(i, j)].mul_add(grad[j], sum_j);
+                }
+            }
+            var = grad[i].mul_add(sum_j, var);
+        }
+        Ok(DerivedValue {
+            value,
+            stderr: var.max(0.0).sqrt(),
+        })
+    }
+
+    fn param_index(&self, name: &str) -> Result<usize> {
+        self.param_names
+            .iter()
+            .position(|n| n == name)
+            .ok_or_else(|| FitError::UnknownParameter(name.to_owned()))
+    }
+
+    /// Compute the Huber–White heteroscedasticity- and misspecification-robust
+    /// sandwich covariance matrix $\Sigma_{\text{sw}} = M (H^{-1} B H^{-1}) M^T$
+    /// in physical parameter space (same ordering as [`FitReport::param_names`]).
+    ///
+    /// Uses the exact Triggs second-derivative bread
+    /// $H = \sum_i \max(0, \rho'(s_i) + 2 s_i \rho''(s_i)) \, j_i j_i^T$
+    /// and outer-product score meat
+    /// $B = \sum_i (\rho'(s_i))^2 r_i^2 \, j_i j_i^T$, where $r_i$ and $j_i$ are
+    /// weighted (or GLS-whitened) residuals and Jacobian rows.
+    pub fn sandwich_covariance(
+        &self,
+        x: &[X],
+        y: &[f64],
+        weights: &Weights,
+        loss: Loss,
+    ) -> Result<DMatrix<f64>> {
+        if x.len() != y.len() {
+            return Err(FitError::LengthMismatch {
+                field: "y",
+                expected: x.len(),
+                got: y.len(),
+            });
+        }
+        let m = x.len();
+        let p = self.compiled.n_free();
+        let n_total = self.compiled.n_total_params();
+
+        let mut scratch = EvalScratch::new(&self.compiled, m);
+        let _ = self.compiled.eval_and_jacobian(&mut scratch, x, &self.phi)?;
+        let vals = &scratch.reg_vals[..m];
+        let jac_phi = &scratch.reg_jacs[..m * p];
+
+        // Resolve whitened residuals and Jacobian rows.
+        let mut r_w = vec![0.0_f64; m];
+        let mut j_w = DMatrix::<f64>::zeros(m, p);
+        match weights.resolve_whitening(y)? {
+            ResolvedWeights::Cholesky(l) => {
+                let diff = DVector::from_iterator(
+                    m,
+                    y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi),
+                );
+                let z = l
+                    .solve_lower_triangular(&diff)
+                    .ok_or(FitError::SingularCovariance)?;
+                for i in 0..m {
+                    r_w[i] = z[i];
+                }
+                for c in 0..p {
+                    let col = DVector::from_column_slice(&jac_phi[c * m..(c + 1) * m]);
+                    let jz = l
+                        .solve_lower_triangular(&col)
+                        .ok_or(FitError::SingularCovariance)?;
+                    for i in 0..m {
+                        j_w[(i, c)] = jz[i];
+                    }
+                }
+            }
+            ResolvedWeights::Diag(sw) => {
+                for i in 0..m {
+                    let swi = sw[i];
+                    r_w[i] = swi * (y[i] - vals[i]);
+                    for c in 0..p {
+                        j_w[(i, c)] = swi * jac_phi[c * m + i];
+                    }
+                }
+            }
+            ResolvedWeights::Unweighted => {
+                for i in 0..m {
+                    r_w[i] = y[i] - vals[i];
+                    for c in 0..p {
+                        j_w[(i, c)] = jac_phi[c * m + i];
+                    }
+                }
+            }
+        }
+
+        // Assemble bread H and meat B in latent phi space.
+        let mut bread = DMatrix::<f64>::zeros(p, p);
+        let mut meat = DMatrix::<f64>::zeros(p, p);
+        for i in 0..m {
+            let ri = r_w[i];
+            let s = ri * ri;
+            let (_, d1, d2) = loss.eval_rho_d1_d2(s);
+            let h_w = 2.0f64.mul_add(s * d2, d1).max(0.0);
+            let b_w = (d1 * ri) * (d1 * ri);
+            for a in 0..p {
+                let ja = j_w[(i, a)];
+                for b in a..p {
+                    let jb = j_w[(i, b)];
+                    let prod = ja * jb;
+                    bread[(a, b)] = h_w.mul_add(prod, bread[(a, b)]);
+                    meat[(a, b)] = b_w.mul_add(prod, meat[(a, b)]);
+                }
+            }
+        }
+        for a in 0..p {
+            for b in 0..a {
+                bread[(a, b)] = bread[(b, a)];
+                meat[(a, b)] = meat[(b, a)];
+            }
+        }
+
+        // Equilibrated pseudoinverse of symmetric bread H.
+        let mut d_inv = vec![1.0_f64; p];
+        let mut h_scaled = bread.clone();
+        for j in 0..p {
+            let dj = bread[(j, j)].max(0.0).sqrt();
+            if dj > 1e-30 {
+                d_inv[j] = 1.0 / dj;
+            }
+        }
+        for a in 0..p {
+            for b in 0..p {
+                h_scaled[(a, b)] *= d_inv[a] * d_inv[b];
+            }
+        }
+        let eig = h_scaled.symmetric_eigen();
+        let max_ev = eig
+            .eigenvalues
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
+        let tol = max_ev * 1e-13;
+        let inv_ev = DVector::from_iterator(
+            p,
+            eig.eigenvalues
+                .iter()
+                .map(|&ev| if ev > tol { 1.0 / ev } else { 0.0 }),
+        );
+        let mut h_inv = &eig.eigenvectors * DMatrix::from_diagonal(&inv_ev) * eig.eigenvectors.transpose();
+        for a in 0..p {
+            for b in 0..p {
+                h_inv[(a, b)] *= d_inv[a] * d_inv[b];
+            }
+        }
+
+        let cov_phi_sw = &h_inv * &meat * &h_inv;
+
+        // Map to physical parameter space via M = d(theta)/d(phi).
+        let mut m_mat = DMatrix::<f64>::zeros(n_total, p);
+        for c in 0..p {
+            for r in 0..n_total {
+                m_mat[(r, c)] = scratch.m_jac[c * n_total + r];
+            }
+        }
+        Ok(&m_mat * &cov_phi_sw * m_mat.transpose())
+    }
+
+    /// Compute Huber–White sandwich $1\sigma$ standard errors keyed by parameter name.
+    pub fn sandwich_stderr(
+        &self,
+        x: &[X],
+        y: &[f64],
+        weights: &Weights,
+        loss: Loss,
+    ) -> Result<BTreeMap<String, f64>> {
+        let cov = self.sandwich_covariance(x, y, weights, loss)?;
+        let mut out = BTreeMap::new();
+        for (i, name) in self.param_names.iter().enumerate() {
+            out.insert(name.clone(), cov[(i, i)].max(0.0).sqrt());
+        }
+        Ok(out)
+    }
+
+    /// Kaastra (2017) exact low-count Poisson Cash-statistic goodness-of-fit test.
+    ///
+    /// Computes the exact expected value $C_e = \sum_i C_e(\hat{\mu}_i)$ and variance
+    /// $C_v = \sum_i C_v(\hat{\mu}_i)$ of the Cash statistic over all bins at the
+    /// fitted Poisson rates $\hat{\mu}_i = f(x_i; \hat{\theta})$.
+    ///
+    /// Returns [`FitError::IncompatibleObjective`] if the report was not fitted with
+    /// [`Objective::PoissonCash`].
+    pub fn kaastra_gof(&self, x: &[X]) -> Result<KaastraGof> {
+        if self.objective != Objective::PoissonCash {
+            return Err(FitError::IncompatibleObjective {
+                solver: "kaastra_gof",
+                objective: "non-PoissonCash",
+            });
+        }
+        let mu = self.eval(x)?;
+        let mut expected_c = 0.0_f64;
+        let mut variance_c = 0.0_f64;
+        for &m_i in &mu {
+            if !m_i.is_finite() || m_i <= 0.0 {
+                return Err(FitError::NonFiniteEvaluation);
+            }
+            let (ce, cv) = kaastra_bin_moments(m_i);
+            expected_c += ce;
+            variance_c += cv;
+        }
+        let c_stat = self.chisq;
+        let z_score = if variance_c > 0.0 {
+            (c_stat - expected_c) / variance_c.sqrt()
+        } else {
+            0.0
+        };
+        let p_value = Normal::new(0.0, 1.0)
+            .map(|d| d.sf(z_score).clamp(0.0, 1.0))
+            .unwrap_or(f64::NAN);
+        Ok(KaastraGof {
+            c_stat,
+            expected_c,
+            variance_c,
+            z_score,
+            p_value,
+        })
+    }
+
+    /// Compute residual and influence diagnostics (hat-matrix leverage $h_{ii}$,
+    /// Studentized residuals, Cook's distance $D_i$, Durbin–Watson statistic,
+    /// Wald–Wolfowitz runs test, and Stephens-adjusted Anderson–Darling $A^{*2}$).
+    pub fn diagnostics(
+        &self,
+        x: &[X],
+        y: &[f64],
+        weights: &Weights,
+    ) -> Result<FitDiagnostics> {
+        if x.len() != y.len() {
+            return Err(FitError::LengthMismatch {
+                field: "y",
+                expected: x.len(),
+                got: y.len(),
+            });
+        }
+        let m = x.len();
+        let p = self.compiled.n_free();
+        let mut scratch = EvalScratch::new(&self.compiled, m);
+        let _ = self.compiled.eval_and_jacobian(&mut scratch, x, &self.phi)?;
+        let vals = &scratch.reg_vals[..m];
+        let jac_phi = &scratch.reg_jacs[..m * p];
+
+        let mut r_w = vec![0.0_f64; m];
+        let mut active = vec![true; m];
+        let mut j_w = DMatrix::<f64>::zeros(m, p);
+        match weights.resolve_whitening(y)? {
+            ResolvedWeights::Cholesky(l) => {
+                let diff = DVector::from_iterator(
+                    m,
+                    y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi),
+                );
+                let z = l
+                    .solve_lower_triangular(&diff)
+                    .ok_or(FitError::SingularCovariance)?;
+                for i in 0..m {
+                    r_w[i] = z[i];
+                }
+                for c in 0..p {
+                    let col = DVector::from_column_slice(&jac_phi[c * m..(c + 1) * m]);
+                    let jz = l
+                        .solve_lower_triangular(&col)
+                        .ok_or(FitError::SingularCovariance)?;
+                    for i in 0..m {
+                        j_w[(i, c)] = jz[i];
+                    }
+                }
+            }
+            ResolvedWeights::Diag(sw) => {
+                for i in 0..m {
+                    let swi = sw[i];
+                    active[i] = swi > 0.0;
+                    r_w[i] = swi * (y[i] - vals[i]);
+                    for c in 0..p {
+                        j_w[(i, c)] = swi * jac_phi[c * m + i];
+                    }
+                }
+            }
+            ResolvedWeights::Unweighted => {
+                for i in 0..m {
+                    r_w[i] = y[i] - vals[i];
+                    for c in 0..p {
+                        j_w[(i, c)] = jac_phi[c * m + i];
+                    }
+                }
+            }
+        }
+
+        // Leverage h_ii = ||U_{i,:}||^2 from thin SVD of J_w (numerical rank-safe).
+        let mut leverage = vec![0.0_f64; m];
+        if p > 0 && m > 0 {
+            let svd = j_w.svd(true, false);
+            if let Some(u) = &svd.u {
+                let s_max = svd
+                    .singular_values
+                    .iter()
+                    .copied()
+                    .fold(0.0_f64, f64::max);
+                let tol = s_max * 1e-13;
+                let k = svd.singular_values.len();
+                for i in 0..m {
+                    let mut hii = 0.0_f64;
+                    for j in 0..k {
+                        if svd.singular_values[j] > tol {
+                            let uij = u[(i, j)];
+                            hii = uij.mul_add(uij, hii);
+                        }
+                    }
+                    leverage[i] = hii.clamp(0.0, 1.0);
+                }
+            }
+        }
+
+        let sigma2 = if self.scale_covar && self.objective == Objective::LeastSquares {
+            self.reduced_chisq.unwrap_or(1.0).max(1e-30)
+        } else {
+            1.0
+        };
+        let sigma = sigma2.sqrt();
+        let p_denom = (p.max(1)) as f64;
+
+        let mut studentized_residuals = vec![0.0_f64; m];
+        let mut cooks_distance = vec![0.0_f64; m];
+        let mut active_res = Vec::with_capacity(m);
+        for i in 0..m {
+            if !active[i] {
+                continue;
+            }
+            active_res.push(r_w[i]);
+            let one_minus_h = (1.0 - leverage[i]).max(1e-15);
+            let sr = r_w[i] / (sigma * one_minus_h.sqrt());
+            studentized_residuals[i] = sr;
+            cooks_distance[i] = (sr * sr * leverage[i]) / (p_denom * one_minus_h);
+        }
+
+        // Durbin-Watson statistic.
+        let sum_sq: f64 = active_res.iter().map(|&r| r * r).sum();
+        let durbin_watson = if active_res.len() >= 2 && sum_sq > 0.0 {
+            let num: f64 = active_res
+                .windows(2)
+                .map(|w| {
+                    let d = w[1] - w[0];
+                    d * d
+                })
+                .sum();
+            num / sum_sq
+        } else {
+            2.0
+        };
+
+        // Wald-Wolfowitz runs test on signs of non-zero active residuals.
+        let (runs_z, runs_p_value) = wald_wolfowitz_runs(&active_res);
+
+        // Stephens-adjusted Anderson-Darling normality statistic A*^2.
+        let anderson_darling = anderson_darling_normal(&active_res);
+
+        Ok(FitDiagnostics {
+            leverage,
+            studentized_residuals,
+            cooks_distance,
+            durbin_watson,
+            runs_z,
+            runs_p_value,
+            anderson_darling,
+        })
+    }
 }
 
 impl<X: Copy + Send + Sync + 'static> std::fmt::Display for FitReport<X> {
@@ -754,4 +1240,116 @@ pub(crate) fn compute_gof_p_value(
     }
     let dist = ChiSquared::new(dof as f64).ok()?;
     Some(dist.sf(chisq.max(0.0)).clamp(0.0, 1.0))
+}
+
+/// Exact expectation $C_e(\mu)$ and variance $C_v(\mu)$ of a single-bin Poisson
+/// Cash statistic $c(k; \mu) = 2(\mu - k + k \ln(k/\mu))$ (Kaastra 2017, A&A 605, A51).
+pub(crate) fn kaastra_bin_moments(mu: f64) -> (f64, f64) {
+    if mu < 25.0 {
+        let k_max = (mu + 12.0f64.mul_add(mu.sqrt(), 30.0)).ceil() as usize;
+        let ln_mu = mu.ln();
+        let mut p_k = (-mu).exp();
+        let mut e1 = 0.0_f64;
+        let mut e2 = 0.0_f64;
+        for k in 0..=k_max {
+            let kf = k as f64;
+            let c_k = if k == 0 {
+                2.0 * mu
+            } else {
+                2.0 * kf.mul_add(kf.ln() - ln_mu, mu - kf)
+            };
+            e1 = p_k.mul_add(c_k, e1);
+            e2 = p_k.mul_add(c_k * c_k, e2);
+            p_k *= mu / ((k + 1) as f64);
+            if p_k < 1e-300 && kf > mu {
+                break;
+            }
+        }
+        (e1, e1.mul_add(-e1, e2).max(0.0))
+    } else {
+        // High-count asymptotic series (Kaastra 2017 Eq. 11 & 16), accurate to < 1e-6 for mu >= 25.
+        let inv = 1.0 / mu;
+        let ce = inv.mul_add(
+            inv.mul_add(
+                inv.mul_add(inv.mul_add(9.0 / 10.0, 19.0 / 60.0), 1.0 / 6.0),
+                1.0 / 6.0,
+            ),
+            1.0,
+        );
+        let cv = inv.mul_add(
+            inv.mul_add(inv.mul_add(40.0 / 3.0, 13.0 / 3.0), 2.0),
+            2.0,
+        );
+        (ce, cv)
+    }
+}
+
+/// Two-sided Wald–Wolfowitz runs test on the signs of non-zero residuals.
+fn wald_wolfowitz_runs(res: &[f64]) -> (f64, f64) {
+    let mut n_pos = 0_usize;
+    let mut n_neg = 0_usize;
+    let mut runs = 0_usize;
+    let mut prev_pos: Option<bool> = None;
+
+    for &r in res {
+        if r == 0.0 {
+            continue;
+        }
+        let is_pos = r > 0.0;
+        if is_pos {
+            n_pos += 1;
+        } else {
+            n_neg += 1;
+        }
+        if prev_pos != Some(is_pos) {
+            runs += 1;
+            prev_pos = Some(is_pos);
+        }
+    }
+    if n_pos == 0 || n_neg == 0 {
+        return (0.0, 1.0);
+    }
+    let n1 = n_pos as f64;
+    let n2 = n_neg as f64;
+    let n = n1 + n2;
+    let mu_r = (2.0 * n1 * n2) / n + 1.0;
+    let var_r = (2.0 * n1 * n2 * (2.0 * n1).mul_add(n2, -n)) / (n * n * (n - 1.0));
+    if var_r <= 0.0 {
+        return (0.0, 1.0);
+    }
+    let z = ((runs as f64) - mu_r) / var_r.sqrt();
+    let p = Normal::new(0.0, 1.0)
+        .map(|d| (2.0 * d.sf(z.abs())).clamp(0.0, 1.0))
+        .unwrap_or(1.0);
+    (z, p)
+}
+
+/// Stephens-adjusted Anderson–Darling normality statistic $A^{*2}$ for unknown mean and variance.
+fn anderson_darling_normal(res: &[f64]) -> f64 {
+    let n = res.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let nf = n as f64;
+    let mean = res.iter().sum::<f64>() / nf;
+    let var = res.iter().map(|&r| (r - mean) * (r - mean)).sum::<f64>() / ((n - 1) as f64);
+    if var <= 1e-30 {
+        return 0.0;
+    }
+    let sd = var.sqrt();
+    let mut z: Vec<f64> = res.iter().map(|&r| (r - mean) / sd).collect();
+    z.sort_by(f64::total_cmp);
+
+    let Ok(norm) = Normal::new(0.0, 1.0) else {
+        return 0.0;
+    };
+    let mut s = 0.0_f64;
+    for i in 0..n {
+        let f_i = norm.cdf(z[i]).clamp(1e-15, 1.0 - 1e-15);
+        let f_rev = norm.cdf(z[n - 1 - i]).clamp(1e-15, 1.0 - 1e-15);
+        let coeff = (2 * i + 1) as f64;
+        s = coeff.mul_add(f_i.ln() + (1.0 - f_rev).ln(), s);
+    }
+    let a2 = (-nf - s / nf).max(0.0);
+    a2 * (1.0 + 0.75 / nf + 2.25 / (nf * nf))
 }

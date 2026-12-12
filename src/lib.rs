@@ -76,12 +76,15 @@
 
 pub mod autodiff;
 pub mod batch;
+pub mod bootstrap;
 pub mod component;
 pub mod confidence;
 pub mod constraints;
 pub mod error;
 pub mod expr;
 pub mod global;
+pub mod mcmc;
+pub mod model_selection;
 pub mod models;
 pub mod multi_output;
 pub mod objective;
@@ -96,6 +99,7 @@ pub mod tape;
 
 pub use autodiff::{Dual, Jet2, Scalar};
 pub use batch::BatchConfig;
+pub use bootstrap::{BootstrapConfig, BootstrapMethod, BootstrapParamSummary, BootstrapResult};
 pub use component::{
     AnalyticKernel, Component, DerivedSpec, DualComponent, FdComponent, FdMode, MapDomain,
     ParamLinearity, ParamSpec,
@@ -107,12 +111,19 @@ pub use constraints::{AugmentedLagrangian, Constraint};
 pub use error::{FitError, Result};
 pub use expr::{BinaryOp, Model};
 pub use global::{GlobalDataset, GlobalFit, GlobalFitReport};
+pub use mcmc::{EnsembleSampler, McmcChain, McmcConfig, McmcParamSummary};
+pub use model_selection::{
+    CvConfig, CvReport, CvStrategy, ModelComparison, compare_models, cross_validate,
+};
 pub use multi_output::{ChannelPoint, ComplexModel, MultiOutputModel};
 pub use objective::{Loss, Objective, Weights};
 pub use odr::{OdrBuilder, OdrMethod, OdrReport};
 pub use params::{DerivedId, ParamId, ParamKey, ParamMapping, Parameter, Parameters, Tie};
 pub use prior::Prior;
-pub use report::{DerivedValue, FTestResult, FitReport, FitSummary, LrtResult, TerminationReason};
+pub use report::{
+    DerivedValue, FTestResult, FitDiagnostics, FitReport, FitSummary, KaastraGof, LrtResult,
+    TerminationReason,
+};
 pub use solver::{FitBuilder, FitProblem, Solver};
 pub use solvers::{
     BasinHopping, DifferentialEvolution, Lbfgs, LbfgsB, MultiStart, NelderMead, PoissonFisher,

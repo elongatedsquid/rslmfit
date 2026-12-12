@@ -1,0 +1,661 @@
+//! Affine-invariant Goodman–Weare (2010) stretch-move MCMC ensemble sampler
+//! operating directly on [`CompiledModel`] + [`Objective`] + [`Weights`] + [`Prior`]s.
+
+use std::collections::BTreeMap;
+use std::f64::consts::TAU;
+
+use nalgebra::DMatrix;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
+use crate::bootstrap::sorted_quantile;
+use crate::error::{FitError, Result};
+use crate::objective::{Loss, Objective, ResolvedWeights, Weights};
+use crate::params::ParamKey;
+use crate::prior::{Prior, eval_priors_cost};
+use crate::report::FitReport;
+use crate::solvers::common::eval_scalar_cost_gls;
+use crate::tape::EvalScratch;
+
+/// Configuration for [`EnsembleSampler`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct McmcConfig {
+    /// Number of ensemble walkers (must be even and $\ge 2 p_{\text{free}}$).
+    /// Setting `0` chooses `max(2 * n_free + 2, 16)` automatically.
+    pub n_walkers: usize,
+    /// Total number of MCMC steps per walker (including `burn_in`).
+    pub n_steps: usize,
+    /// Number of initial steps discarded as burn-in (`burn_in < n_steps`).
+    pub burn_in: usize,
+    /// Thinning interval for retained samples (`>= 1`).
+    pub thin: usize,
+    /// Goodman–Weare stretch scale parameter $a > 1$ (default: `2.0`).
+    pub stretch_a: f64,
+    /// Initial walker ball radius in units of latent-space standard deviations (default: `1e-1`).
+    pub init_scale: f64,
+    /// Deterministic PRNG seed (default: `0xA1F1_4E10`).
+    pub seed: u64,
+}
+
+impl Default for McmcConfig {
+    fn default() -> Self {
+        Self {
+            n_walkers: 0,
+            n_steps: 1500,
+            burn_in: 400,
+            thin: 1,
+            stretch_a: 2.0,
+            init_scale: 0.1,
+            seed: 0xA1F1_4E10,
+        }
+    }
+}
+
+impl McmcConfig {
+    /// Set the number of walkers (`0` for automatic).
+    #[must_use]
+    pub const fn with_n_walkers(mut self, n_walkers: usize) -> Self {
+        self.n_walkers = n_walkers;
+        self
+    }
+
+    /// Set the total number of steps per walker.
+    #[must_use]
+    pub const fn with_n_steps(mut self, n_steps: usize) -> Self {
+        self.n_steps = n_steps;
+        self
+    }
+
+    /// Set the number of burn-in steps discarded from each walker.
+    #[must_use]
+    pub const fn with_burn_in(mut self, burn_in: usize) -> Self {
+        self.burn_in = burn_in;
+        self
+    }
+
+    /// Set the thinning interval (`>= 1`).
+    #[must_use]
+    pub const fn with_thin(mut self, thin: usize) -> Self {
+        self.thin = thin;
+        self
+    }
+
+    /// Set the Goodman–Weare stretch parameter $a > 1$.
+    #[must_use]
+    pub const fn with_stretch_a(mut self, stretch_a: f64) -> Self {
+        self.stretch_a = stretch_a;
+        self
+    }
+
+    /// Set the initial walker ball scale around the MAP/MLE estimate.
+    #[must_use]
+    pub const fn with_init_scale(mut self, init_scale: f64) -> Self {
+        self.init_scale = init_scale;
+        self
+    }
+
+    /// Set the PRNG seed.
+    #[must_use]
+    pub const fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+}
+
+/// Posterior summary and convergence diagnostics for a single parameter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct McmcParamSummary {
+    /// Posterior median (50th percentile).
+    pub median: f64,
+    /// Posterior mean.
+    pub mean: f64,
+    /// Posterior standard deviation.
+    pub std: f64,
+    /// 16th percentile (lower $1\sigma$-equivalent credible bound).
+    pub q16: f64,
+    /// 84th percentile (upper $1\sigma$-equivalent credible bound).
+    pub q84: f64,
+    /// 2.5th percentile (lower 95% credible bound).
+    pub q025: f64,
+    /// 97.5th percentile (upper 95% credible bound).
+    pub q975: f64,
+    /// Split-chain Gelman–Rubin potential scale reduction factor $\hat{R}$ ($\approx 1.0$ at convergence).
+    pub r_hat: f64,
+    /// Estimated effective sample size (ESS) across all walkers.
+    pub ess: f64,
+}
+
+/// Posterior chain produced by [`EnsembleSampler::sample`].
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct McmcChain {
+    /// Ordered parameter names matching columns of `samples`.
+    pub param_names: Vec<String>,
+    /// Flattened post-burn-in thinned physical parameter draws (`n_draws` × `n_params`).
+    pub samples: Vec<Vec<f64>>,
+    /// Log-posterior density at each retained draw.
+    pub log_prob: Vec<f64>,
+    /// Mean Metropolis–Hastings acceptance fraction across all post-init proposals.
+    pub acceptance_fraction: f64,
+    /// Number of walkers used.
+    pub n_walkers: usize,
+    /// Total steps executed per walker.
+    pub n_steps: usize,
+    /// Burn-in steps discarded per walker.
+    pub burn_in: usize,
+    /// Thinning factor applied.
+    pub thin: usize,
+    /// Per-parameter posterior summaries and convergence diagnostics.
+    pub summaries: BTreeMap<String, McmcParamSummary>,
+}
+
+impl McmcChain {
+    /// Look up the posterior summary for parameter `key`.
+    pub fn summary(&self, key: impl ParamKey) -> Result<McmcParamSummary> {
+        let name = key.as_param_name();
+        self.summaries
+            .get(name)
+            .copied()
+            .ok_or_else(|| FitError::UnknownParameter(name.to_owned()))
+    }
+
+    /// Compute an arbitrary posterior quantile $q \in [0, 1]$ for parameter `key`.
+    pub fn quantile(&self, key: impl ParamKey, q: f64) -> Result<f64> {
+        if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+            return Err(FitError::InvalidConfig(
+                "quantile must be finite and in [0, 1]",
+            ));
+        }
+        let name = key.as_param_name();
+        let col_idx = self
+            .param_names
+            .iter()
+            .position(|n| n == name)
+            .ok_or_else(|| FitError::UnknownParameter(name.to_owned()))?;
+        let mut col: Vec<f64> = self.samples.iter().map(|s| s[col_idx]).collect();
+        col.sort_by(f64::total_cmp);
+        Ok(sorted_quantile(&col, q))
+    }
+
+    /// Empirical posterior covariance matrix across all retained draws.
+    pub fn covariance(&self) -> DMatrix<f64> {
+        let n_params = self.param_names.len();
+        let n_draws = self.samples.len();
+        let mut cov = DMatrix::<f64>::zeros(n_params, n_params);
+        if n_draws < 2 {
+            return cov;
+        }
+        let nf = n_draws as f64;
+        let mut means = vec![0.0_f64; n_params];
+        for s in &self.samples {
+            for j in 0..n_params {
+                means[j] += s[j];
+            }
+        }
+        for m in &mut means {
+            *m /= nf;
+        }
+        let denom = (n_draws - 1) as f64;
+        for a in 0..n_params {
+            for b in a..n_params {
+                let mut acc = 0.0_f64;
+                for s in &self.samples {
+                    acc = (s[a] - means[a]).mul_add(s[b] - means[b], acc);
+                }
+                let c = acc / denom;
+                cov[(a, b)] = c;
+                cov[(b, a)] = c;
+            }
+        }
+        cov
+    }
+}
+
+/// Goodman–Weare (2010) affine-invariant stretch-move MCMC ensemble sampler.
+///
+/// Samples the exact physical-space posterior by applying the smooth bound-bijection
+/// log-Jacobian correction $\sum_k \ln |d\theta_k / d\phi_k|$ in latent space,
+/// eliminating hard-wall rejections while honoring all box bounds and nonlinear ties.
+#[derive(Debug, Clone, Default)]
+pub struct EnsembleSampler {
+    /// Sampler configuration.
+    pub config: McmcConfig,
+}
+
+impl EnsembleSampler {
+    /// Create a new [`EnsembleSampler`] with the given [`McmcConfig`].
+    #[must_use]
+    pub const fn new(config: McmcConfig) -> Self {
+        Self { config }
+    }
+
+    /// Run the affine-invariant ensemble sampler initialized in a small Gaussian ball
+    /// around the converged [`FitReport`].
+    ///
+    /// Red-black half-ensemble updates are parallelized across walkers via `rayon`
+    /// when the `parallel` feature is enabled.
+    pub fn sample<X: Copy + Send + Sync + 'static>(
+        &self,
+        report: &FitReport<X>,
+        x: &[X],
+        y: &[f64],
+        weights: &Weights,
+        loss: Loss,
+        priors: &[Prior],
+    ) -> Result<McmcChain> {
+        if x.len() != y.len() {
+            return Err(FitError::LengthMismatch {
+                field: "y",
+                expected: x.len(),
+                got: y.len(),
+            });
+        }
+        let cfg = self.config;
+        if cfg.n_steps == 0 || cfg.burn_in >= cfg.n_steps {
+            return Err(FitError::InvalidConfig(
+                "McmcConfig requires n_steps > 0 and burn_in < n_steps",
+            ));
+        }
+        if cfg.thin == 0 {
+            return Err(FitError::InvalidConfig("McmcConfig requires thin >= 1"));
+        }
+        if !cfg.stretch_a.is_finite() || cfg.stretch_a <= 1.0 {
+            return Err(FitError::InvalidConfig(
+                "McmcConfig requires finite stretch_a > 1.0",
+            ));
+        }
+        if !cfg.init_scale.is_finite() || cfg.init_scale <= 0.0 {
+            return Err(FitError::InvalidConfig(
+                "McmcConfig requires finite init_scale > 0.0",
+            ));
+        }
+
+        let p = report.compiled.n_free();
+        if p == 0 {
+            return Err(FitError::NoFreeParameters);
+        }
+        let n_walkers = if cfg.n_walkers == 0 {
+            (2 * p + 2).max(16)
+        } else {
+            cfg.n_walkers
+        };
+        if n_walkers < 2 * p || n_walkers % 2 != 0 {
+            return Err(FitError::InvalidConfig(
+                "n_walkers must be even and >= 2 * n_free",
+            ));
+        }
+
+        let m = x.len();
+        let resolved = weights.resolve_whitening(y)?;
+        let (sqrt_weights, cov_cholesky) = match resolved {
+            ResolvedWeights::Unweighted => (None, None),
+            ResolvedWeights::Diag(v) => (Some(v), None),
+            ResolvedWeights::Cholesky(l) => (None, Some(l)),
+        };
+        let obs_var = if report.objective == Objective::LeastSquares && report.scale_covar {
+            report.reduced_chisq.unwrap_or(1.0).max(1e-30)
+        } else {
+            1.0
+        };
+
+        let eval_log_prob = |phi: &[f64], scratch: &mut EvalScratch| -> f64 {
+            let log_jac = report.compiled.mapping().log_jacobian_det(phi);
+            if !log_jac.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            let Ok(vals) = report.compiled.eval(scratch, x, phi) else {
+                return f64::NEG_INFINITY;
+            };
+            let Ok(data_cost) = eval_scalar_cost_gls(
+                vals,
+                y,
+                sqrt_weights.as_deref(),
+                cov_cholesky.as_ref(),
+                loss,
+                &report.objective,
+            ) else {
+                return f64::NEG_INFINITY;
+            };
+            let prior_cost = if priors.is_empty() {
+                0.0
+            } else {
+                match eval_priors_cost(priors, report.compiled.mapping(), scratch) {
+                    Ok(c) => c,
+                    Err(_) => return f64::NEG_INFINITY,
+                }
+            };
+            let ll = if report.objective == Objective::LeastSquares {
+                -data_cost / obs_var
+            } else {
+                -data_cost
+            };
+            let lp = ll - prior_cost + log_jac;
+            if lp.is_finite() { lp } else { f64::NEG_INFINITY }
+        };
+
+        // Initialize walkers in a small ball around report.phi scaled by sqrt(diag(cov_phi)).
+        let mut init_rng = McmcRng::new(cfg.seed);
+        let mut walkers: Vec<Vec<f64>> = Vec::with_capacity(n_walkers);
+        let mut log_probs: Vec<f64> = Vec::with_capacity(n_walkers);
+        let mut init_scratch = EvalScratch::new(&report.compiled, m);
+
+        let phi_scales: Vec<f64> = (0..p)
+            .map(|j| {
+                let s = report.cov_phi[(j, j)].max(0.0).sqrt();
+                if s.is_finite() && s > 1e-12 {
+                    s
+                } else {
+                    report.phi[j].abs().max(1.0) * 1e-3
+                }
+            })
+            .collect();
+
+        for w in 0..n_walkers {
+            let mut phi_w = report.phi.clone();
+            let mut lp_w = f64::NEG_INFINITY;
+            for attempt in 0..32 {
+                let shrink = 0.5_f64.powi(attempt / 4);
+                for j in 0..p {
+                    let jitter = if w == 0 && attempt == 0 {
+                        0.0
+                    } else {
+                        cfg.init_scale * shrink * phi_scales[j] * init_rng.next_normal()
+                    };
+                    phi_w[j] = report.phi[j] + jitter;
+                }
+                lp_w = eval_log_prob(&phi_w, &mut init_scratch);
+                if lp_w.is_finite() {
+                    break;
+                }
+            }
+            if !lp_w.is_finite() {
+                phi_w.clone_from(&report.phi);
+                lp_w = eval_log_prob(&phi_w, &mut init_scratch);
+            }
+            walkers.push(phi_w);
+            log_probs.push(lp_w);
+        }
+
+        let half = n_walkers / 2;
+        let a = cfg.stretch_a;
+        let pf = p as f64;
+
+        // Per-walker retained physical traces for split-Rhat & ESS.
+        let n_kept_per_walker = (cfg.n_steps - cfg.burn_in).div_ceil(cfg.thin);
+        let n_total = report.param_names.len();
+        let mut walker_traces: Vec<Vec<Vec<f64>>> =
+            vec![Vec::with_capacity(n_kept_per_walker); n_walkers];
+        let mut retained_lp: Vec<f64> = Vec::with_capacity(n_kept_per_walker * n_walkers);
+
+        let mut total_proposals = 0_usize;
+        let mut total_accepted = 0_usize;
+
+        for step in 0..cfg.n_steps {
+            // Red-black two-half update: half 0 updates [0..half) using [half..n_walkers),
+            // half 1 updates [half..n_walkers) using [0..half).
+            for phase in 0..2_usize {
+                let (active_start, partner_start) = if phase == 0 {
+                    (0, half)
+                } else {
+                    (half, 0)
+                };
+                let step_seed = cfg
+                    .seed
+                    .wrapping_add(((step * 2 + phase + 1) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+
+                let propose_one = |local_i: usize| -> (Vec<f64>, f64, bool) {
+                    let wi = active_start + local_i;
+                    let mut rng = McmcRng::new(
+                        step_seed ^ ((wi as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                    );
+                    let partner = partner_start + rng.next_usize(half);
+                    let u = rng.next_f64();
+                    let z_sqrt = (a - 1.0).mul_add(u, 1.0);
+                    let z = (z_sqrt * z_sqrt) / a;
+
+                    let mut prop = vec![0.0_f64; p];
+                    for j in 0..p {
+                        let pj = walkers[partner][j];
+                        prop[j] = z.mul_add(walkers[wi][j] - pj, pj);
+                    }
+
+                    let mut scratch = EvalScratch::new(&report.compiled, m);
+                    let lp_prop = eval_log_prob(&prop, &mut scratch);
+                    let lp_curr = log_probs[wi];
+                    let log_acc = (pf - 1.0).mul_add(z.ln(), lp_prop - lp_curr);
+                    let accept = lp_prop.is_finite()
+                        && (log_acc >= 0.0 || rng.next_f64().ln() < log_acc);
+                    if accept {
+                        (prop, lp_prop, true)
+                    } else {
+                        (walkers[wi].clone(), lp_curr, false)
+                    }
+                };
+
+                #[cfg(feature = "parallel")]
+                let updates: Vec<(Vec<f64>, f64, bool)> =
+                    (0..half).into_par_iter().map(propose_one).collect();
+                #[cfg(not(feature = "parallel"))]
+                let updates: Vec<(Vec<f64>, f64, bool)> = (0..half).map(propose_one).collect();
+
+                for (local_i, (new_phi, new_lp, acc)) in updates.into_iter().enumerate() {
+                    let wi = active_start + local_i;
+                    walkers[wi] = new_phi;
+                    log_probs[wi] = new_lp;
+                    total_proposals += 1;
+                    if acc {
+                        total_accepted += 1;
+                    }
+                }
+            }
+
+            if step >= cfg.burn_in && (step - cfg.burn_in).is_multiple_of(cfg.thin) {
+                let mut theta = vec![0.0_f64; n_total];
+                let mut tie_s = vec![0.0_f64; report.compiled.mapping().max_tie_arity.max(1)];
+                for w in 0..n_walkers {
+                    report
+                        .compiled
+                        .mapping()
+                        .decode_values(&walkers[w], &mut theta, &mut tie_s);
+                    walker_traces[w].push(theta.clone());
+                    retained_lp.push(log_probs[w]);
+                }
+            }
+        }
+
+        // Flatten samples across walkers and steps.
+        let n_draws = walker_traces.iter().map(Vec::len).sum::<usize>();
+        let mut samples = Vec::with_capacity(n_draws);
+        for trace in &walker_traces {
+            for draw in trace {
+                samples.push(draw.clone());
+            }
+        }
+
+        // Compute per-parameter summaries, split-Rhat, and ESS.
+        let mut summaries = BTreeMap::new();
+        for (j, name) in report.param_names.iter().enumerate() {
+            let mut col: Vec<f64> = samples.iter().map(|s| s[j]).collect();
+            let mean = col.iter().sum::<f64>() / (col.len().max(1) as f64);
+            let var = if col.len() > 1 {
+                col.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>()
+                    / ((col.len() - 1) as f64)
+            } else {
+                0.0
+            };
+            let std = var.max(0.0).sqrt();
+            col.sort_by(f64::total_cmp);
+
+            let chains_j: Vec<Vec<f64>> = walker_traces
+                .iter()
+                .map(|tr| tr.iter().map(|d| d[j]).collect())
+                .collect();
+            let (r_hat, ess) = split_rhat_and_ess(&chains_j);
+
+            summaries.insert(
+                name.clone(),
+                McmcParamSummary {
+                    median: sorted_quantile(&col, 0.5),
+                    mean,
+                    std,
+                    q16: sorted_quantile(&col, 0.16),
+                    q84: sorted_quantile(&col, 0.84),
+                    q025: sorted_quantile(&col, 0.025),
+                    q975: sorted_quantile(&col, 0.975),
+                    r_hat,
+                    ess,
+                },
+            );
+        }
+
+        let acceptance_fraction = if total_proposals > 0 {
+            (total_accepted as f64) / (total_proposals as f64)
+        } else {
+            0.0
+        };
+
+        Ok(McmcChain {
+            param_names: report.param_names.clone(),
+            samples,
+            log_prob: retained_lp,
+            acceptance_fraction,
+            n_walkers,
+            n_steps: cfg.n_steps,
+            burn_in: cfg.burn_in,
+            thin: cfg.thin,
+            summaries,
+        })
+    }
+}
+
+/// Compute split-chain Gelman–Rubin $\hat{R}$ and Geyer initial-positive-sequence ESS.
+fn split_rhat_and_ess(chains: &[Vec<f64>]) -> (f64, f64) {
+    let n_chains = chains.len();
+    if n_chains == 0 || chains[0].len() < 4 {
+        return (1.0, (n_chains * chains.first().map_or(0, Vec::len)) as f64);
+    }
+    let half_len = chains[0].len() / 2;
+    let m = 2 * n_chains;
+    let n = half_len as f64;
+
+    let mut split: Vec<&[f64]> = Vec::with_capacity(m);
+    for c in chains {
+        split.push(&c[..half_len]);
+        split.push(&c[half_len..2 * half_len]);
+    }
+
+    let mut means = Vec::with_capacity(m);
+    let mut vars = Vec::with_capacity(m);
+    for s in &split {
+        let mu = s.iter().sum::<f64>() / n;
+        let v = s.iter().map(|&x| (x - mu) * (x - mu)).sum::<f64>() / (n - 1.0);
+        means.push(mu);
+        vars.push(v);
+    }
+
+    let grand_mean = means.iter().sum::<f64>() / (m as f64);
+    let w = vars.iter().sum::<f64>() / (m as f64);
+    let b = (n / ((m - 1) as f64))
+        * means
+            .iter()
+            .map(|&mu| (mu - grand_mean) * (mu - grand_mean))
+            .sum::<f64>();
+
+    if w <= 1e-30 {
+        return (1.0, (m * half_len) as f64);
+    }
+    let var_plus = ((n - 1.0) / n).mul_add(w, b / n);
+    let r_hat = (var_plus / w).max(1.0).sqrt();
+
+    // Estimate integrated autocorrelation time via initial positive sequence on pooled lag covariances.
+    let max_lag = (half_len / 2).min(128);
+    let mut rho_sum = 0.0_f64;
+    let mut prev_pair = f64::INFINITY;
+    let mut lag = 1_usize;
+    while lag + 1 < max_lag {
+        let r1 = pooled_autocorr(&split, &means, var_plus, w, lag);
+        let r2 = pooled_autocorr(&split, &means, var_plus, w, lag + 1);
+        let pair = r1 + r2;
+        if pair <= 0.0 {
+            break;
+        }
+        let clipped = pair.min(prev_pair);
+        rho_sum += clipped;
+        prev_pair = clipped;
+        lag += 2;
+    }
+    let tau = 2.0f64.mul_add(rho_sum, 1.0).max(1.0);
+    let ess = ((m * half_len) as f64 / tau).clamp(1.0, (m * half_len) as f64);
+    (r_hat, ess)
+}
+
+fn pooled_autocorr(
+    split: &[&[f64]],
+    means: &[f64],
+    var_plus: f64,
+    w: f64,
+    lag: usize,
+) -> f64 {
+    let m = split.len() as f64;
+    let n = split[0].len();
+    if lag >= n || var_plus <= 1e-30 {
+        return 0.0;
+    }
+    let mut cov_sum = 0.0_f64;
+    for (s, &mu) in split.iter().zip(means.iter()) {
+        let mut acc = 0.0_f64;
+        for i in 0..(n - lag) {
+            acc = (s[i] - mu).mul_add(s[i + lag] - mu, acc);
+        }
+        cov_sum += acc / (n as f64);
+    }
+    let mean_cov = cov_sum / m;
+    1.0 - (w - mean_cov) / var_plus
+}
+
+struct McmcRng {
+    state: u64,
+    spare_normal: Option<f64>,
+}
+
+impl McmcRng {
+    const fn new(seed: u64) -> Self {
+        Self {
+            state: seed,
+            spare_normal: None,
+        }
+    }
+
+    const fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        let u = ((self.next_u64() >> 11) as f64 + 0.5) * (1.0 / ((1_u64 << 53) as f64));
+        u.clamp(1e-16, 1.0 - 1e-16)
+    }
+
+    const fn next_usize(&mut self, upper: usize) -> usize {
+        (self.next_u64() as usize) % upper
+    }
+
+    fn next_normal(&mut self) -> f64 {
+        if let Some(z) = self.spare_normal.take() {
+            return z;
+        }
+        let u1 = self.next_f64();
+        let u2 = self.next_f64();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = TAU * u2;
+        self.spare_normal = Some(r * theta.sin());
+        r * theta.cos()
+    }
+}
