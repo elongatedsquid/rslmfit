@@ -78,8 +78,10 @@ pub mod autodiff;
 pub mod batch;
 pub mod component;
 pub mod confidence;
+pub mod constraints;
 pub mod error;
 pub mod expr;
+pub mod global;
 pub mod models;
 pub mod multi_output;
 pub mod objective;
@@ -100,8 +102,10 @@ pub use component::{
 pub use confidence::{
     ConfidenceContour2D, ProfileContourGrid2D, ProfileInterval, ProfileOptions,
 };
+pub use constraints::{AugmentedLagrangian, Constraint};
 pub use error::{FitError, Result};
 pub use expr::{BinaryOp, Model};
+pub use global::{GlobalDataset, GlobalFit, GlobalFitReport};
 pub use multi_output::{ChannelPoint, ComplexModel, MultiOutputModel};
 pub use objective::{Loss, Objective, Weights};
 pub use params::{DerivedId, ParamId, ParamKey, ParamMapping, Parameter, Parameters, Tie};
@@ -110,6 +114,6 @@ pub use report::{DerivedValue, FTestResult, FitReport, FitSummary, LrtResult, Te
 pub use solver::{FitBuilder, FitProblem, Solver};
 pub use solvers::{
     BasinHopping, DifferentialEvolution, Lbfgs, LbfgsB, MultiStart, NelderMead, PoissonFisher,
-    SamplingStrategy, Trf, TrustRegionLm, VarPro,
+    SamplingStrategy, SparseJacobian, SparseLm, Trf, TrustRegionLm, VarPro,
 };
 pub use tape::{CompiledModel, EvalScratch};
