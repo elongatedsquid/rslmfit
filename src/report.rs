@@ -77,6 +77,8 @@ where
     pub(crate) cov_phi: DMatrix<f64>,
     pub(crate) scale_covar: bool,
     pub(crate) objective: Objective,
+    pub(crate) n_active: usize,
+    pub(crate) objective_cost: f64,
     /// Fitted [`Parameters`] containing final values, bounds, and tie definitions.
     pub params: Parameters,
     /// Ordered parameter names corresponding to rows/columns of `covariance` and `correlation`.
@@ -130,6 +132,19 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
     #[inline]
     pub const fn converged(&self) -> bool {
         self.termination.is_converged()
+    }
+
+    /// Number of active (non-masked) data points used in the fit.
+    #[inline]
+    pub const fn n_data(&self) -> usize {
+        self.n_active
+    }
+
+    /// Minimized statistical objective value ($2 \cdot \text{cost}$: $\sum \rho(r_i^2)$ for
+    /// least squares, or Cash deviance $C$ for [`Objective::PoissonCash`]).
+    #[inline]
+    pub const fn objective_cost(&self) -> f64 {
+        self.objective_cost
     }
 
     /// Look up the best-fit value of parameter `key`.

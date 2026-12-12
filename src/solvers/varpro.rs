@@ -285,15 +285,15 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
             Ok((u_r, cost))
         };
 
+        // Initial linear projection before outer loop
+        let (mut u_r, mut cost) = project_linear(&mut phi, scratch, &mut phi_mat, &mut y_target)?;
+        nfev += 2;
+        njev += 1;
+
         for iter in 0..self.max_iter {
             niter = iter + 1;
 
-            // 1. Project linear params & get thin U_r
-            let (u_r, cost) = project_linear(&mut phi, scratch, &mut phi_mat, &mut y_target)?;
-            nfev += 2;
-            njev += 1;
-
-            // 2. Evaluate full Jacobian at (alpha, c*(alpha)) and form Kaufman projected J_vp
+            // 1. Evaluate full Jacobian at (alpha, c*(alpha)) and form Kaufman projected J_vp
             let (vals, jac) = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
             nfev += 1;
             njev += 1;
@@ -374,7 +374,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
                     phi_try[f_idx] += d_alpha[c];
                 }
 
-                let Ok((_, cost_try)) =
+                let Ok((u_r_try, cost_try)) =
                     project_linear(&mut phi_try, scratch, &mut phi_mat, &mut y_target)
                 else {
                     lambda *= nu;
@@ -382,6 +382,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
                     continue;
                 };
                 nfev += 2;
+                njev += 1;
 
                 let actual_red = cost - cost_try;
                 let mut pred_red = 0.0_f64;
@@ -395,12 +396,15 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
                 if actual_red > 0.0 && pred_red > 0.0 {
                     let rho = actual_red / pred_red;
                     phi.copy_from_slice(&phi_try);
+                    u_r = u_r_try;
+                    let prev_cost = cost;
+                    cost = cost_try;
                     let factor = (1.0 - 2.0f64.mul_add(rho, -1.0).powi(3)).max(1.0 / 3.0);
                     lambda = (lambda * factor).max(1e-15);
                     nu = 2.0;
                     accepted = true;
 
-                    let tol_scale = cost.max(1e-30);
+                    let tol_scale = prev_cost.max(1e-30);
                     if actual_red <= self.ftol * tol_scale
                         && pred_red <= self.ftol * tol_scale
                         && rho <= 2.0

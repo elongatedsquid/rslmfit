@@ -115,6 +115,11 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NelderMead {
         let mut trial2 = vec![0.0_f64; p];
         let mut niter = 0_usize;
         let mut termination = TerminationReason::MaxIterations;
+        let init_scale = simplex
+            .iter()
+            .map(|(_, f)| *f)
+            .filter(|f| f.is_finite())
+            .fold(0.0_f64, |acc, f| acc.max(f.abs()));
 
         for iter in 0..self.max_iter {
             niter = iter + 1;
@@ -124,6 +129,11 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NelderMead {
             let f_worst = simplex[p].1;
             let f_second_worst = simplex[p - 1].1;
 
+            if !f_best.is_finite() {
+                termination = TerminationReason::Stagnated;
+                break;
+            }
+
             // Check simplex diameter and function spread
             let mut max_dx = 0.0_f64;
             for v in &simplex[1..] {
@@ -131,7 +141,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NelderMead {
                     max_dx = max_dx.max((v.0[j] - simplex[0].0[j]).abs());
                 }
             }
-            if max_dx <= self.xtol && (f_worst - f_best) <= self.ftol * f_best.abs().max(1.0) {
+            let f_scale = f_best.abs().max(init_scale).max(1e-30);
+            if max_dx <= self.xtol && (f_worst - f_best) <= self.ftol * f_scale {
                 termination = TerminationReason::CostTolerance;
                 break;
             }

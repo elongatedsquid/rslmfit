@@ -343,25 +343,28 @@ fn robust_variance_scale(
     if dof == 0 {
         return 1.0;
     }
-    let m = y.len();
-    if m < 4 {
+    let mut abs_res: Vec<f64> = sqrt_weights.map_or_else(
+        || (0..y.len()).map(|i| (y[i] - vals[i]).abs()).collect(),
+        |sw| {
+            (0..y.len())
+                .filter(|&i| sw[i] > 0.0)
+                .map(|i| (sw[i] * (y[i] - vals[i])).abs())
+                .collect()
+        },
+    );
+    let n_active = abs_res.len();
+    if n_active < 4 {
         return (2.0 * robust_cost) / (dof as f64);
     }
-    let mut abs_res: Vec<f64> = (0..m)
-        .map(|i| {
-            let swi = sqrt_weights.map_or(1.0, |s| s[i]);
-            (swi * (y[i] - vals[i])).abs()
-        })
-        .collect();
     abs_res.sort_by(f64::total_cmp);
-    let med = if m % 2 == 1 {
-        abs_res[m / 2]
+    let med = if n_active % 2 == 1 {
+        abs_res[n_active / 2]
     } else {
-        0.5 * (abs_res[m / 2 - 1] + abs_res[m / 2])
+        0.5 * (abs_res[n_active / 2 - 1] + abs_res[n_active / 2])
     };
     let sigma_mad = 1.482_602_218_505_602 * med;
-    // Correct finite-sample degrees of freedom m / dof
-    let s2_mad = (sigma_mad * sigma_mad) * (m as f64) / (dof as f64);
+    // Correct finite-sample degrees of freedom n_active / dof
+    let s2_mad = (sigma_mad * sigma_mad) * (n_active as f64) / (dof as f64);
     if s2_mad > 0.0 {
         s2_mad
     } else {
@@ -411,15 +414,31 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
         }
     };
 
-    // Raw RSS, weighted chi-square (or Cash C-stat), and R^2
+    // Raw RSS, weighted chi-square (or Cash C-stat), and R^2 over active (unmasked) points
+    let mut n_active = 0_usize;
+    let mut y_sum = 0.0_f64;
+    for i in 0..m {
+        let is_active = problem.sqrt_weights.is_none_or(|s| s[i] > 0.0);
+        if is_active {
+            n_active += 1;
+            y_sum += problem.y[i];
+        }
+    }
+    let y_mean = if n_active > 0 {
+        y_sum / (n_active as f64)
+    } else {
+        0.0
+    };
     let mut rss = 0.0_f64;
     let mut chisq = 0.0_f64;
-    let y_mean = problem.y.iter().sum::<f64>() / (m as f64);
     let mut ss_tot = 0.0_f64;
     for i in 0..m {
+        let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
+        if problem.sqrt_weights.is_some() && swi <= 0.0 {
+            continue;
+        }
         let diff = problem.y[i] - vals[i];
         rss = diff.mul_add(diff, rss);
-        let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
         let wr = swi * diff;
         chisq = wr.mul_add(wr, chisq);
         let dy = problem.y[i] - y_mean;
@@ -427,7 +446,8 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
     }
 
     let primary_stat = stat_for_info.unwrap_or(chisq);
-    let dof = m.saturating_sub(p);
+    let objective_cost = stat_for_info.unwrap_or(2.0 * robust_cost);
+    let dof = n_active.saturating_sub(p);
     let reduced_chisq = if dof > 0 {
         Some(primary_stat / (dof as f64))
     } else {
@@ -560,15 +580,15 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
         }
     }
 
-    let mf = m as f64;
+    let mf = (n_active.max(1)) as f64;
     let pf = p as f64;
     let r_squared = if ss_tot > 0.0 {
         1.0 - (rss / ss_tot)
     } else {
         1.0
     };
-    let adj_r_squared = if dof > 0 && m > 1 {
-        Some(1.0 - (1.0 - r_squared) * ((m - 1) as f64) / (dof as f64))
+    let adj_r_squared = if dof > 0 && n_active > 1 {
+        Some(1.0 - (1.0 - r_squared) * ((n_active - 1) as f64) / (dof as f64))
     } else {
         None
     };
@@ -585,8 +605,8 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
             pf.mul_add(mf.ln(), primary_stat),
         ),
     };
-    let aicc = if m > p + 1 {
-        Some(aic + (2.0 * pf * (pf + 1.0)) / ((m - p - 1) as f64))
+    let aicc = if n_active > p + 1 {
+        Some(aic + (2.0 * pf * (pf + 1.0)) / ((n_active - p - 1) as f64))
     } else {
         None
     };
@@ -605,6 +625,8 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
         cov_phi,
         scale_covar: problem.scale_covar,
         objective: problem.objective,
+        n_active,
+        objective_cost,
         params,
         param_names: compiled.mapping.names.clone(),
         uncertainties,

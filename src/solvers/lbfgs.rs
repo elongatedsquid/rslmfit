@@ -556,8 +556,12 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for LbfgsB {
             let r_norm = if cost > 1e-300 { (2.0 * cost).sqrt() } else { 0.0 };
             let mut max_proj_cos = 0.0_f64;
             for j in 0..p {
-                let at_lo = lo[j].is_finite() && x[j] <= lo[j] + 1e-15 && grad[j] >= 0.0;
-                let at_hi = hi[j].is_finite() && x[j] >= hi[j] - 1e-15 && grad[j] <= 0.0;
+                let at_lo = lo[j].is_finite()
+                    && x[j] <= 1e-15f64.mul_add(lo[j].abs().max(1.0), lo[j])
+                    && grad[j] >= 0.0;
+                let at_hi = hi[j].is_finite()
+                    && x[j] >= 1e-15f64.mul_add(-hi[j].abs().max(1.0), hi[j])
+                    && grad[j] <= 0.0;
                 active[j] = at_lo || at_hi;
                 masked_grad[j] = if active[j] { 0.0 } else { grad[j] };
                 if !active[j] && cost > 1e-300 {
@@ -609,21 +613,22 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for LbfgsB {
                     x_next[j] = alpha.mul_add(dir[j], x[j]).clamp(lo[j], hi[j]);
                     lin_decrease = grad[j].mul_add(x_next[j] - x[j], lin_decrease);
                 }
-                nfev += 1;
-                if lin_decrease < 0.0
-                    && let Ok(vals_try) = raw_compiled.eval(&mut raw_scratch, problem.x, &x_next)
-                    && let Ok(c_try) = eval_scalar_cost(
-                        vals_try,
-                        problem.y,
-                        problem.sqrt_weights,
-                        problem.loss,
-                        problem.objective,
-                    )
-                    && c_try <= c1.mul_add(lin_decrease, cost)
-                {
-                    cost_next = c_try;
-                    step_accepted = true;
-                    break;
+                if lin_decrease < 0.0 {
+                    nfev += 1;
+                    if let Ok(vals_try) = raw_compiled.eval(&mut raw_scratch, problem.x, &x_next)
+                        && let Ok(c_try) = eval_scalar_cost(
+                            vals_try,
+                            problem.y,
+                            problem.sqrt_weights,
+                            problem.loss,
+                            problem.objective,
+                        )
+                        && c_try <= c1.mul_add(lin_decrease, cost)
+                    {
+                        cost_next = c_try;
+                        step_accepted = true;
+                        break;
+                    }
                 }
                 alpha *= 0.5;
                 if alpha < 1e-16 {

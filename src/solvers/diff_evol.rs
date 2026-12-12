@@ -186,6 +186,11 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
         let mut costs = eval_pop(&pop, scratch);
         let mut nfev = pop_size;
         let mut best_idx = argmin(&costs);
+        let init_cost_scale = costs
+            .iter()
+            .copied()
+            .filter(|c| c.is_finite())
+            .fold(0.0_f64, |acc, c| acc.max(c.abs()));
         let mut trials: Vec<Vec<f64>> = vec![vec![0.0; p]; pop_size];
         let mut niter = 0_usize;
         let mut termination = TerminationReason::MaxIterations;
@@ -255,7 +260,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
                     .map(|&c| (c - mean).powi(2))
                     .sum::<f64>()
                     / (finite_costs.len() as f64);
-                if var.sqrt() <= self.tol * mean.abs().max(1.0) {
+                let scale = mean.abs().max(init_cost_scale * 1e-6).max(1e-30);
+                if var.sqrt() <= self.tol * scale {
                     termination = TerminationReason::CostTolerance;
                     break;
                 }

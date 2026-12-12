@@ -216,6 +216,7 @@ impl PoissonFisher {
         // Ensure report uses PoissonCash Fisher covariance even if caller invoked PoissonFisher directly
         let mut cash_problem = problem.clone();
         cash_problem.objective = Objective::PoissonCash;
+        cash_problem.scale_covar = false;
         build_report(
             compiled,
             &cash_problem,

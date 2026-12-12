@@ -5,7 +5,9 @@
 //! avoiding per-fit heap allocations and lock contention.
 
 use crate::error::{FitError, Result};
+use crate::expr::Model;
 use crate::objective::{Loss, Objective, Weights};
+use crate::params::Parameters;
 use crate::report::FitReport;
 use crate::solver::{FitProblem, Solver};
 use crate::tape::{CompiledModel, EvalScratch};
@@ -81,9 +83,9 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
             }
             config.loss.validate()?;
             let sw = weights.resolve_sqrt_weights(y)?;
-            let scale_covar = config
-                .scale_covar
-                .unwrap_or_else(|| weights.default_scale_covar());
+            let scale_covar = config.scale_covar.unwrap_or_else(|| {
+                config.objective == Objective::LeastSquares && weights.default_scale_covar()
+            });
             let problem = FitProblem {
                 x,
                 y,
@@ -111,6 +113,114 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                 .iter()
                 .map(|ds| solve_one(&mut scratch, ds))
                 .collect()
+        }
+    }
+
+    /// Fit this compiled model to a slice of independent datasets `(x_k, y_k, weights_k)`
+    /// that may each have their own domain coordinates and length.
+    pub fn fit_batch_heterogeneous<S: Solver<X>>(
+        &self,
+        solver: &S,
+        datasets: &[(&[X], &[f64], Weights)],
+        config: &BatchConfig,
+    ) -> Vec<Result<FitReport<X>>> {
+        let max_len = datasets.iter().map(|(xk, _, _)| xk.len()).max().unwrap_or(0);
+        let solve_one = |scratch: &mut EvalScratch,
+                         (xk, yk, weights): &(&[X], &[f64], Weights)|
+         -> Result<FitReport<X>> {
+            if xk.len() != yk.len() {
+                return Err(FitError::LengthMismatch {
+                    field: "y",
+                    expected: xk.len(),
+                    got: yk.len(),
+                });
+            }
+            if yk.iter().any(|v| !v.is_finite()) {
+                return Err(FitError::NonFiniteInput("y"));
+            }
+            config.loss.validate()?;
+            let sw = weights.resolve_sqrt_weights(yk)?;
+            let scale_covar = config.scale_covar.unwrap_or_else(|| {
+                config.objective == Objective::LeastSquares && weights.default_scale_covar()
+            });
+            let problem = FitProblem {
+                x: xk,
+                y: yk,
+                sqrt_weights: sw.as_deref(),
+                loss: config.loss,
+                objective: config.objective,
+                scale_covar,
+            };
+            solver.solve(self, &problem, scratch)
+        };
+
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            datasets
+                .par_iter()
+                .map_init(|| EvalScratch::new(self, max_len), solve_one)
+                .collect()
+        }
+
+        #[cfg(not(feature = "parallel"))]
+        {
+            let mut scratch = EvalScratch::new(self, max_len);
+            datasets
+                .iter()
+                .map(|ds| solve_one(&mut scratch, ds))
+                .collect()
+        }
+    }
+}
+
+impl<X: Copy + Send + Sync + 'static> Model<X> {
+    /// Fit this model across independent datasets `(x_k, y_k, weights_k, params_k)`
+    /// where each dataset supplies its own domain coordinates and initial [`Parameters`].
+    pub fn fit_batch_with_params<S: Solver<X>>(
+        &self,
+        solver: &S,
+        datasets: &[(&[X], &[f64], Weights, &Parameters)],
+        config: &BatchConfig,
+    ) -> Vec<Result<FitReport<X>>> {
+        let solve_one = |(xk, yk, weights, params): &(&[X], &[f64], Weights, &Parameters)| -> Result<FitReport<X>> {
+            if xk.len() != yk.len() {
+                return Err(FitError::LengthMismatch {
+                    field: "y",
+                    expected: xk.len(),
+                    got: yk.len(),
+                });
+            }
+            if yk.iter().any(|v| !v.is_finite()) {
+                return Err(FitError::NonFiniteInput("y"));
+            }
+            config.loss.validate()?;
+            let compiled = self.compile(params)?;
+            let mut scratch = EvalScratch::new(&compiled, xk.len());
+            let sw = weights.resolve_sqrt_weights(yk)?;
+            let scale_covar = config.scale_covar.unwrap_or_else(|| {
+                config.objective == Objective::LeastSquares && weights.default_scale_covar()
+            });
+            let problem = FitProblem {
+                x: xk,
+                y: yk,
+                sqrt_weights: sw.as_deref(),
+                loss: config.loss,
+                objective: config.objective,
+                scale_covar,
+            };
+            solver.solve(&compiled, &problem, &mut scratch)
+        };
+
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            datasets.par_iter().map(solve_one).collect()
+        }
+
+        #[cfg(not(feature = "parallel"))]
+        {
+            datasets.iter().map(solve_one).collect()
         }
     }
 }
