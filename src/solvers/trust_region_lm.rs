@@ -16,8 +16,8 @@ use crate::report::{FitReport, TerminationReason};
 use crate::solver::{FitProblem, Solver};
 use crate::solvers::PoissonFisher;
 use crate::solvers::common::{
-    assemble_normal_equations, build_report, eval_scalar_cost, is_step_converged,
-    scaled_gradient_cos_norm,
+    assemble_normal_equations, assemble_weighted_system, build_report, eval_scalar_cost,
+    is_step_converged, scaled_gradient_cos_norm,
 };
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -40,6 +40,13 @@ pub struct TrustRegionLm {
     pub geodesic_acceleration: bool,
     /// Maximum allowed ratio $\|a\|_2 / \|v\|_2$ for geodesic acceleration.
     pub max_accel_ratio: f64,
+    /// Solve damped steps directly via thin QR on the augmented Jacobian
+    /// $\begin{bmatrix} J_w D^{-1} \\ \sqrt{\lambda} I \end{bmatrix}$ instead of forming
+    /// normal equations $J^T W J$ (avoids squaring the condition number; default `true`).
+    pub qr_step: bool,
+    /// Enable Dennis–Gay–Welsch (`NL2SOL`) secant residual-curvature augmentation
+    /// $S_k \approx \sum_i r_i \nabla^2 f_i$ for large-residual problems (default `false`).
+    pub large_residual: bool,
 }
 
 impl Default for TrustRegionLm {
@@ -53,6 +60,8 @@ impl Default for TrustRegionLm {
             max_lambda: 1e16,
             geodesic_acceleration: true,
             max_accel_ratio: 0.75,
+            qr_step: true,
+            large_residual: false,
         }
     }
 }
@@ -75,6 +84,18 @@ impl TrustRegionLm {
     /// Enable or disable Transtrum–Sethna second-order geodesic acceleration.
     pub const fn with_geodesic_acceleration(mut self, enabled: bool) -> Self {
         self.geodesic_acceleration = enabled;
+        self
+    }
+
+    /// Enable or disable direct thin-QR augmented-Jacobian step solves.
+    pub const fn with_qr_step(mut self, enabled: bool) -> Self {
+        self.qr_step = enabled;
+        self
+    }
+
+    /// Enable or disable Dennis–Gay–Welsch (`NL2SOL`) large-residual curvature augmentation.
+    pub const fn with_large_residual(mut self, enabled: bool) -> Self {
+        self.large_residual = enabled;
         self
     }
 
@@ -120,6 +141,35 @@ impl TrustRegionLm {
         let mut scaled_grad = DVector::<f64>::zeros(p);
         let mut rhs_a = DVector::<f64>::zeros(p);
 
+        // Direct QR augmented-Jacobian workspace (avoids squaring condition number)
+        let use_qr = self.qr_step && !self.large_residual;
+        let mut jw_mat = if use_qr {
+            DMatrix::<f64>::zeros(m, p)
+        } else {
+            DMatrix::<f64>::zeros(0, 0)
+        };
+        let mut rw_vec = if use_qr {
+            DVector::<f64>::zeros(m)
+        } else {
+            DVector::<f64>::zeros(0)
+        };
+        let mut aug_mat = if use_qr {
+            DMatrix::<f64>::zeros(m + p, p)
+        } else {
+            DMatrix::<f64>::zeros(0, 0)
+        };
+        let mut aug_rhs = if use_qr {
+            DVector::<f64>::zeros(m + p)
+        } else {
+            DVector::<f64>::zeros(0)
+        };
+
+        // Optional Dennis-Gay-Welsch (NL2SOL) residual-curvature matrix S_k
+        let mut s_curv = DMatrix::<f64>::zeros(p, p);
+        let mut prev_phi: Option<Vec<f64>> = None;
+        let mut prev_jac: Vec<f64> = Vec::new();
+        let mut prev_grad = DVector::<f64>::zeros(p);
+
         let mut lambda = self.initial_lambda;
         let mut nu = 2.0_f64;
         let mut niter = 0_usize;
@@ -134,26 +184,100 @@ impl TrustRegionLm {
             nfev += 1;
             njev += 1;
 
-            let cost = assemble_normal_equations(
-                vals,
-                jac,
-                problem.y,
-                problem.sqrt_weights,
-                problem.loss,
-                &mut h_mat,
-                &mut grad,
-            );
-
-            for j in 0..p {
-                let col_norm = h_mat[(j, j)].max(0.0).sqrt();
-                if iter == 0 {
-                    diag_scale[j] = if col_norm > 1e-30 { col_norm } else { 1.0 };
-                } else {
-                    diag_scale[j] = diag_scale[j].max(col_norm);
+            let (cost, g_cos) = if use_qr {
+                let c = assemble_weighted_system(
+                    vals,
+                    jac,
+                    problem.y,
+                    problem.sqrt_weights,
+                    problem.loss,
+                    &mut jw_mat,
+                    &mut rw_vec,
+                );
+                grad = jw_mat.transpose() * &rw_vec;
+                let r_norm = if c > 1e-300 { (2.0 * c).sqrt() } else { 0.0 };
+                let mut max_cos = 0.0_f64;
+                for j in 0..p {
+                    let col_norm = jw_mat.column(j).norm();
+                    if iter == 0 {
+                        diag_scale[j] = if col_norm > 1e-30 { col_norm } else { 1.0 };
+                    } else {
+                        diag_scale[j] = diag_scale[j].max(col_norm);
+                    }
+                    if c > 1e-300 && col_norm > 1e-300 {
+                        max_cos = max_cos.max(grad[j].abs() / (col_norm * r_norm));
+                    }
                 }
-            }
+                (c, max_cos)
+            } else {
+                let c = assemble_normal_equations(
+                    vals,
+                    jac,
+                    problem.y,
+                    problem.sqrt_weights,
+                    problem.loss,
+                    &mut h_mat,
+                    &mut grad,
+                );
+                if self.large_residual {
+                    if let Some(ref p_prev) = prev_phi {
+                        // DGW / NL2SOL secant update for S_k ~ sum_i r_i * Hess(f_i)
+                        let s_vec = DVector::from_iterator(
+                            p,
+                            (0..p).map(|j| phi[j] - p_prev[j]),
+                        );
+                        // y_sharp = (J_k - J_{k-1})^T W r_k = -grad_k - (-J_{k-1}^T W r_k)
+                        let mut j_prev_tr = DVector::<f64>::zeros(p);
+                        for i in 0..m {
+                            let swi = problem.sqrt_weights.map_or(1.0, |sw| sw[i]);
+                            let r = swi * (problem.y[i] - vals[i]);
+                            let (_, rho_p) = problem.loss.eval_rho_and_deriv(r * r);
+                            let wr = swi * swi * rho_p * (problem.y[i] - vals[i]);
+                            for c_idx in 0..p {
+                                j_prev_tr[c_idx] =
+                                    prev_jac[c_idx * m + i].mul_add(wr, j_prev_tr[c_idx]);
+                            }
+                        }
+                        // Note: grad = J^T W (y - f) = -nabla E; curvature of E = 0.5||y-f||^2 is H - sum r_i Hess(f_i)
+                        let y_sharp = &j_prev_tr - &grad;
+                        let y_full = &prev_grad - &grad; // nabla E_k - nabla E_{k-1}
+                        let s_dot_y_sharp = s_vec.dot(&y_sharp);
+                        let s_dot_s_s = s_vec.dot(&(&s_curv * &s_vec));
+                        if s_dot_s_s.abs() > 1e-30 && s_dot_y_sharp.is_finite() {
+                            let tau = (s_dot_y_sharp / s_dot_s_s).clamp(0.0, 1.0);
+                            s_curv *= tau;
+                        }
+                        let denom = s_vec.dot(&y_full);
+                        if denom > 1e-14 * s_vec.norm() * y_full.norm() {
+                            let v = &y_sharp - &s_curv * &s_vec;
+                            let alpha_dgw = v.dot(&s_vec) / (denom * denom);
+                            for r in 0..p {
+                                for c_idx in 0..p {
+                                    let num = y_full[r].mul_add(v[c_idx], v[r] * y_full[c_idx]);
+                                    s_curv[(r, c_idx)] +=
+                                        (alpha_dgw * y_full[r]).mul_add(-y_full[c_idx], num / denom);
+                                }
+                            }
+                        }
+                    }
+                    prev_phi = Some(phi.clone());
+                    prev_jac.clear();
+                    prev_jac.extend_from_slice(jac);
+                    prev_grad.copy_from(&grad);
+                }
 
-            let g_cos = scaled_gradient_cos_norm(grad.as_slice(), &h_mat, cost);
+                for j in 0..p {
+                    let col_norm = h_mat[(j, j)].max(0.0).sqrt();
+                    if iter == 0 {
+                        diag_scale[j] = if col_norm > 1e-30 { col_norm } else { 1.0 };
+                    } else {
+                        diag_scale[j] = diag_scale[j].max(col_norm);
+                    }
+                }
+                let gc = scaled_gradient_cos_norm(grad.as_slice(), &h_mat, c);
+                (c, gc)
+            };
+
             if g_cos <= self.gtol {
                 termination = TerminationReason::GradientTolerance;
                 break;
@@ -168,71 +292,167 @@ impl TrustRegionLm {
                 if lambda > self.max_lambda {
                     break;
                 }
-                for r in 0..p {
-                    let inv_dr = 1.0 / diag_scale[r];
-                    for c in 0..p {
-                        a_mat[(r, c)] = h_mat[(r, c)] * inv_dr / diag_scale[c];
-                    }
-                    a_mat[(r, r)] += lambda;
-                }
 
-                let svd = a_mat.clone().svd(true, true);
-                let Ok(v_hat) = svd.solve(&scaled_grad, 1e-14) else {
-                    lambda *= nu;
-                    nu *= 2.0;
-                    continue;
+                let (v_step, maybe_a_step) = if use_qr {
+                    let sqrt_lam = lambda.sqrt();
+                    for c in 0..p {
+                        let inv_dc = 1.0 / diag_scale[c];
+                        for i in 0..m {
+                            aug_mat[(i, c)] = jw_mat[(i, c)] * inv_dc;
+                        }
+                        for r in 0..p {
+                            aug_mat[(m + r, c)] = if r == c { sqrt_lam } else { 0.0 };
+                        }
+                    }
+                    for i in 0..m {
+                        aug_rhs[i] = rw_vec[i];
+                    }
+                    for r in 0..p {
+                        aug_rhs[m + r] = 0.0;
+                    }
+
+                    let qr = aug_mat.clone().qr();
+                    let r_tri = qr.r();
+                    let mut qt_rhs = aug_rhs.clone();
+                    qr.q_tr_mul(&mut qt_rhs);
+                    let qt_top = qt_rhs.rows(0, p).into_owned();
+                    let v_hat_opt = r_tri.solve_upper_triangular(&qt_top).filter(|v| {
+                        v.iter().all(|x| x.is_finite())
+                    });
+                    let Some(v_hat) = v_hat_opt else {
+                        lambda *= nu;
+                        nu *= 2.0;
+                        continue;
+                    };
+                    let mut v_s = v_hat;
+                    for j in 0..p {
+                        v_s[j] /= diag_scale[j];
+                    }
+
+                    let mut a_s_opt = None;
+                    if self.geodesic_acceleration
+                        && problem.loss.is_linear()
+                        && let Ok(Some(_)) =
+                            compiled.eval_directional_d2(scratch, problem.x, &phi, v_s.as_slice())
+                    {
+                        nfev += 1;
+                        let f_vv = &scratch.fd_plus[..m];
+                        for i in 0..m {
+                            let swi = problem.sqrt_weights.map_or(1.0, |sw| sw[i]);
+                            aug_rhs[i] = -0.5 * swi * f_vv[i];
+                        }
+                        for r in 0..p {
+                            aug_rhs[m + r] = 0.0;
+                        }
+                        qr.q_tr_mul(&mut aug_rhs);
+                        let qt_a = aug_rhs.rows(0, p).into_owned();
+                        if let Some(mut a_step) = r_tri.solve_upper_triangular(&qt_a) {
+                            for j in 0..p {
+                                a_step[j] /= diag_scale[j];
+                            }
+                            a_s_opt = Some(a_step);
+                        }
+                    }
+                    (v_s, a_s_opt)
+                } else {
+                    for r in 0..p {
+                        let inv_dr = 1.0 / diag_scale[r];
+                        for c in 0..p {
+                            let h_rc = if self.large_residual {
+                                h_mat[(r, c)] + s_curv[(r, c)]
+                            } else {
+                                h_mat[(r, c)]
+                            };
+                            a_mat[(r, c)] = h_rc * inv_dr / diag_scale[c];
+                        }
+                        a_mat[(r, r)] += lambda;
+                    }
+
+                    let svd = a_mat.clone().svd(true, true);
+                    let Ok(v_hat) = svd.solve(&scaled_grad, 1e-14) else {
+                        lambda *= nu;
+                        nu *= 2.0;
+                        continue;
+                    };
+                    let mut v_s = v_hat;
+                    for j in 0..p {
+                        v_s[j] /= diag_scale[j];
+                    }
+
+                    // If large_residual curvature caused non-descent, fall back to pure Gauss-Newton
+                    if self.large_residual && v_s.dot(&grad) <= 0.0 {
+                        for r in 0..p {
+                            let inv_dr = 1.0 / diag_scale[r];
+                            for c in 0..p {
+                                a_mat[(r, c)] = h_mat[(r, c)] * inv_dr / diag_scale[c];
+                            }
+                            a_mat[(r, r)] += lambda;
+                        }
+                        let svd_gn = a_mat.clone().svd(true, true);
+                        let Ok(v_gn) = svd_gn.solve(&scaled_grad, 1e-14) else {
+                            lambda *= nu;
+                            nu *= 2.0;
+                            continue;
+                        };
+                        v_s = v_gn;
+                        for j in 0..p {
+                            v_s[j] /= diag_scale[j];
+                        }
+                    }
+
+                    let mut a_s_opt = None;
+                    if self.geodesic_acceleration
+                        && problem.loss.is_linear()
+                        && let Ok(Some(_)) =
+                            compiled.eval_directional_d2(scratch, problem.x, &phi, v_s.as_slice())
+                    {
+                        nfev += 1;
+                        let f_vv = &scratch.fd_plus[..m];
+                        let jac_ref = &scratch.reg_jacs[..m * p];
+                        rhs_a.fill(0.0);
+                        match problem.sqrt_weights {
+                            None => {
+                                for c in 0..p {
+                                    let col = &jac_ref[c * m..(c + 1) * m];
+                                    let mut dot = 0.0;
+                                    for (&jci, &fvvi) in col.iter().zip(f_vv.iter()) {
+                                        dot = jci.mul_add(fvvi, dot);
+                                    }
+                                    rhs_a[c] = (-0.5 * dot) / diag_scale[c];
+                                }
+                            }
+                            Some(sw) => {
+                                for c in 0..p {
+                                    let col = &jac_ref[c * m..(c + 1) * m];
+                                    let mut dot = 0.0;
+                                    for ((&jci, &fvvi), &swi) in
+                                        col.iter().zip(f_vv.iter()).zip(sw.iter())
+                                    {
+                                        dot = (jci * swi).mul_add(fvvi * swi, dot);
+                                    }
+                                    rhs_a[c] = (-0.5 * dot) / diag_scale[c];
+                                }
+                            }
+                        }
+                        if let Ok(mut a_step) = svd.solve(&rhs_a, 1e-14) {
+                            for j in 0..p {
+                                a_step[j] /= diag_scale[j];
+                            }
+                            a_s_opt = Some(a_step);
+                        }
+                    }
+                    (v_s, a_s_opt)
                 };
-                let mut v_step = v_hat;
-                for j in 0..p {
-                    v_step[j] /= diag_scale[j];
-                }
 
                 let mut dphi = v_step.clone();
-                if self.geodesic_acceleration
-                    && problem.loss.is_linear()
-                    && let Ok(Some(_)) =
-                        compiled.eval_directional_d2(scratch, problem.x, &phi, v_step.as_slice())
-                {
-                    nfev += 1;
-                    let f_vv = &scratch.fd_plus[..m];
-                    let jac_ref = &scratch.reg_jacs[..m * p];
-                    rhs_a.fill(0.0);
-                    match problem.sqrt_weights {
-                        None => {
-                            for c in 0..p {
-                                let col = &jac_ref[c * m..(c + 1) * m];
-                                let mut dot = 0.0;
-                                for (&jci, &fvvi) in col.iter().zip(f_vv.iter()) {
-                                    dot = jci.mul_add(fvvi, dot);
-                                }
-                                rhs_a[c] = (-0.5 * dot) / diag_scale[c];
-                            }
-                        }
-                        Some(sw) => {
-                            for c in 0..p {
-                                let col = &jac_ref[c * m..(c + 1) * m];
-                                let mut dot = 0.0;
-                                for ((&jci, &fvvi), &swi) in
-                                    col.iter().zip(f_vv.iter()).zip(sw.iter())
-                                {
-                                    dot = (jci * swi).mul_add(fvvi * swi, dot);
-                                }
-                                rhs_a[c] = (-0.5 * dot) / diag_scale[c];
-                            }
-                        }
-                    }
-                    if let Ok(mut a_step) = svd.solve(&rhs_a, 1e-14) {
-                        for j in 0..p {
-                            a_step[j] /= diag_scale[j];
-                        }
-                        let v_norm = v_step.norm();
-                        let a_norm = a_step.norm();
-                        if v_norm > 0.0
-                            && a_norm.is_finite()
-                            && (a_norm / v_norm) <= self.max_accel_ratio
-                        {
-                            dphi += a_step;
-                        }
+                if let Some(a_step) = maybe_a_step {
+                    let v_norm = v_step.norm();
+                    let a_norm = a_step.norm();
+                    if v_norm > 0.0
+                        && a_norm.is_finite()
+                        && (a_norm / v_norm) <= self.max_accel_ratio
+                    {
+                        dphi += a_step;
                     }
                 }
 

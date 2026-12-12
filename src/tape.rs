@@ -179,6 +179,23 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
         &self.source_params
     }
 
+    /// Return a cloned [`CompiledModel`] with its initial latent vector updated to `phi`
+    /// and its `source_params` values synchronized to the decoded physical parameters.
+    pub fn with_initial_phi(&self, phi: &[f64]) -> Result<Self> {
+        self.validate_phi(phi)?;
+        let mut cloned = self.clone();
+        cloned.mapping.initial_phi.copy_from_slice(phi);
+        let mut theta = vec![0.0_f64; self.n_total_params()];
+        let mut tie_scratch = vec![0.0_f64; self.mapping.max_tie_arity.max(1)];
+        self.mapping.decode_values(phi, &mut theta, &mut tie_scratch);
+        for (idx, name) in self.mapping.names.iter().enumerate() {
+            if let Ok(entry) = cloned.source_params.get_mut(name.as_str()) {
+                entry.value = theta[idx];
+            }
+        }
+        Ok(cloned)
+    }
+
     const fn validate_phi(&self, phi: &[f64]) -> Result<()> {
         if phi.len() != self.n_free() {
             return Err(FitError::LengthMismatch {

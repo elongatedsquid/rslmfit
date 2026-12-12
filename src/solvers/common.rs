@@ -163,6 +163,67 @@ pub fn eval_scalar_cost_and_grad(
     }
 }
 
+/// Assemble weighted Jacobian $J_w = W_{\text{eff}}^{1/2} J$ and weighted residual
+/// $r_w = W_{\text{eff}}^{1/2}(y - f)$ directly (without squaring condition number via $J^T W J$),
+/// returning scalar cost `0.5 * sum(rho(r_i^2))`.
+pub fn assemble_weighted_system(
+    vals: &[f64],
+    jac: &[f64],
+    y: &[f64],
+    sqrt_weights: Option<&[f64]>,
+    loss: Loss,
+    jw_mat: &mut DMatrix<f64>,
+    rw_vec: &mut DVector<f64>,
+) -> f64 {
+    let m = y.len();
+    let p = jw_mat.ncols();
+    let mut cost_sum = 0.0_f64;
+
+    match (sqrt_weights, loss.is_linear()) {
+        (None, true) => {
+            for i in 0..m {
+                let r = y[i] - vals[i];
+                rw_vec[i] = r;
+                cost_sum = r.mul_add(r, cost_sum);
+            }
+            for c in 0..p {
+                let col_c = &jac[c * m..(c + 1) * m];
+                for i in 0..m {
+                    jw_mat[(i, c)] = col_c[i];
+                }
+            }
+        }
+        (Some(sw), true) => {
+            for i in 0..m {
+                let r = sw[i] * (y[i] - vals[i]);
+                rw_vec[i] = r;
+                cost_sum = r.mul_add(r, cost_sum);
+            }
+            for c in 0..p {
+                let col_c = &jac[c * m..(c + 1) * m];
+                for i in 0..m {
+                    jw_mat[(i, c)] = sw[i] * col_c[i];
+                }
+            }
+        }
+        _ => {
+            for i in 0..m {
+                let swi = sqrt_weights.map_or(1.0, |s| s[i]);
+                let r = swi * (y[i] - vals[i]);
+                let (rho, rho_p) = loss.eval_rho_and_deriv(r * r);
+                cost_sum += rho;
+                let w_sqrt = swi * rho_p.max(0.0).sqrt();
+                rw_vec[i] = w_sqrt * (y[i] - vals[i]);
+                for c in 0..p {
+                    jw_mat[(i, c)] = w_sqrt * jac[c * m + i];
+                }
+            }
+        }
+    }
+
+    0.5 * cost_sum
+}
+
 /// Assemble Gauss-Newton normal equations (`H = J^T W J`, `rhs = J^T W (y - f)`)
 /// and return scalar cost `0.5 * sum(rho(r^2))`.
 pub fn assemble_normal_equations(
@@ -392,25 +453,33 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
 
     let (vals, jac) = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
 
-    let mut info_mat = DMatrix::<f64>::zeros(p, p);
-    let mut rhs = DVector::<f64>::zeros(p);
+    // Assemble weighted Jacobian J_w = W_eff^{1/2} J directly so thin SVD avoids
+    // squaring the condition number (kappa(J^T J) = kappa(J)^2).
+    let mut jw_mat = DMatrix::<f64>::zeros(m, p);
+    let mut rw_vec = DVector::<f64>::zeros(m);
     let mut robust_cost = 0.0_f64;
     let stat_for_info = match problem.objective {
         Objective::LeastSquares => {
-            robust_cost = assemble_normal_equations(
+            robust_cost = assemble_weighted_system(
                 vals,
                 jac,
                 problem.y,
                 problem.sqrt_weights,
                 problem.loss,
-                &mut info_mat,
-                &mut rhs,
+                &mut jw_mat,
+                &mut rw_vec,
             );
             None
         }
         Objective::PoissonCash => {
-            let half_c = assemble_poisson_fisher(vals, jac, problem.y, &mut info_mat, &mut rhs)?;
-            Some(2.0 * half_c)
+            let deviance = cash_deviance(vals, problem.y)?;
+            for i in 0..m {
+                let inv_sqrt_f = 1.0 / vals[i].max(POISSON_MODEL_FLOOR).sqrt();
+                for c in 0..p {
+                    jw_mat[(i, c)] = jac[c * m + i] * inv_sqrt_f;
+                }
+            }
+            Some(deviance)
         }
     };
 
@@ -454,38 +523,36 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
         None
     };
 
-    // Equilibrated SVD Moore-Penrose inverse of info_mat:
-    // H_hat = D^-1 H D^-1, Cov_phi = D^-1 H_hat^+ D^-1
+    // Direct column-equilibrated thin SVD on J_w (avoids squaring condition number):
+    // J_hat = J_w * D^-1 = U * S * V^T => (J_w^T J_w)^+ = D^-1 * V * S^-2 * V^T * D^-1
     let mut d_inv = vec![1.0_f64; p];
     for j in 0..p {
-        let s_j = info_mat[(j, j)].max(0.0).sqrt();
-        if s_j > 1e-30 {
-            d_inv[j] = 1.0 / s_j;
+        let col_norm = jw_mat.column(j).norm();
+        if col_norm > 1e-30 {
+            d_inv[j] = 1.0 / col_norm;
+            for i in 0..m {
+                jw_mat[(i, j)] *= d_inv[j];
+            }
         }
     }
-    let mut h_hat = DMatrix::<f64>::zeros(p, p);
-    for r in 0..p {
-        for c in 0..p {
-            h_hat[(r, c)] = info_mat[(r, c)] * d_inv[r] * d_inv[c];
-        }
-    }
-    let svd = h_hat.svd(true, true);
+    let svd = jw_mat.svd(false, true);
     let s = &svd.singular_values;
     let s_max = s.iter().copied().fold(0.0_f64, f64::max);
     let s_min = s.iter().copied().fold(f64::INFINITY, f64::min);
     let condition_number = if s_min > 0.0 {
-        (s_max / s_min).sqrt()
+        s_max / s_min
     } else {
         f64::INFINITY
     };
 
-    let mut cov_phi = if let (Some(u), Some(vt)) = (&svd.u, &svd.v_t) {
+    let mut cov_phi = if let Some(vt) = &svd.v_t {
         let tol = s_max * 1e-13;
-        let s_inv = DVector::from_iterator(
+        let s_inv2 = DVector::from_iterator(
             s.len(),
-            s.iter().map(|&sv| if sv > tol { 1.0 / sv } else { 0.0 }),
+            s.iter()
+                .map(|&sv| if sv > tol { 1.0 / (sv * sv) } else { 0.0 }),
         );
-        let mut c_mat = vt.transpose() * DMatrix::from_diagonal(&s_inv) * u.transpose();
+        let mut c_mat = vt.transpose() * DMatrix::from_diagonal(&s_inv2) * vt;
         for r in 0..p {
             for c in 0..p {
                 c_mat[(r, c)] *= d_inv[r] * d_inv[c];
