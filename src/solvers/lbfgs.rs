@@ -11,7 +11,7 @@ use crate::objective::Objective;
 use crate::report::{FitReport, TerminationReason};
 use crate::solver::{FitProblem, Solver};
 use crate::solvers::common::{
-    POISSON_MODEL_FLOOR, build_report, eval_scalar_cost, eval_scalar_cost_and_grad,
+    POISSON_MODEL_FLOOR, build_report, eval_problem_cost, eval_problem_cost_and_grad,
     is_step_converged,
 };
 use crate::tape::{CompiledModel, EvalScratch};
@@ -160,7 +160,7 @@ fn lbfgs_cosine_grad_and_diag(
     vals: &[f64],
     jac: &[f64],
     sqrt_weights: Option<&[f64]>,
-    objective: Objective,
+    objective: &Objective,
     cost: f64,
     diag_h_out: &mut [f64],
 ) -> f64 {
@@ -174,13 +174,13 @@ fn lbfgs_cosine_grad_and_diag(
     for (j, &gj) in grad.iter().enumerate() {
         let col = &jac[j * m..(j + 1) * m];
         let col_sq: f64 = match (objective, sqrt_weights) {
-            (Objective::PoissonCash, _) => col
+            (Objective::PoissonCash | Objective::NegativeBinomial { .. } | Objective::PoissonGaussianBg { .. }, _) => col
                 .iter()
                 .zip(vals.iter())
                 .map(|(&jci, &fi)| (jci * jci) / fi.max(POISSON_MODEL_FLOOR))
                 .sum(),
-            (Objective::LeastSquares, None) => col.iter().map(|&jci| jci * jci).sum(),
-            (Objective::LeastSquares, Some(sw)) => col
+            (_, None) => col.iter().map(|&jci| jci * jci).sum(),
+            (_, Some(sw)) => col
                 .iter()
                 .zip(sw.iter())
                 .map(|(&jci, &swi)| {
@@ -255,24 +255,23 @@ impl Lbfgs {
         let mut njev = 0_usize;
         let mut termination = TerminationReason::MaxIterations;
 
-        let (vals0, jac0) = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
+        let _ = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
         nfev += 1;
         njev += 1;
-        let mut cost = eval_scalar_cost_and_grad(
-            vals0,
-            jac0,
-            problem.y,
-            problem.sqrt_weights,
-            problem.loss,
-            problem.objective,
+        let mut cost = eval_problem_cost_and_grad(
+            &scratch.reg_vals[..m],
+            &scratch.reg_jacs[..m * p],
+            problem,
+            compiled,
+            scratch,
             &mut grad,
         )?;
         let mut g_cos = lbfgs_cosine_grad_and_diag(
             &grad,
-            vals0,
-            jac0,
+            &scratch.reg_vals[..m],
+            &scratch.reg_jacs[..m * p],
             problem.sqrt_weights,
-            problem.objective,
+            &problem.objective,
             cost,
             &mut diag_h,
         );
@@ -305,14 +304,9 @@ impl Lbfgs {
                     phi_next[j] = alpha.mul_add(dir[j], phi[j]);
                 }
                 nfev += 1;
-                if let Ok(vals_try) = compiled.eval(scratch, problem.x, &phi_next)
-                    && let Ok(c_try) = eval_scalar_cost(
-                        vals_try,
-                        problem.y,
-                        problem.sqrt_weights,
-                        problem.loss,
-                        problem.objective,
-                    )
+                if compiled.eval(scratch, problem.x, &phi_next).is_ok()
+                    && let Ok(c_try) =
+                        eval_problem_cost(&scratch.reg_vals[..m], problem, compiled, scratch)
                     && c_try <= (c1 * alpha).mul_add(slope, cost)
                 {
                     cost_next = c_try;
@@ -334,24 +328,23 @@ impl Lbfgs {
                 break;
             }
 
-            let (vals_n, jac_n) = compiled.eval_and_jacobian(scratch, problem.x, &phi_next)?;
+            let _ = compiled.eval_and_jacobian(scratch, problem.x, &phi_next)?;
             nfev += 1;
             njev += 1;
-            let _ = eval_scalar_cost_and_grad(
-                vals_n,
-                jac_n,
-                problem.y,
-                problem.sqrt_weights,
-                problem.loss,
-                problem.objective,
+            let _ = eval_problem_cost_and_grad(
+                &scratch.reg_vals[..m],
+                &scratch.reg_jacs[..m * p],
+                problem,
+                compiled,
+                scratch,
                 &mut grad_next,
             )?;
             g_cos = lbfgs_cosine_grad_and_diag(
                 &grad_next,
-                vals_n,
-                jac_n,
+                &scratch.reg_vals[..m],
+                &scratch.reg_jacs[..m * p],
                 problem.sqrt_weights,
-                problem.objective,
+                &problem.objective,
                 cost_next,
                 &mut diag_h,
             );
@@ -527,24 +520,23 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for LbfgsB {
         let mut njev = 0_usize;
         let mut termination = TerminationReason::MaxIterations;
 
-        let (vals0, jac0) = raw_compiled.eval_and_jacobian(&mut raw_scratch, problem.x, &x)?;
+        let _ = raw_compiled.eval_and_jacobian(&mut raw_scratch, problem.x, &x)?;
         nfev += 1;
         njev += 1;
-        let mut cost = eval_scalar_cost_and_grad(
-            vals0,
-            jac0,
-            problem.y,
-            problem.sqrt_weights,
-            problem.loss,
-            problem.objective,
+        let mut cost = eval_problem_cost_and_grad(
+            &raw_scratch.reg_vals[..m],
+            &raw_scratch.reg_jacs[..m * p],
+            problem,
+            &raw_compiled,
+            &raw_scratch,
             &mut grad,
         )?;
         let _ = lbfgs_cosine_grad_and_diag(
             &grad,
-            vals0,
-            jac0,
+            &raw_scratch.reg_vals[..m],
+            &raw_scratch.reg_jacs[..m * p],
             problem.sqrt_weights,
-            problem.objective,
+            &problem.objective,
             cost,
             &mut diag_h,
         );
@@ -615,13 +607,12 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for LbfgsB {
                 }
                 if lin_decrease < 0.0 {
                     nfev += 1;
-                    if let Ok(vals_try) = raw_compiled.eval(&mut raw_scratch, problem.x, &x_next)
-                        && let Ok(c_try) = eval_scalar_cost(
-                            vals_try,
-                            problem.y,
-                            problem.sqrt_weights,
-                            problem.loss,
-                            problem.objective,
+                    if raw_compiled.eval(&mut raw_scratch, problem.x, &x_next).is_ok()
+                        && let Ok(c_try) = eval_problem_cost(
+                            &raw_scratch.reg_vals[..m],
+                            problem,
+                            &raw_compiled,
+                            &raw_scratch,
                         )
                         && c_try <= c1.mul_add(lin_decrease, cost)
                     {
@@ -645,25 +636,23 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for LbfgsB {
                 break;
             }
 
-            let (vals_n, jac_n) =
-                raw_compiled.eval_and_jacobian(&mut raw_scratch, problem.x, &x_next)?;
+            let _ = raw_compiled.eval_and_jacobian(&mut raw_scratch, problem.x, &x_next)?;
             nfev += 1;
             njev += 1;
-            let _ = eval_scalar_cost_and_grad(
-                vals_n,
-                jac_n,
-                problem.y,
-                problem.sqrt_weights,
-                problem.loss,
-                problem.objective,
+            let _ = eval_problem_cost_and_grad(
+                &raw_scratch.reg_vals[..m],
+                &raw_scratch.reg_jacs[..m * p],
+                problem,
+                &raw_compiled,
+                &raw_scratch,
                 &mut grad_next,
             )?;
             let _ = lbfgs_cosine_grad_and_diag(
                 &grad_next,
-                vals_n,
-                jac_n,
+                &raw_scratch.reg_vals[..m],
+                &raw_scratch.reg_jacs[..m * p],
                 problem.sqrt_weights,
-                problem.objective,
+                &problem.objective,
                 cost_next,
                 &mut diag_h,
             );

@@ -3,13 +3,19 @@
 //! covariance estimation, and [`FitReport`] construction.
 
 use std::collections::BTreeMap;
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 
 use nalgebra::{DMatrix, DVector};
 
 use crate::error::{FitError, Result};
 use crate::objective::{Loss, Objective};
+use crate::prior::{
+    Prior, add_priors_cost_and_grad, add_priors_normal_equations, append_quadratic_prior_rows,
+    count_quadratic_prior_rows, eval_priors_cost,
+};
 use crate::report::{DerivedValue, FitReport, TerminationReason};
 use crate::solver::FitProblem;
+use crate::special;
 use crate::tape::{CompiledModel, EvalScratch};
 
 /// Minimum model prediction floor used in Poisson Cash deviance ($f_i > 0$).
@@ -38,18 +44,63 @@ pub fn cash_deviance(vals: &[f64], y: &[f64]) -> Result<f64> {
     Ok(2.0 * c)
 }
 
-/// Evaluate scalar objective value ($\tfrac{1}{2}\sum \rho(r_i^2)$ for LeastSquares,
-/// or $\tfrac{1}{2} C(\theta)$ for PoissonCash).
+/// Overflow-free `(-ln Phi(z), phi(z)/Phi(z))` for standard Normal CDF $\Phi(z)$
+/// (used in Tobit / left-censored Normal likelihood).
+#[inline]
+fn neg_log_phi_and_mills(z: f64) -> (f64, f64) {
+    if z >= 0.0 {
+        let phi_cdf = 0.5 * special::erfc(-z * FRAC_1_SQRT_2);
+        let phi_pdf = (0.5 * FRAC_2_SQRT_PI * FRAC_1_SQRT_2) * (-0.5 * z * z).exp();
+        (-phi_cdf.ln(), phi_pdf / phi_cdf)
+    } else {
+        // Phi(z) = 0.5 * exp(-z^2/2) * erfcx(-z/sqrt(2))
+        let ex = special::erfcx(-z * FRAC_1_SQRT_2).max(1e-300);
+        let nll = 0.5f64.mul_add(z * z, -(0.5 * ex).ln());
+        // phi(z) / Phi(z) = sqrt(2/pi) / erfcx(-z/sqrt(2))
+        let mills = (FRAC_2_SQRT_PI * FRAC_1_SQRT_2) / ex;
+        (nll, mills)
+    }
+}
+
+/// Evaluate exact scalar data-only objective value (without priors):
+/// $\tfrac{1}{2}\sum \rho(r_i^2)$ for LeastSquares, or $\tfrac{1}{2} D(\theta)$ for likelihood objectives.
 pub fn eval_scalar_cost(
     vals: &[f64],
     y: &[f64],
     sqrt_weights: Option<&[f64]>,
     loss: Loss,
-    objective: Objective,
+    objective: &Objective,
+) -> Result<f64> {
+    eval_scalar_cost_gls(vals, y, sqrt_weights, None, loss, objective)
+}
+
+/// Evaluate exact scalar data-only objective value with optional GLS Cholesky whitening $L$.
+pub fn eval_scalar_cost_gls(
+    vals: &[f64],
+    y: &[f64],
+    sqrt_weights: Option<&[f64]>,
+    cov_cholesky: Option<&DMatrix<f64>>,
+    loss: Loss,
+    objective: &Objective,
 ) -> Result<f64> {
     match objective {
         Objective::PoissonCash => Ok(0.5 * cash_deviance(vals, y)?),
         Objective::LeastSquares => {
+            if let Some(l) = cov_cholesky {
+                let diff = DVector::from_iterator(
+                    y.len(),
+                    y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi),
+                );
+                let z = l
+                    .solve_lower_triangular(&diff)
+                    .ok_or(FitError::SingularCovariance)?;
+                let sum: f64 = if loss.is_linear() {
+                    z.iter().map(|&zi| zi * zi).sum()
+                } else {
+                    z.iter().map(|&zi| loss.eval_rho_and_deriv(zi * zi).0).sum()
+                };
+                return Ok(0.5 * sum);
+            }
             let sum = match (sqrt_weights, loss.is_linear()) {
                 (None, true) => vals
                     .iter()
@@ -88,18 +139,140 @@ pub fn eval_scalar_cost(
             };
             Ok(0.5 * sum)
         }
+        Objective::StudentT { nu } => {
+            let mut sum = 0.0_f64;
+            if let Some(l) = cov_cholesky {
+                let diff = DVector::from_iterator(
+                    y.len(),
+                    y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi),
+                );
+                let z = l
+                    .solve_lower_triangular(&diff)
+                    .ok_or(FitError::SingularCovariance)?;
+                for &zi in z.iter() {
+                    sum += ((zi * zi) / nu).ln_1p();
+                }
+            } else {
+                for i in 0..y.len() {
+                    let swi = sqrt_weights.map_or(1.0, |s| s[i]);
+                    let r = swi * (y[i] - vals[i]);
+                    sum += ((r * r) / nu).ln_1p();
+                }
+            }
+            Ok(0.5 * (nu + 1.0) * sum)
+        }
+        Objective::NegativeBinomial { alpha } => {
+            let inv_a = 1.0 / alpha;
+            let mut sum = 0.0_f64;
+            for (&f, &yi) in vals.iter().zip(y.iter()) {
+                if yi < 0.0 {
+                    return Err(FitError::NonFiniteInput("negative count in NegativeBinomial"));
+                }
+                if !f.is_finite() || f <= 0.0 {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                let t1 = if yi > 0.0 { yi * (yi / f).ln() } else { 0.0 };
+                let t2 = (yi + inv_a) * (alpha.mul_add(yi, 1.0) / alpha.mul_add(f, 1.0)).ln();
+                sum += t1 - t2;
+            }
+            Ok(sum)
+        }
+        Objective::Binomial => {
+            let mut sum = 0.0_f64;
+            for i in 0..y.len() {
+                let yi = y[i];
+                let fi = vals[i];
+                if !(0.0..=1.0).contains(&yi) {
+                    return Err(FitError::NonFiniteInput("proportion outside [0, 1] in Binomial"));
+                }
+                if !fi.is_finite() || fi <= 0.0 || fi >= 1.0 {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                let ni = sqrt_weights.map_or(1.0, |s| s[i] * s[i]);
+                let t1 = if yi > 0.0 { yi * (yi / fi).ln() } else { 0.0 };
+                let t2 = if yi < 1.0 {
+                    (1.0 - yi) * ((1.0 - yi) / (1.0 - fi)).ln()
+                } else {
+                    0.0
+                };
+                sum = ni.mul_add(t1 + t2, sum);
+            }
+            Ok(sum)
+        }
+        Objective::PoissonGaussianBg { bg, bg_sigma } => {
+            let mut sum = 0.0_f64;
+            for i in 0..y.len() {
+                let yi = y[i];
+                let fi = vals[i];
+                if yi < 0.0 {
+                    return Err(FitError::NonFiniteInput("negative count in PoissonGaussianBg"));
+                }
+                if !fi.is_finite() || fi <= 0.0 {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                let s2 = bg_sigma[i] * bg_sigma[i];
+                let d = bg[i] - s2 - fi;
+                let disc = d.mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2))).max(0.0);
+                let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
+                let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
+                let pois = if yi > 0.0 {
+                    yi.mul_add(-(mu / yi).ln(), mu - yi)
+                } else {
+                    mu
+                };
+                let db = b_hat - bg[i];
+                sum += (0.5 / s2).mul_add(db * db, pois);
+            }
+            Ok(sum)
+        }
+        Objective::CensoredNormal { upper_limit } => {
+            let mut sum = 0.0_f64;
+            for i in 0..y.len() {
+                let swi = sqrt_weights.map_or(1.0, |s| s[i]);
+                if sqrt_weights.is_some() && swi <= 0.0 {
+                    continue;
+                }
+                let r = swi * (y[i] - vals[i]);
+                if upper_limit[i] {
+                    sum += neg_log_phi_and_mills(r).0;
+                } else {
+                    sum = 0.5f64.mul_add(r * r, sum);
+                }
+            }
+            Ok(sum)
+        }
     }
 }
 
-/// Evaluate scalar cost AND **minimization gradient** $\nabla_\phi \text{cost}$
-/// (note: points uphill, so descent direction is $-\nabla_\phi \text{cost}$).
-pub fn eval_scalar_cost_and_grad(
+/// Evaluate total scalar cost (data objective + MAP priors) using already-decoded `scratch.theta`.
+pub fn eval_problem_cost<X: Copy + Send + Sync + 'static>(
+    vals: &[f64],
+    problem: &FitProblem<'_, X>,
+    compiled: &CompiledModel<X>,
+    scratch: &EvalScratch,
+) -> Result<f64> {
+    let data_cost = eval_scalar_cost_gls(
+        vals,
+        problem.y,
+        problem.sqrt_weights,
+        problem.cov_cholesky,
+        problem.loss,
+        &problem.objective,
+    )?;
+    let prior_cost = eval_priors_cost(problem.priors, compiled.mapping(), scratch)?;
+    Ok(data_cost + prior_cost)
+}
+
+/// Evaluate scalar cost AND **minimization gradient** with optional GLS Cholesky whitening.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_scalar_cost_and_grad_gls(
     vals: &[f64],
     jac: &[f64],
     y: &[f64],
     sqrt_weights: Option<&[f64]>,
+    cov_cholesky: Option<&DMatrix<f64>>,
     loss: Loss,
-    objective: Objective,
+    objective: &Objective,
     grad_out: &mut [f64],
 ) -> Result<f64> {
     let m = y.len();
@@ -113,7 +286,6 @@ pub fn eval_scalar_cost_and_grad(
                 let col = &jac[c * m..(c + 1) * m];
                 let mut g = 0.0_f64;
                 for ((&jci, &fi), &yi) in col.iter().zip(vals.iter()).zip(y.iter()) {
-                    // d/dphi [f - y ln f] = (1 - y/f) * df/dphi
                     let f_safe = fi.max(POISSON_MODEL_FLOOR);
                     g = jci.mul_add(1.0 - yi / f_safe, g);
                 }
@@ -122,6 +294,29 @@ pub fn eval_scalar_cost_and_grad(
             Ok(c_half)
         }
         Objective::LeastSquares => {
+            if let Some(l) = cov_cholesky {
+                let diff = DVector::from_iterator(
+                    m,
+                    y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi),
+                );
+                let z = l
+                    .solve_lower_triangular(&diff)
+                    .ok_or(FitError::SingularCovariance)?;
+                let j_mat = DMatrix::from_column_slice(m, p, jac);
+                let jw = l
+                    .solve_lower_triangular(&j_mat)
+                    .ok_or(FitError::SingularCovariance)?;
+                let mut cost_sum = 0.0_f64;
+                for i in 0..m {
+                    let (rho, rho_p) = loss.eval_rho_and_deriv(z[i] * z[i]);
+                    cost_sum += rho;
+                    let factor = -rho_p * z[i];
+                    for c in 0..p {
+                        grad_out[c] = jw[(i, c)].mul_add(factor, grad_out[c]);
+                    }
+                }
+                return Ok(0.5 * cost_sum);
+            }
             let cost = eval_scalar_cost(vals, y, sqrt_weights, loss, objective)?;
             match (sqrt_weights, loss.is_linear()) {
                 (None, true) => {
@@ -129,7 +324,6 @@ pub fn eval_scalar_cost_and_grad(
                         let col = &jac[c * m..(c + 1) * m];
                         let mut g = 0.0_f64;
                         for ((&jci, &fi), &yi) in col.iter().zip(vals.iter()).zip(y.iter()) {
-                            // d/dphi [0.5*(y - f)^2] = (f - y) * df/dphi
                             g = jci.mul_add(fi - yi, g);
                         }
                         grad_out[c] = g;
@@ -160,7 +354,369 @@ pub fn eval_scalar_cost_and_grad(
             }
             Ok(cost)
         }
+        Objective::StudentT { nu } => {
+            if let Some(l) = cov_cholesky {
+                let diff = DVector::from_iterator(
+                    m,
+                    y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi),
+                );
+                let z = l
+                    .solve_lower_triangular(&diff)
+                    .ok_or(FitError::SingularCovariance)?;
+                let j_mat = DMatrix::from_column_slice(m, p, jac);
+                let jw = l
+                    .solve_lower_triangular(&j_mat)
+                    .ok_or(FitError::SingularCovariance)?;
+                let mut sum = 0.0_f64;
+                for i in 0..m {
+                    let z2 = z[i] * z[i];
+                    sum += (z2 / nu).ln_1p();
+                    let factor = -(nu + 1.0) * z[i] / (nu + z2);
+                    for c in 0..p {
+                        grad_out[c] = jw[(i, c)].mul_add(factor, grad_out[c]);
+                    }
+                }
+                return Ok(0.5 * (nu + 1.0) * sum);
+            }
+            let cost = eval_scalar_cost(vals, y, sqrt_weights, loss, objective)?;
+            for i in 0..m {
+                let swi = sqrt_weights.map_or(1.0, |s| s[i]);
+                let r = swi * (y[i] - vals[i]);
+                let factor = swi * swi * ((nu + 1.0) / (nu + r * r)) * (vals[i] - y[i]);
+                for c in 0..p {
+                    grad_out[c] = jac[c * m + i].mul_add(factor, grad_out[c]);
+                }
+            }
+            Ok(cost)
+        }
+        Objective::NegativeBinomial { alpha } => {
+            let cost = eval_scalar_cost(vals, y, sqrt_weights, loss, objective)?;
+            for i in 0..m {
+                let fi = vals[i].max(POISSON_MODEL_FLOOR);
+                let factor = (fi - y[i]) / (fi * alpha.mul_add(fi, 1.0));
+                for c in 0..p {
+                    grad_out[c] = jac[c * m + i].mul_add(factor, grad_out[c]);
+                }
+            }
+            Ok(cost)
+        }
+        Objective::Binomial => {
+            let cost = eval_scalar_cost(vals, y, sqrt_weights, loss, objective)?;
+            for i in 0..m {
+                let ni = sqrt_weights.map_or(1.0, |s| s[i] * s[i]);
+                let fi = vals[i].clamp(1e-12, 1.0 - 1e-12);
+                let factor = ni * (fi - y[i]) / (fi * (1.0 - fi));
+                for c in 0..p {
+                    grad_out[c] = jac[c * m + i].mul_add(factor, grad_out[c]);
+                }
+            }
+            Ok(cost)
+        }
+        Objective::PoissonGaussianBg { bg, bg_sigma } => {
+            let cost = eval_scalar_cost(vals, y, sqrt_weights, loss, objective)?;
+            for i in 0..m {
+                let yi = y[i];
+                let fi = vals[i];
+                let s2 = bg_sigma[i] * bg_sigma[i];
+                let d = bg[i] - s2 - fi;
+                let disc = d.mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2))).max(0.0);
+                let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
+                let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
+                let factor = 1.0 - yi / mu;
+                for c in 0..p {
+                    grad_out[c] = jac[c * m + i].mul_add(factor, grad_out[c]);
+                }
+            }
+            Ok(cost)
+        }
+        Objective::CensoredNormal { upper_limit } => {
+            let cost = eval_scalar_cost(vals, y, sqrt_weights, loss, objective)?;
+            for i in 0..m {
+                let swi = sqrt_weights.map_or(1.0, |s| s[i]);
+                if sqrt_weights.is_some() && swi <= 0.0 {
+                    continue;
+                }
+                let r = swi * (y[i] - vals[i]);
+                let factor = if upper_limit[i] {
+                    swi * neg_log_phi_and_mills(r).1
+                } else {
+                    -swi * r
+                };
+                for c in 0..p {
+                    grad_out[c] = jac[c * m + i].mul_add(factor, grad_out[c]);
+                }
+            }
+            Ok(cost)
+        }
     }
+}
+
+/// Evaluate total scalar cost AND minimization gradient (data objective + MAP priors).
+pub fn eval_problem_cost_and_grad<X: Copy + Send + Sync + 'static>(
+    vals: &[f64],
+    jac: &[f64],
+    problem: &FitProblem<'_, X>,
+    compiled: &CompiledModel<X>,
+    scratch: &EvalScratch,
+    grad_out: &mut [f64],
+) -> Result<f64> {
+    let data_cost = eval_scalar_cost_and_grad_gls(
+        vals,
+        jac,
+        problem.y,
+        problem.sqrt_weights,
+        problem.cov_cholesky,
+        problem.loss,
+        &problem.objective,
+        grad_out,
+    )?;
+    let prior_cost = add_priors_cost_and_grad(problem.priors, compiled.mapping(), scratch, grad_out)?;
+    Ok(data_cost + prior_cost)
+}
+
+/// Assemble generalized weighted Jacobian $J_w$ and descent residual $r_w$ for ANY
+/// [`Objective`], optional GLS Cholesky factor, and quadratic [`Prior`]s (rows `m..m+n_prior`).
+///
+/// Guarantees $J_w^T r_w = -\nabla_\phi E(\phi)$ (exact descent gradient) and
+/// $J_w^T J_w$ = Gauss-Newton / IRLS / expected Fisher information matrix!
+pub fn assemble_problem_weighted_system<X: Copy + Send + Sync + 'static>(
+    vals: &[f64],
+    jac: &[f64],
+    problem: &FitProblem<'_, X>,
+    compiled: &CompiledModel<X>,
+    scratch: &EvalScratch,
+    jw_mat: &mut DMatrix<f64>,
+    rw_vec: &mut DVector<f64>,
+) -> Result<f64> {
+    let m = problem.y.len();
+    let p = jw_mat.ncols();
+
+    let data_cost = match &problem.objective {
+        Objective::LeastSquares => {
+            if let Some(l) = problem.cov_cholesky {
+                let diff = DVector::from_iterator(
+                    m,
+                    problem.y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi),
+                );
+                let z = l
+                    .solve_lower_triangular(&diff)
+                    .ok_or(FitError::SingularCovariance)?;
+                let j_mat = DMatrix::from_column_slice(m, p, jac);
+                let jw = l
+                    .solve_lower_triangular(&j_mat)
+                    .ok_or(FitError::SingularCovariance)?;
+                let mut cost_sum = 0.0_f64;
+                for i in 0..m {
+                    let (rho, rho_p) = problem.loss.eval_rho_and_deriv(z[i] * z[i]);
+                    cost_sum += rho;
+                    let w_s = rho_p.max(0.0).sqrt();
+                    rw_vec[i] = w_s * z[i];
+                    for c in 0..p {
+                        jw_mat[(i, c)] = w_s * jw[(i, c)];
+                    }
+                }
+                0.5 * cost_sum
+            } else {
+                let mut sub_jw = DMatrix::<f64>::zeros(m, p);
+                let mut sub_rw = DVector::<f64>::zeros(m);
+                let c = assemble_weighted_system(
+                    vals,
+                    jac,
+                    problem.y,
+                    problem.sqrt_weights,
+                    problem.loss,
+                    &mut sub_jw,
+                    &mut sub_rw,
+                );
+                for i in 0..m {
+                    rw_vec[i] = sub_rw[i];
+                    for col in 0..p {
+                        jw_mat[(i, col)] = sub_jw[(i, col)];
+                    }
+                }
+                c
+            }
+        }
+        Objective::PoissonCash => {
+            let dev = cash_deviance(vals, problem.y)?;
+            for i in 0..m {
+                let inv_sqrt_f = 1.0 / vals[i].max(POISSON_MODEL_FLOOR).sqrt();
+                rw_vec[i] = (problem.y[i] - vals[i]) * inv_sqrt_f;
+                for c in 0..p {
+                    jw_mat[(i, c)] = jac[c * m + i] * inv_sqrt_f;
+                }
+            }
+            0.5 * dev
+        }
+        Objective::StudentT { nu } => {
+            if let Some(l) = problem.cov_cholesky {
+                let diff = DVector::from_iterator(
+                    m,
+                    problem.y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi),
+                );
+                let z = l
+                    .solve_lower_triangular(&diff)
+                    .ok_or(FitError::SingularCovariance)?;
+                let j_mat = DMatrix::from_column_slice(m, p, jac);
+                let jw = l
+                    .solve_lower_triangular(&j_mat)
+                    .ok_or(FitError::SingularCovariance)?;
+                let mut sum = 0.0_f64;
+                for i in 0..m {
+                    let z2 = z[i] * z[i];
+                    sum += (z2 / nu).ln_1p();
+                    let w_s = ((nu + 1.0) / (nu + z2)).sqrt();
+                    rw_vec[i] = w_s * z[i];
+                    for c in 0..p {
+                        jw_mat[(i, c)] = w_s * jw[(i, c)];
+                    }
+                }
+                0.5 * (nu + 1.0) * sum
+            } else {
+                let cost = eval_scalar_cost(
+                    vals,
+                    problem.y,
+                    problem.sqrt_weights,
+                    problem.loss,
+                    &problem.objective,
+                )?;
+                for i in 0..m {
+                    let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
+                    let r = swi * (problem.y[i] - vals[i]);
+                    let w_s = swi * ((nu + 1.0) / (nu + r * r)).sqrt();
+                    rw_vec[i] = w_s * (problem.y[i] - vals[i]);
+                    for c in 0..p {
+                        jw_mat[(i, c)] = w_s * jac[c * m + i];
+                    }
+                }
+                cost
+            }
+        }
+        Objective::NegativeBinomial { alpha } => {
+            let cost = eval_scalar_cost(
+                vals,
+                problem.y,
+                problem.sqrt_weights,
+                problem.loss,
+                &problem.objective,
+            )?;
+            for i in 0..m {
+                let fi = vals[i].max(POISSON_MODEL_FLOOR);
+                let inv_sqrt_v = 1.0 / (fi * alpha.mul_add(fi, 1.0)).sqrt();
+                rw_vec[i] = (problem.y[i] - fi) * inv_sqrt_v;
+                for c in 0..p {
+                    jw_mat[(i, c)] = jac[c * m + i] * inv_sqrt_v;
+                }
+            }
+            cost
+        }
+        Objective::Binomial => {
+            let cost = eval_scalar_cost(
+                vals,
+                problem.y,
+                problem.sqrt_weights,
+                problem.loss,
+                &problem.objective,
+            )?;
+            for i in 0..m {
+                let ni = problem.sqrt_weights.map_or(1.0, |s| s[i] * s[i]);
+                let fi = vals[i].clamp(1e-12, 1.0 - 1e-12);
+                let w_s = (ni / (fi * (1.0 - fi))).sqrt();
+                rw_vec[i] = w_s * (problem.y[i] - fi);
+                for c in 0..p {
+                    jw_mat[(i, c)] = w_s * jac[c * m + i];
+                }
+            }
+            cost
+        }
+        Objective::PoissonGaussianBg { bg, bg_sigma } => {
+            let cost = eval_scalar_cost(
+                vals,
+                problem.y,
+                problem.sqrt_weights,
+                problem.loss,
+                &problem.objective,
+            )?;
+            for i in 0..m {
+                let yi = problem.y[i];
+                let fi = vals[i];
+                let s2 = bg_sigma[i] * bg_sigma[i];
+                let d = bg[i] - s2 - fi;
+                let disc = d.mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2))).max(0.0);
+                let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
+                let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
+                let fisher_sqrt = 1.0 / (mu + s2).sqrt();
+                rw_vec[i] = ((yi - mu) / mu) / fisher_sqrt;
+                for c in 0..p {
+                    jw_mat[(i, c)] = jac[c * m + i] * fisher_sqrt;
+                }
+            }
+            cost
+        }
+        Objective::CensoredNormal { upper_limit } => {
+            let cost = eval_scalar_cost(
+                vals,
+                problem.y,
+                problem.sqrt_weights,
+                problem.loss,
+                &problem.objective,
+            )?;
+            for i in 0..m {
+                let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
+                if problem.sqrt_weights.is_some() && swi <= 0.0 {
+                    rw_vec[i] = 0.0;
+                    for c in 0..p {
+                        jw_mat[(i, c)] = 0.0;
+                    }
+                    continue;
+                }
+                let r = swi * (problem.y[i] - vals[i]);
+                if upper_limit[i] {
+                    let (_, mills) = neg_log_phi_and_mills(r);
+                    let h_w = (mills * (mills + r)).max(1e-12);
+                    let w_s = swi * h_w.sqrt();
+                    rw_vec[i] = -mills / h_w.sqrt();
+                    for c in 0..p {
+                        jw_mat[(i, c)] = w_s * jac[c * m + i];
+                    }
+                } else {
+                    rw_vec[i] = r;
+                    for c in 0..p {
+                        jw_mat[(i, c)] = swi * jac[c * m + i];
+                    }
+                }
+            }
+            cost
+        }
+    };
+
+    let prior_cost = if problem.priors.is_empty() {
+        0.0
+    } else {
+        append_quadratic_prior_rows(problem.priors, compiled.mapping(), scratch, m, jw_mat, rw_vec)?
+    };
+    Ok(data_cost + prior_cost)
+}
+
+/// True if all priors in `priors` are quadratic pseudo-residuals (usable in direct QR).
+pub fn priors_are_quadratic(priors: &[Prior]) -> bool {
+    priors.iter().all(|p| !matches!(p, Prior::Custom(_)))
+}
+
+/// Number of extra pseudo-residual rows for quadratic priors.
+pub fn prior_row_count(priors: &[Prior]) -> usize {
+    count_quadratic_prior_rows(priors)
+}
+
+/// Helper to add normal equations for priors (used in non-QR paths).
+pub fn add_priors_to_normal_eqs<X: Copy + Send + Sync + 'static>(
+    priors: &[Prior],
+    compiled: &CompiledModel<X>,
+    scratch: &EvalScratch,
+    h_mat: &mut DMatrix<f64>,
+    rhs: &mut DVector<f64>,
+) -> Result<f64> {
+    add_priors_normal_equations(priors, compiled.mapping(), scratch, h_mat, rhs)
 }
 
 /// Assemble weighted Jacobian $J_w = W_{\text{eff}}^{1/2} J$ and weighted residual
@@ -451,39 +1007,59 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
     let p = compiled.n_free();
     let n_total = compiled.n_total_params();
 
-    let (vals, jac) = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
+    let _ = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
+    let vals = &scratch.reg_vals[..m];
+    let jac = &scratch.reg_jacs[..m * p];
 
-    // Assemble weighted Jacobian J_w = W_eff^{1/2} J directly so thin SVD avoids
-    // squaring the condition number (kappa(J^T J) = kappa(J)^2).
-    let mut jw_mat = DMatrix::<f64>::zeros(m, p);
-    let mut rw_vec = DVector::<f64>::zeros(m);
-    let mut robust_cost = 0.0_f64;
-    let stat_for_info = match problem.objective {
-        Objective::LeastSquares => {
-            robust_cost = assemble_weighted_system(
-                vals,
-                jac,
-                problem.y,
-                problem.sqrt_weights,
-                problem.loss,
-                &mut jw_mat,
-                &mut rw_vec,
-            );
-            None
-        }
-        Objective::PoissonCash => {
-            let deviance = cash_deviance(vals, problem.y)?;
-            for i in 0..m {
-                let inv_sqrt_f = 1.0 / vals[i].max(POISSON_MODEL_FLOOR).sqrt();
-                for c in 0..p {
-                    jw_mat[(i, c)] = jac[c * m + i] * inv_sqrt_f;
-                }
-            }
-            Some(deviance)
-        }
+    let quad_priors = priors_are_quadratic(problem.priors);
+    let n_prior_rows = if quad_priors {
+        prior_row_count(problem.priors)
+    } else {
+        0
+    };
+    let mut jw_mat = DMatrix::<f64>::zeros(m + n_prior_rows, p);
+    let mut rw_vec = DVector::<f64>::zeros(m + n_prior_rows);
+    let total_cost = if quad_priors {
+        assemble_problem_weighted_system(
+            vals,
+            jac,
+            problem,
+            compiled,
+            scratch,
+            &mut jw_mat,
+            &mut rw_vec,
+        )?
+    } else {
+        let no_prior_problem = FitProblem {
+            priors: &[],
+            ..problem.clone()
+        };
+        let c_data = assemble_problem_weighted_system(
+            vals,
+            jac,
+            &no_prior_problem,
+            compiled,
+            scratch,
+            &mut jw_mat,
+            &mut rw_vec,
+        )?;
+        c_data + eval_priors_cost(problem.priors, compiled.mapping(), scratch)?
+    };
+    let data_cost = eval_scalar_cost_gls(
+        vals,
+        problem.y,
+        problem.sqrt_weights,
+        problem.cov_cholesky,
+        problem.loss,
+        &problem.objective,
+    )?;
+    let stat_for_info = if matches!(problem.objective, Objective::LeastSquares) {
+        None
+    } else {
+        Some(2.0 * data_cost)
     };
 
-    // Raw RSS, weighted chi-square (or Cash C-stat), and R^2 over active (unmasked) points
+    // Raw RSS, weighted chi-square (or GLS quadratic form / likelihood deviance), and R^2
     let mut n_active = 0_usize;
     let mut y_sum = 0.0_f64;
     for i in 0..m {
@@ -513,9 +1089,18 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
         let dy = problem.y[i] - y_mean;
         ss_tot = dy.mul_add(dy, ss_tot);
     }
+    if let Some(l) = problem.cov_cholesky {
+        let diff = DVector::from_iterator(
+            m,
+            problem.y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi),
+        );
+        if let Some(z) = l.solve_lower_triangular(&diff) {
+            chisq = z.norm_squared();
+        }
+    }
 
     let primary_stat = stat_for_info.unwrap_or(chisq);
-    let objective_cost = stat_for_info.unwrap_or(2.0 * robust_cost);
+    let objective_cost = 2.0 * total_cost;
     let dof = n_active.saturating_sub(p);
     let reduced_chisq = if dof > 0 {
         Some(primary_stat / (dof as f64))
@@ -526,11 +1111,12 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
     // Direct column-equilibrated thin SVD on J_w (avoids squaring condition number):
     // J_hat = J_w * D^-1 = U * S * V^T => (J_w^T J_w)^+ = D^-1 * V * S^-2 * V^T * D^-1
     let mut d_inv = vec![1.0_f64; p];
+    let n_rows = jw_mat.nrows();
     for j in 0..p {
         let col_norm = jw_mat.column(j).norm();
         if col_norm > 1e-30 {
             d_inv[j] = 1.0 / col_norm;
-            for i in 0..m {
+            for i in 0..n_rows {
                 jw_mat[(i, j)] *= d_inv[j];
             }
         }
@@ -563,12 +1149,12 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
         return Err(FitError::SingularCovariance);
     };
 
-    // For PoissonCash, inverse Fisher information is already properly scaled (unit variance).
+    // For non-LeastSquares likelihood objectives, inverse Fisher information is already properly scaled.
     if problem.objective == Objective::LeastSquares && problem.scale_covar && dof > 0 {
         let s2 = if problem.loss.is_linear() {
             reduced_chisq.unwrap_or(1.0)
         } else {
-            robust_variance_scale(vals, problem.y, problem.sqrt_weights, robust_cost, dof)
+            robust_variance_scale(vals, problem.y, problem.sqrt_weights, data_cost, dof)
         };
         cov_phi *= s2;
     }
@@ -667,7 +1253,7 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
                 mf.mul_add(safe_stat.ln(), pf * mf.ln()),
             )
         }
-        Objective::PoissonCash => (
+        _ => (
             2.0f64.mul_add(pf, primary_stat),
             pf.mul_add(mf.ln(), primary_stat),
         ),
@@ -683,7 +1269,7 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
         primary_stat,
         dof,
         problem.scale_covar,
-        problem.objective,
+        &problem.objective,
     );
 
     Ok(FitReport {
@@ -691,7 +1277,7 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
         phi,
         cov_phi,
         scale_covar: problem.scale_covar,
-        objective: problem.objective,
+        objective: problem.objective.clone(),
         n_active,
         objective_cost,
         params,

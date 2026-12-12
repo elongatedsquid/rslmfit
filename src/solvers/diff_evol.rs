@@ -10,7 +10,7 @@ use crate::objective::Objective;
 use crate::params::{BoundTransform, ParamRole};
 use crate::report::{FitReport, TerminationReason};
 use crate::solver::{FitProblem, Solver};
-use crate::solvers::common::{build_report, eval_scalar_cost};
+use crate::solvers::common::{build_report, eval_problem_cost};
 use crate::solvers::{PoissonFisher, TrustRegionLm};
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -153,17 +153,10 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
 
         let eval_pop = |candidates: &[Vec<f64>], scratch: &mut EvalScratch| -> Vec<f64> {
             let eval_one = |sc: &mut EvalScratch, cand: &Vec<f64>| -> f64 {
-                compiled
-                    .eval(sc, problem.x, cand)
-                    .and_then(|vals| {
-                        eval_scalar_cost(
-                            vals,
-                            problem.y,
-                            problem.sqrt_weights,
-                            problem.loss,
-                            problem.objective,
-                        )
-                    })
+                if compiled.eval(sc, problem.x, cand).is_err() {
+                    return f64::INFINITY;
+                }
+                eval_problem_cost(&sc.reg_vals[..m], problem, compiled, sc)
                     .unwrap_or(f64::INFINITY)
             };
 
@@ -272,12 +265,10 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
 
         if self.polish {
             let mut polished = match problem.objective {
-                Objective::LeastSquares => {
-                    TrustRegionLm::default().solve_from_phi(compiled, problem, scratch, &best_phi)?
-                }
-                Objective::PoissonCash => {
+                Objective::PoissonCash if problem.priors.is_empty() => {
                     PoissonFisher::default().solve_from_phi(compiled, problem, scratch, &best_phi)?
                 }
+                _ => TrustRegionLm::default().solve_from_phi(compiled, problem, scratch, &best_phi)?,
             };
             polished.nfev += nfev;
             polished.niter += niter;

@@ -8,7 +8,7 @@
 use crate::error::{FitError, Result};
 use crate::report::{FitReport, TerminationReason};
 use crate::solver::{FitProblem, Solver};
-use crate::solvers::common::{build_report, eval_scalar_cost};
+use crate::solvers::common::{build_report, eval_problem_cost};
 use crate::tape::{CompiledModel, EvalScratch};
 
 /// Derivative-free Nelder–Mead simplex optimizer.
@@ -79,17 +79,10 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NelderMead {
         let mut nfev = 0_usize;
         let eval_cost_fn = |phi_v: &[f64], scratch: &mut EvalScratch, nfev: &mut usize| -> f64 {
             *nfev += 1;
-            compiled
-                .eval(scratch, problem.x, phi_v)
-                .and_then(|vals| {
-                    eval_scalar_cost(
-                        vals,
-                        problem.y,
-                        problem.sqrt_weights,
-                        problem.loss,
-                        problem.objective,
-                    )
-                })
+            if compiled.eval(scratch, problem.x, phi_v).is_err() {
+                return f64::INFINITY;
+            }
+            eval_problem_cost(&scratch.reg_vals[..m], problem, compiled, scratch)
                 .unwrap_or(f64::INFINITY)
         };
 

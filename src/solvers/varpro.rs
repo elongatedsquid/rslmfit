@@ -109,10 +109,12 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
             }
         }
 
-        // Fallback to TrustRegionLm when problem is not separable or uses robust loss
+        // Fallback to TrustRegionLm when problem is not separable, uses robust loss, GLS, or priors
         if !compiled.is_additive()
             || !problem.loss.is_linear()
             || problem.objective != Objective::LeastSquares
+            || problem.cov_cholesky.is_some()
+            || !problem.priors.is_empty()
             || lin_slots.is_empty()
             || nl_free.is_empty()
         {
@@ -279,7 +281,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
                 problem.y,
                 problem.sqrt_weights,
                 problem.loss,
-                Objective::LeastSquares,
+                &Objective::LeastSquares,
             )?;
 
             Ok((u_r, cost))

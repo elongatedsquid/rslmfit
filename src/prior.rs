@@ -1,0 +1,625 @@
+//! Composable Bayesian log-priors and Tikhonov/smoothness regularization penalties
+//! for Maximum A Posteriori (MAP) estimation.
+//!
+//! Priors attach to any [`FitBuilder`](crate::solver::FitBuilder) via `.prior(...)`
+//! or `.priors(...)`, contributing to the objective cost, exact gradient, Gauss-Newton /
+//! Fisher information matrix, and posterior parameter covariance.
+
+use nalgebra::{DMatrix, DVector};
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
+use crate::autodiff::{Dual, Jet2};
+use crate::error::{FitError, Result};
+use crate::params::{NonlinearTie, ParamKey, ParamMapping, ScalarTieKernel};
+use crate::tape::EvalScratch;
+
+/// Differentiable negative log-prior / regularization penalty $U(\theta)$ added to
+/// the scalar minimization objective ($\text{cost} \leftarrow \text{cost} + U(\theta)$).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum Prior {
+    /// Gaussian prior on a single parameter:
+    /// $U(\theta) = \frac{1}{2}\left(\frac{\theta_j - \mu}{\sigma}\right)^2$.
+    Gaussian {
+        /// Name of the constrained parameter.
+        param: String,
+        /// Prior mean $\mu$.
+        mean: f64,
+        /// Prior standard deviation $\sigma > 0$.
+        sigma: f64,
+    },
+    /// Finite-difference smoothness penalty (Tikhonov / P-spline roughness):
+    /// $U(\theta) = \frac{\lambda}{2} \sum_k (\Delta^{\text{order}} \theta_k)^2$
+    /// for `order` $\in \{1, 2\}$.
+    SmoothnessL2 {
+        /// Ordered parameter names along which finite differences are penalized.
+        params: Vec<String>,
+        /// Difference order (`1` for first differences $\theta_{k+1}-\theta_k$,
+        /// `2` for second differences $\theta_{k+1}-2\theta_k+\theta_{k-1}$).
+        order: usize,
+        /// Penalty weight $\lambda \ge 0$.
+        lambda: f64,
+    },
+    /// Arbitrary differentiable negative log-prior $U(\theta)$ evaluated over `f64`, `Dual`, and `Jet2`.
+    Custom(NonlinearTie),
+}
+
+#[cfg(feature = "serde")]
+#[derive(Serialize, Deserialize)]
+enum SerializablePrior {
+    Gaussian {
+        param: String,
+        mean: f64,
+        sigma: f64,
+    },
+    SmoothnessL2 {
+        params: Vec<String>,
+        order: usize,
+        lambda: f64,
+    },
+}
+
+#[cfg(feature = "serde")]
+impl Serialize for Prior {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let repr = match self {
+            Self::Gaussian { param, mean, sigma } => SerializablePrior::Gaussian {
+                param: param.clone(),
+                mean: *mean,
+                sigma: *sigma,
+            },
+            Self::SmoothnessL2 {
+                params,
+                order,
+                lambda,
+            } => SerializablePrior::SmoothnessL2 {
+                params: params.clone(),
+                order: *order,
+                lambda: *lambda,
+            },
+            Self::Custom(_) => {
+                return Err(serde::ser::Error::custom(
+                    "Prior::Custom closures cannot be serialized",
+                ));
+            }
+        };
+        repr.serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for Prior {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let repr = SerializablePrior::deserialize(deserializer)?;
+        Ok(match repr {
+            SerializablePrior::Gaussian { param, mean, sigma } => {
+                Self::Gaussian { param, mean, sigma }
+            }
+            SerializablePrior::SmoothnessL2 {
+                params,
+                order,
+                lambda,
+            } => Self::SmoothnessL2 {
+                params,
+                order,
+                lambda,
+            },
+        })
+    }
+}
+
+impl Prior {
+    /// Construct a Gaussian prior $\theta_j \sim \mathcal{N}(\mu, \sigma^2)$.
+    pub fn gaussian(param: impl ParamKey, mean: f64, sigma: f64) -> Self {
+        Self::Gaussian {
+            param: param.as_param_name().to_owned(),
+            mean,
+            sigma,
+        }
+    }
+
+    /// Construct a finite-difference L2 smoothness penalty (order `1` or `2`)
+    /// with roughness weight `lambda >= 0` (used for P-splines and Tikhonov regularization).
+    pub fn smoothness_l2<K: ParamKey>(
+        params: impl IntoIterator<Item = K>,
+        order: usize,
+        lambda: f64,
+    ) -> Self {
+        Self::SmoothnessL2 {
+            params: params
+                .into_iter()
+                .map(|k| k.as_param_name().to_owned())
+                .collect(),
+            order,
+            lambda,
+        }
+    }
+
+    /// Construct a custom differentiable negative log-prior $U(\theta)$.
+    pub fn custom<K: ParamKey>(
+        inputs: impl IntoIterator<Item = K>,
+        kernel: impl ScalarTieKernel,
+    ) -> Self {
+        Self::Custom(NonlinearTie {
+            inputs: inputs
+                .into_iter()
+                .map(|k| k.as_param_name().to_owned())
+                .collect(),
+            kernel: std::sync::Arc::new(kernel),
+        })
+    }
+
+    /// Validate numerical parameters and parameter names against `mapping`.
+    pub(crate) fn validate(&self, mapping: &ParamMapping) -> Result<()> {
+        match self {
+            Self::Gaussian { param, mean, sigma } => {
+                if !mean.is_finite() || !sigma.is_finite() {
+                    return Err(FitError::NonFiniteInput("prior gaussian"));
+                }
+                if *sigma <= 0.0 {
+                    return Err(FitError::InvalidConfig(
+                        "Prior::Gaussian sigma must be strictly positive",
+                    ));
+                }
+                if mapping.index_of(param).is_none() {
+                    return Err(FitError::UnknownParameter(param.clone()));
+                }
+            }
+            Self::SmoothnessL2 {
+                params,
+                order,
+                lambda,
+            } => {
+                if !lambda.is_finite() {
+                    return Err(FitError::NonFiniteInput("prior smoothness lambda"));
+                }
+                if *lambda < 0.0 {
+                    return Err(FitError::InvalidConfig(
+                        "Prior::SmoothnessL2 lambda must be non-negative",
+                    ));
+                }
+                if *order != 1 && *order != 2 {
+                    return Err(FitError::InvalidConfig(
+                        "Prior::SmoothnessL2 order must be 1 or 2",
+                    ));
+                }
+                if params.len() <= *order {
+                    return Err(FitError::InvalidConfig(
+                        "Prior::SmoothnessL2 requires more parameters than difference order",
+                    ));
+                }
+                for name in params {
+                    if mapping.index_of(name).is_none() {
+                        return Err(FitError::UnknownParameter(name.clone()));
+                    }
+                }
+            }
+            Self::Custom(nl) => {
+                for name in &nl.inputs {
+                    if mapping.index_of(name).is_none() {
+                        return Err(FitError::UnknownParameter(name.clone()));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Evaluate total negative log-prior cost $U(\theta(\phi))$ using already-decoded `scratch.theta`.
+pub(crate) fn eval_priors_cost(
+    priors: &[Prior],
+    mapping: &ParamMapping,
+    scratch: &EvalScratch,
+) -> Result<f64> {
+    if priors.is_empty() {
+        return Ok(0.0);
+    }
+    let theta = &scratch.theta;
+    let mut total = 0.0_f64;
+    for prior in priors {
+        match prior {
+            Prior::Gaussian { param, mean, sigma } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let z = (theta[idx] - mean) / sigma;
+                total = 0.5f64.mul_add(z * z, total);
+            }
+            Prior::SmoothnessL2 {
+                params,
+                order,
+                lambda,
+            } => {
+                if *lambda == 0.0 {
+                    continue;
+                }
+                let idxs: Vec<usize> = params
+                    .iter()
+                    .map(|n| {
+                        mapping
+                            .index_of(n)
+                            .ok_or_else(|| FitError::UnknownParameter(n.clone()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut sum_sq = 0.0_f64;
+                if *order == 1 {
+                    for w in idxs.windows(2) {
+                        let d = theta[w[1]] - theta[w[0]];
+                        sum_sq = d.mul_add(d, sum_sq);
+                    }
+                } else {
+                    for w in idxs.windows(3) {
+                        let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                        sum_sq = d.mul_add(d, sum_sq);
+                    }
+                }
+                total = (0.5 * lambda).mul_add(sum_sq, total);
+            }
+            Prior::Custom(nl) => {
+                let mut vals = Vec::with_capacity(nl.inputs.len());
+                for name in &nl.inputs {
+                    let idx = mapping
+                        .index_of(name)
+                        .ok_or_else(|| FitError::UnknownParameter(name.clone()))?;
+                    vals.push(theta[idx]);
+                }
+                let u = nl.kernel.eval_f64(&vals);
+                if !u.is_finite() {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                total += u;
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Add negative log-prior cost AND **minimization gradient** $\nabla_\phi U(\theta(\phi))$
+/// (uphill direction) into `grad_out` using already-decoded `scratch.theta` and `scratch.m_jac`.
+pub(crate) fn add_priors_cost_and_grad(
+    priors: &[Prior],
+    mapping: &ParamMapping,
+    scratch: &EvalScratch,
+    grad_out: &mut [f64],
+) -> Result<f64> {
+    if priors.is_empty() {
+        return Ok(0.0);
+    }
+    let n_total = mapping.n_total();
+    let p = grad_out.len();
+    let theta = &scratch.theta;
+    let m_jac = &scratch.m_jac;
+    let mut total = 0.0_f64;
+
+    for prior in priors {
+        match prior {
+            Prior::Gaussian { param, mean, sigma } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let inv_s = 1.0 / sigma;
+                let z = (theta[idx] - mean) * inv_s;
+                total = 0.5f64.mul_add(z * z, total);
+                let du_dtheta = z * inv_s;
+                for (f, g) in grad_out.iter_mut().enumerate() {
+                    *g = du_dtheta.mul_add(m_jac[f * n_total + idx], *g);
+                }
+            }
+            Prior::SmoothnessL2 {
+                params,
+                order,
+                lambda,
+            } => {
+                if *lambda == 0.0 {
+                    continue;
+                }
+                let idxs: Vec<usize> = params
+                    .iter()
+                    .map(|n| {
+                        mapping
+                            .index_of(n)
+                            .ok_or_else(|| FitError::UnknownParameter(n.clone()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut sum_sq = 0.0_f64;
+                if *order == 1 {
+                    for w in idxs.windows(2) {
+                        let d = theta[w[1]] - theta[w[0]];
+                        sum_sq = d.mul_add(d, sum_sq);
+                        let ld = lambda * d;
+                        for (f, g) in grad_out.iter_mut().enumerate() {
+                            let dm = m_jac[f * n_total + w[1]] - m_jac[f * n_total + w[0]];
+                            *g = ld.mul_add(dm, *g);
+                        }
+                    }
+                } else {
+                    for w in idxs.windows(3) {
+                        let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                        sum_sq = d.mul_add(d, sum_sq);
+                        let ld = lambda * d;
+                        for (f, g) in grad_out.iter_mut().enumerate() {
+                            let dm = (-2.0_f64).mul_add(
+                                m_jac[f * n_total + w[1]],
+                                m_jac[f * n_total + w[2]] + m_jac[f * n_total + w[0]],
+                            );
+                            *g = ld.mul_add(dm, *g);
+                        }
+                    }
+                }
+                total = (0.5 * lambda).mul_add(sum_sq, total);
+            }
+            Prior::Custom(nl) => {
+                let idxs: Vec<usize> = nl
+                    .inputs
+                    .iter()
+                    .map(|n| {
+                        mapping
+                            .index_of(n)
+                            .ok_or_else(|| FitError::UnknownParameter(n.clone()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut d_in = vec![Dual::constant(0.0); idxs.len()];
+                let mut u_val = 0.0_f64;
+                for (f, g_slot) in grad_out.iter_mut().enumerate().take(p) {
+                    let col_off = f * n_total;
+                    for (slot, &ti) in idxs.iter().enumerate() {
+                        d_in[slot] = Dual::new(theta[ti], m_jac[col_off + ti]);
+                    }
+                    let res = nl.kernel.eval_dual(&d_in);
+                    if !res.re.is_finite() || !res.eps.is_finite() {
+                        return Err(FitError::NonFiniteEvaluation);
+                    }
+                    if f == 0 {
+                        u_val = res.re;
+                    }
+                    *g_slot += res.eps;
+                }
+                total += u_val;
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Add quadratic prior Hessian $H_{\text{prior}}$ and descent RHS $-\nabla_\phi U$ into
+/// `(h_mat, rhs)` (and return prior cost $U$).
+pub(crate) fn add_priors_normal_equations(
+    priors: &[Prior],
+    mapping: &ParamMapping,
+    scratch: &EvalScratch,
+    h_mat: &mut DMatrix<f64>,
+    rhs: &mut DVector<f64>,
+) -> Result<f64> {
+    if priors.is_empty() {
+        return Ok(0.0);
+    }
+    let n_total = mapping.n_total();
+    let p = rhs.len();
+    let theta = &scratch.theta;
+    let m_jac = &scratch.m_jac;
+    let mut total = 0.0_f64;
+
+    for prior in priors {
+        match prior {
+            Prior::Gaussian { param, mean, sigma } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let inv_s = 1.0 / sigma;
+                let r = (mean - theta[idx]) * inv_s; // pseudo-residual (target - model)/sigma
+                total = 0.5f64.mul_add(r * r, total);
+                for c in 0..p {
+                    let jc = inv_s * m_jac[c * n_total + idx];
+                    rhs[c] = jc.mul_add(r, rhs[c]);
+                    for k in c..p {
+                        let jk = inv_s * m_jac[k * n_total + idx];
+                        let v = jc.mul_add(jk, h_mat[(c, k)]);
+                        h_mat[(c, k)] = v;
+                        h_mat[(k, c)] = v;
+                    }
+                }
+            }
+            Prior::SmoothnessL2 {
+                params,
+                order,
+                lambda,
+            } => {
+                if *lambda == 0.0 {
+                    continue;
+                }
+                let sqrt_l = lambda.sqrt();
+                let idxs: Vec<usize> = params
+                    .iter()
+                    .map(|n| {
+                        mapping
+                            .index_of(n)
+                            .ok_or_else(|| FitError::UnknownParameter(n.clone()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut row_j = vec![0.0_f64; p];
+                if *order == 1 {
+                    for w in idxs.windows(2) {
+                        let r = -sqrt_l * (theta[w[1]] - theta[w[0]]);
+                        total = 0.5f64.mul_add(r * r, total);
+                        for (c, slot) in row_j.iter_mut().enumerate() {
+                            *slot =
+                                sqrt_l * (m_jac[c * n_total + w[1]] - m_jac[c * n_total + w[0]]);
+                        }
+                        for c in 0..p {
+                            rhs[c] = row_j[c].mul_add(r, rhs[c]);
+                            for k in c..p {
+                                let v = row_j[c].mul_add(row_j[k], h_mat[(c, k)]);
+                                h_mat[(c, k)] = v;
+                                h_mat[(k, c)] = v;
+                            }
+                        }
+                    }
+                } else {
+                    for w in idxs.windows(3) {
+                        let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                        let r = -sqrt_l * d;
+                        total = 0.5f64.mul_add(r * r, total);
+                        for (c, slot) in row_j.iter_mut().enumerate() {
+                            *slot = sqrt_l
+                                * (-2.0_f64).mul_add(
+                                    m_jac[c * n_total + w[1]],
+                                    m_jac[c * n_total + w[2]] + m_jac[c * n_total + w[0]],
+                                );
+                        }
+                        for c in 0..p {
+                            rhs[c] = row_j[c].mul_add(r, rhs[c]);
+                            for k in c..p {
+                                let v = row_j[c].mul_add(row_j[k], h_mat[(c, k)]);
+                                h_mat[(c, k)] = v;
+                                h_mat[(k, c)] = v;
+                            }
+                        }
+                    }
+                }
+            }
+            Prior::Custom(nl) => {
+                // Exact gradient + diagonal Jet2 curvature (PSD-clamped)
+                let idxs: Vec<usize> = nl
+                    .inputs
+                    .iter()
+                    .map(|n| {
+                        mapping
+                            .index_of(n)
+                            .ok_or_else(|| FitError::UnknownParameter(n.clone()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut j_in = vec![Jet2::constant(0.0); idxs.len()];
+                let mut u_val = 0.0_f64;
+                for c in 0..p {
+                    let col_off = c * n_total;
+                    for (slot, &ti) in idxs.iter().enumerate() {
+                        j_in[slot] = Jet2::new(theta[ti], m_jac[col_off + ti], 0.0);
+                    }
+                    let res = nl.kernel.eval_jet2(&j_in);
+                    if !res.val.is_finite() || !res.d1.is_finite() {
+                        return Err(FitError::NonFiniteEvaluation);
+                    }
+                    if c == 0 {
+                        u_val = res.val;
+                    }
+                    rhs[c] -= res.d1;
+                    if res.d2.is_finite() && res.d2 > 0.0 {
+                        h_mat[(c, c)] += res.d2;
+                    }
+                }
+                total += u_val;
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Count how many quadratic pseudo-residual rows `priors` contribute (for direct QR augmentation).
+pub(crate) fn count_quadratic_prior_rows(priors: &[Prior]) -> usize {
+    let mut rows = 0_usize;
+    for prior in priors {
+        match prior {
+            Prior::Gaussian { .. } => rows += 1,
+            Prior::SmoothnessL2 {
+                params,
+                order,
+                lambda,
+            } if *lambda > 0.0 && params.len() > *order => {
+                rows += params.len() - order;
+            }
+            _ => {}
+        }
+    }
+    rows
+}
+
+/// Fill quadratic prior pseudo-residual rows into `jw_mat[row_start..]` and `rw_vec[row_start..]`.
+/// Returns `Ok(prior_cost)` if all priors are quadratic, or `Err` if a `Prior::Custom` is present.
+pub(crate) fn append_quadratic_prior_rows(
+    priors: &[Prior],
+    mapping: &ParamMapping,
+    scratch: &EvalScratch,
+    row_start: usize,
+    jw_mat: &mut DMatrix<f64>,
+    rw_vec: &mut DVector<f64>,
+) -> Result<f64> {
+    let n_total = mapping.n_total();
+    let p = jw_mat.ncols();
+    let theta = &scratch.theta;
+    let m_jac = &scratch.m_jac;
+    let mut row = row_start;
+    let mut total = 0.0_f64;
+
+    for prior in priors {
+        match prior {
+            Prior::Gaussian { param, mean, sigma } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let inv_s = 1.0 / sigma;
+                let r = (mean - theta[idx]) * inv_s;
+                rw_vec[row] = r;
+                for c in 0..p {
+                    jw_mat[(row, c)] = inv_s * m_jac[c * n_total + idx];
+                }
+                total = 0.5f64.mul_add(r * r, total);
+                row += 1;
+            }
+            Prior::SmoothnessL2 {
+                params,
+                order,
+                lambda,
+            } => {
+                if *lambda == 0.0 {
+                    continue;
+                }
+                let sqrt_l = lambda.sqrt();
+                let idxs: Vec<usize> = params
+                    .iter()
+                    .map(|n| {
+                        mapping
+                            .index_of(n)
+                            .ok_or_else(|| FitError::UnknownParameter(n.clone()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if *order == 1 {
+                    for w in idxs.windows(2) {
+                        let r = -sqrt_l * (theta[w[1]] - theta[w[0]]);
+                        rw_vec[row] = r;
+                        for c in 0..p {
+                            jw_mat[(row, c)] =
+                                sqrt_l * (m_jac[c * n_total + w[1]] - m_jac[c * n_total + w[0]]);
+                        }
+                        total = 0.5f64.mul_add(r * r, total);
+                        row += 1;
+                    }
+                } else {
+                    for w in idxs.windows(3) {
+                        let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                        let r = -sqrt_l * d;
+                        rw_vec[row] = r;
+                        for c in 0..p {
+                            jw_mat[(row, c)] = sqrt_l
+                                * (-2.0_f64).mul_add(
+                                    m_jac[c * n_total + w[1]],
+                                    m_jac[c * n_total + w[2]] + m_jac[c * n_total + w[0]],
+                                );
+                        }
+                        total = 0.5f64.mul_add(r * r, total);
+                        row += 1;
+                    }
+                }
+            }
+            Prior::Custom(_) => {
+                return Err(FitError::InvalidConfig(
+                    "Prior::Custom requires normal-equations or gradient-based solve",
+                ));
+            }
+        }
+    }
+    Ok(total)
+}

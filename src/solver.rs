@@ -1,9 +1,12 @@
 //! Pluggable [`Solver<X>`] trait and fluent [`FitBuilder`] API.
 
+use nalgebra::DMatrix;
+
 use crate::error::{FitError, Result};
 use crate::expr::Model;
-use crate::objective::{Loss, Objective, Weights};
+use crate::objective::{Loss, Objective, ResolvedWeights, Weights};
 use crate::params::Parameters;
+use crate::prior::Prior;
 use crate::report::FitReport;
 use crate::solvers::{PoissonFisher, TrustRegionLm};
 use crate::tape::{CompiledModel, EvalScratch};
@@ -15,12 +18,16 @@ pub struct FitProblem<'a, X: Copy + Send + Sync + 'static> {
     pub x: &'a [X],
     /// Observed response values (same length as `x`).
     pub y: &'a [f64],
-    /// Optional precomputed square-root weights $\sqrt{w_i}$ (`None` for the unweighted OLS fast path).
+    /// Optional precomputed square-root weights $\sqrt{w_i}$ (`None` for unweighted OLS or GLS).
     pub sqrt_weights: Option<&'a [f64]>,
+    /// Optional lower Cholesky factor $L$ ($\Sigma_y = L L^T$) for Generalized Least Squares (GLS).
+    pub cov_cholesky: Option<&'a DMatrix<f64>>,
     /// Robust M-estimator loss function applied to least-squares residuals.
     pub loss: Loss,
-    /// Statistical objective to minimize ([`Objective::LeastSquares`] or [`Objective::PoissonCash`]).
+    /// Statistical objective to minimize.
     pub objective: Objective,
+    /// Optional Bayesian log-priors / regularization penalties for MAP estimation.
+    pub priors: &'a [Prior],
     /// Whether to scale the covariance matrix by $s^2 = \text{RSS}/\text{dof}$.
     pub scale_covar: bool,
 }
@@ -48,6 +55,7 @@ pub struct FitBuilder<'a, X: Copy + Send + Sync + 'static = f64> {
     weights: Weights,
     loss: Loss,
     objective: Objective,
+    priors: Vec<Prior>,
     scale_covar: Option<bool>,
     solver: Option<Box<dyn Solver<X>>>,
 }
@@ -63,6 +71,7 @@ impl<'a, X: Copy + Send + Sync + 'static> FitBuilder<'a, X> {
             weights: Weights::Unweighted,
             loss: Loss::Linear,
             objective: Objective::LeastSquares,
+            priors: Vec::new(),
             scale_covar: None,
             solver: None,
         }
@@ -81,8 +90,20 @@ impl<'a, X: Copy + Send + Sync + 'static> FitBuilder<'a, X> {
     }
 
     /// Set the statistical objective (default: [`Objective::LeastSquares`]).
-    pub const fn objective(mut self, objective: Objective) -> Self {
+    pub fn objective(mut self, objective: Objective) -> Self {
         self.objective = objective;
+        self
+    }
+
+    /// Attach a Bayesian log-prior or smoothness regularization penalty (MAP estimation).
+    pub fn prior(mut self, prior: Prior) -> Self {
+        self.priors.push(prior);
+        self
+    }
+
+    /// Attach multiple Bayesian log-priors / regularization penalties.
+    pub fn priors(mut self, priors: impl IntoIterator<Item = Prior>) -> Self {
+        self.priors.extend(priors);
         self
     }
 
@@ -112,8 +133,12 @@ impl<'a, X: Copy + Send + Sync + 'static> FitBuilder<'a, X> {
             return Err(FitError::NonFiniteInput("y"));
         }
         self.loss.validate()?;
+        self.objective.validate(self.y.len())?;
 
         let compiled = self.model.compile(self.params)?;
+        for prior in &self.priors {
+            prior.validate(compiled.mapping())?;
+        }
         let n_free = compiled.n_free();
         if n_free == 0 {
             return Err(FitError::NoFreeParameters);
@@ -125,7 +150,12 @@ impl<'a, X: Copy + Send + Sync + 'static> FitBuilder<'a, X> {
             });
         }
 
-        let sqrt_weights = self.weights.resolve_sqrt_weights(self.y)?;
+        let resolved_w = self.weights.resolve_whitening(self.y)?;
+        let (sqrt_weights, cov_cholesky) = match &resolved_w {
+            ResolvedWeights::Unweighted => (None, None),
+            ResolvedWeights::Diag(sw) => (Some(sw.as_slice()), None),
+            ResolvedWeights::Cholesky(l) => (None, Some(l)),
+        };
         let scale_covar = self.scale_covar.unwrap_or_else(|| {
             self.objective == Objective::LeastSquares && self.weights.default_scale_covar()
         });
@@ -133,15 +163,17 @@ impl<'a, X: Copy + Send + Sync + 'static> FitBuilder<'a, X> {
         let problem = FitProblem {
             x: self.x,
             y: self.y,
-            sqrt_weights: sqrt_weights.as_deref(),
+            sqrt_weights,
+            cov_cholesky,
             loss: self.loss,
-            objective: self.objective,
+            objective: self.objective.clone(),
+            priors: &self.priors,
             scale_covar,
         };
         let mut scratch = EvalScratch::new(&compiled, self.x.len());
         let solver: Box<dyn Solver<X>> = self.solver.unwrap_or_else(|| match self.objective {
-            Objective::LeastSquares => Box::new(TrustRegionLm::default()),
             Objective::PoissonCash => Box::new(PoissonFisher::default()),
+            _ => Box::new(TrustRegionLm::default()),
         });
         solver.solve(&compiled, &problem, &mut scratch)
     }

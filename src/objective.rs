@@ -1,14 +1,16 @@
 //! Weighting schemes (including a dedicated unweighted OLS fast path) and
 //! robust M-estimator loss functions.
 
+use nalgebra::DMatrix;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FitError, Result};
 
 /// Statistical objective minimized by a [`Solver`](crate::solver::Solver).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum Objective {
     /// Weighted or unweighted least squares with optional robust [`Loss`].
     #[default]
@@ -16,11 +18,124 @@ pub enum Objective {
     /// Exact Poisson maximum-likelihood Cash deviance ($C$-statistic):
     /// $C(\theta) = 2\sum_i \left[f_i - y_i - y_i \ln(f_i / y_i)\right]$.
     PoissonCash,
+    /// Heavy-tailed Student-$t$ maximum-likelihood deviance with degrees of freedom $\nu > 0$:
+    /// $D(\theta) = (\nu + 1) \sum_i \ln\!\left(1 + r_i^2 / \nu\right)$.
+    StudentT {
+        /// Student-$t$ degrees of freedom $\nu > 0$ (smaller $\nu$ = heavier tails).
+        nu: f64,
+    },
+    /// Overdispersed Negative Binomial deviance with dispersion $\alpha > 0$
+    /// ($\operatorname{Var}(y_i) = f_i + \alpha f_i^2$).
+    NegativeBinomial {
+        /// Overdispersion parameter $\alpha > 0$ ($\alpha \to 0$ recovers Poisson).
+        alpha: f64,
+    },
+    /// Binomial log-likelihood deviance for proportions $y_i \in [0, 1]$ and
+    /// model probabilities $f_i \in (0, 1)$ (supply trial counts $n_i$ via
+    /// `Weights::Direct(trials)`, or leave unweighted for Bernoulli $n_i = 1$).
+    Binomial,
+    /// Poisson counts with Gaussian-uncertain background (`PG-stat`, Arnaud 1996):
+    /// profiles out each bin's background $\hat{b}_i \ge 0$ analytically.
+    PoissonGaussianBg {
+        /// Measured background count estimate $b_i$ per bin.
+        bg: Vec<f64>,
+        /// Background standard deviation $\sigma_{b,i} > 0$ per bin.
+        bg_sigma: Vec<f64>,
+    },
+    /// Tobit / left-censored Normal negative log-likelihood (scaled by 2) supporting
+    /// upper-limit observations (`upper_limit[i] == true` means $Y_i \le y_i$).
+    CensoredNormal {
+        /// Per-point flag: `true` if `y[i]` is an upper limit, `false` if uncensored.
+        upper_limit: Vec<bool>,
+    },
 }
 
-/// Residual weighting mode for least-squares objectives.
+impl Objective {
+    /// Validate objective parameters against data length `n_points`.
+    pub fn validate(&self, n_points: usize) -> Result<()> {
+        match self {
+            Self::LeastSquares | Self::PoissonCash | Self::Binomial => Ok(()),
+            Self::StudentT { nu } => {
+                if !nu.is_finite() || *nu <= 0.0 {
+                    return Err(FitError::InvalidConfig(
+                        "Objective::StudentT requires finite nu > 0",
+                    ));
+                }
+                Ok(())
+            }
+            Self::NegativeBinomial { alpha } => {
+                if !alpha.is_finite() || *alpha <= 0.0 {
+                    return Err(FitError::InvalidConfig(
+                        "Objective::NegativeBinomial requires finite alpha > 0",
+                    ));
+                }
+                Ok(())
+            }
+            Self::PoissonGaussianBg { bg, bg_sigma } => {
+                if bg.len() != n_points {
+                    return Err(FitError::LengthMismatch {
+                        field: "bg",
+                        expected: n_points,
+                        got: bg.len(),
+                    });
+                }
+                if bg_sigma.len() != n_points {
+                    return Err(FitError::LengthMismatch {
+                        field: "bg_sigma",
+                        expected: n_points,
+                        got: bg_sigma.len(),
+                    });
+                }
+                if bg.iter().any(|v| !v.is_finite()) || bg_sigma.iter().any(|v| !v.is_finite()) {
+                    return Err(FitError::NonFiniteInput("PoissonGaussianBg"));
+                }
+                if bg_sigma.iter().any(|&s| s <= 0.0) {
+                    return Err(FitError::InvalidConfig(
+                        "Objective::PoissonGaussianBg requires strictly positive bg_sigma",
+                    ));
+                }
+                Ok(())
+            }
+            Self::CensoredNormal { upper_limit } => {
+                if upper_limit.len() != n_points {
+                    return Err(FitError::LengthMismatch {
+                        field: "upper_limit",
+                        expected: n_points,
+                        got: upper_limit.len(),
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Human-readable short name for error reporting and summary formatting.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::LeastSquares => "LeastSquares",
+            Self::PoissonCash => "PoissonCash",
+            Self::StudentT { .. } => "StudentT",
+            Self::NegativeBinomial { .. } => "NegativeBinomial",
+            Self::Binomial => "Binomial",
+            Self::PoissonGaussianBg { .. } => "PoissonGaussianBg",
+            Self::CensoredNormal { .. } => "CensoredNormal",
+        }
+    }
+}
+
+/// Resolved observation weighting: unweighted fast path, diagonal $\sqrt{w_i}$,
+/// or lower Cholesky factor $L$ of a full observation covariance $\Sigma_y = L L^T$.
+#[derive(Debug, Clone)]
+pub(crate) enum ResolvedWeights {
+    Unweighted,
+    Diag(Vec<f64>),
+    Cholesky(DMatrix<f64>),
+}
+
+/// Residual weighting mode for least-squares and likelihood objectives.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum Weights {
     /// Ordinary (unweighted) least squares: $w_i = 1$.
     /// Uses a dedicated fast path that skips weight multiplications and defaults
@@ -36,6 +151,9 @@ pub enum Weights {
         /// Strictly positive variance floor preventing division by zero at low counts.
         floor: f64,
     },
+    /// Full symmetric positive-definite observation covariance matrix $\Sigma_y$
+    /// for Generalized Least Squares (GLS) via Cholesky whitening $L^{-1}(y - f)$.
+    Covariance(DMatrix<f64>),
 }
 
 impl Weights {
@@ -101,6 +219,38 @@ impl Weights {
                     y.iter().map(|&yi| 1.0 / yi.max(*floor).sqrt()).collect(),
                 ))
             }
+            Self::Covariance(_) => Err(FitError::InvalidConfig(
+                "Weights::Covariance cannot be resolved as diagonal sqrt weights",
+            )),
+        }
+    }
+
+    /// Resolve weights into either unweighted, diagonal $\sqrt{w_i}$, or lower Cholesky
+    /// whitening factor $L$ for [`Weights::Covariance`].
+    pub(crate) fn resolve_whitening(&self, y: &[f64]) -> Result<ResolvedWeights> {
+        match self {
+            Self::Covariance(cov) => {
+                let m = y.len();
+                if cov.nrows() != m || cov.ncols() != m {
+                    return Err(FitError::LengthMismatch {
+                        field: "covariance",
+                        expected: m,
+                        got: cov.nrows().max(cov.ncols()),
+                    });
+                }
+                if cov.iter().any(|v| !v.is_finite()) {
+                    return Err(FitError::NonFiniteInput("covariance"));
+                }
+                // Symmetrize slightly asymmetric input before Cholesky
+                let sym = (cov + cov.transpose()) * 0.5;
+                let chol = sym.cholesky().ok_or(FitError::InvalidConfig(
+                    "Weights::Covariance matrix must be symmetric positive definite",
+                ))?;
+                Ok(ResolvedWeights::Cholesky(chol.l()))
+            }
+            _ => Ok(self
+                .resolve_sqrt_weights(y)?
+                .map_or(ResolvedWeights::Unweighted, ResolvedWeights::Diag)),
         }
     }
 
@@ -114,6 +264,7 @@ impl Weights {
 /// Robust M-estimator loss function applied to squared weighted residuals $s = r_i^2$.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum Loss {
     /// Standard quadratic loss $\rho(s) = s$.
     #[default]
@@ -175,6 +326,43 @@ impl Loss {
                 let c2 = c * c;
                 let z = s / c2;
                 (c2 * z.atan(), 1.0 / z.mul_add(z, 1.0))
+            }
+        }
+    }
+
+    /// Evaluate `(rho(s), rho'(s), rho''(s))` for squared residual `s = r * r`
+    /// (used for Triggs Hessian and Huber–White sandwich covariance).
+    #[inline]
+    pub fn eval_rho_d1_d2(self, s: f64) -> (f64, f64, f64) {
+        match self {
+            Self::Linear => (s, 1.0, 0.0),
+            Self::SoftL1(c) => {
+                let c2 = c * c;
+                let t = (1.0 + s / c2).sqrt();
+                let d1 = 1.0 / t;
+                let d2 = -0.5 / (c2 * t * t * t);
+                (2.0 * s / (t + 1.0), d1, d2)
+            }
+            Self::Huber(c) => {
+                let c2 = c * c;
+                if s <= c2 {
+                    (s, 1.0, 0.0)
+                } else {
+                    let r = s.sqrt();
+                    (c2.mul_add(-1.0, 2.0 * c * r), c / r, -0.5 * c / (s * r))
+                }
+            }
+            Self::Cauchy(c) => {
+                let c2 = c * c;
+                let z = s / c2;
+                let inv = 1.0 / (1.0 + z);
+                (c2 * z.ln_1p(), inv, -(inv * inv) / c2)
+            }
+            Self::Arctan(c) => {
+                let c2 = c * c;
+                let z = s / c2;
+                let inv = 1.0 / z.mul_add(z, 1.0);
+                (c2 * z.atan(), inv, -2.0 * z * inv * inv / c2)
             }
         }
     }

@@ -6,8 +6,9 @@
 
 use crate::error::{FitError, Result};
 use crate::expr::Model;
-use crate::objective::{Loss, Objective, Weights};
+use crate::objective::{Loss, Objective, ResolvedWeights, Weights};
 use crate::params::Parameters;
+use crate::prior::Prior;
 use crate::report::FitReport;
 use crate::solver::{FitProblem, Solver};
 use crate::tape::{CompiledModel, EvalScratch};
@@ -20,6 +21,9 @@ pub struct BatchConfig {
     pub loss: Loss,
     /// Statistical objective minimized for each dataset in the batch.
     pub objective: Objective,
+    /// Optional Bayesian log-priors / regularization penalties applied to each fit.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub priors: Vec<Prior>,
     /// Override covariance scaling (`None` uses the weighting scheme's default:
     /// `true` for unweighted OLS, `false` when explicit weights/sigmas are supplied).
     pub scale_covar: Option<bool>,
@@ -30,6 +34,7 @@ impl Default for BatchConfig {
         Self {
             loss: Loss::Linear,
             objective: Objective::LeastSquares,
+            priors: Vec::new(),
             scale_covar: None,
         }
     }
@@ -82,16 +87,24 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                 return Err(FitError::NonFiniteInput("y"));
             }
             config.loss.validate()?;
-            let sw = weights.resolve_sqrt_weights(y)?;
+            config.objective.validate(y.len())?;
+            let resolved_w = weights.resolve_whitening(y)?;
+            let (sqrt_weights, cov_cholesky) = match &resolved_w {
+                ResolvedWeights::Unweighted => (None, None),
+                ResolvedWeights::Diag(sw) => (Some(sw.as_slice()), None),
+                ResolvedWeights::Cholesky(l) => (None, Some(l)),
+            };
             let scale_covar = config.scale_covar.unwrap_or_else(|| {
                 config.objective == Objective::LeastSquares && weights.default_scale_covar()
             });
             let problem = FitProblem {
                 x,
                 y,
-                sqrt_weights: sw.as_deref(),
+                sqrt_weights,
+                cov_cholesky,
                 loss: config.loss,
-                objective: config.objective,
+                objective: config.objective.clone(),
+                priors: &config.priors,
                 scale_covar,
             };
             solver.solve(self, &problem, scratch)
@@ -139,16 +152,24 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                 return Err(FitError::NonFiniteInput("y"));
             }
             config.loss.validate()?;
-            let sw = weights.resolve_sqrt_weights(yk)?;
+            config.objective.validate(yk.len())?;
+            let resolved_w = weights.resolve_whitening(yk)?;
+            let (sqrt_weights, cov_cholesky) = match &resolved_w {
+                ResolvedWeights::Unweighted => (None, None),
+                ResolvedWeights::Diag(sw) => (Some(sw.as_slice()), None),
+                ResolvedWeights::Cholesky(l) => (None, Some(l)),
+            };
             let scale_covar = config.scale_covar.unwrap_or_else(|| {
                 config.objective == Objective::LeastSquares && weights.default_scale_covar()
             });
             let problem = FitProblem {
                 x: xk,
                 y: yk,
-                sqrt_weights: sw.as_deref(),
+                sqrt_weights,
+                cov_cholesky,
                 loss: config.loss,
-                objective: config.objective,
+                objective: config.objective.clone(),
+                priors: &config.priors,
                 scale_covar,
             };
             solver.solve(self, &problem, scratch)
@@ -195,18 +216,26 @@ impl<X: Copy + Send + Sync + 'static> Model<X> {
                 return Err(FitError::NonFiniteInput("y"));
             }
             config.loss.validate()?;
+            config.objective.validate(yk.len())?;
             let compiled = self.compile(params)?;
             let mut scratch = EvalScratch::new(&compiled, xk.len());
-            let sw = weights.resolve_sqrt_weights(yk)?;
+            let resolved_w = weights.resolve_whitening(yk)?;
+            let (sqrt_weights, cov_cholesky) = match &resolved_w {
+                ResolvedWeights::Unweighted => (None, None),
+                ResolvedWeights::Diag(sw) => (Some(sw.as_slice()), None),
+                ResolvedWeights::Cholesky(l) => (None, Some(l)),
+            };
             let scale_covar = config.scale_covar.unwrap_or_else(|| {
                 config.objective == Objective::LeastSquares && weights.default_scale_covar()
             });
             let problem = FitProblem {
                 x: xk,
                 y: yk,
-                sqrt_weights: sw.as_deref(),
+                sqrt_weights,
+                cov_cholesky,
                 loss: config.loss,
-                objective: config.objective,
+                objective: config.objective.clone(),
+                priors: &config.priors,
                 scale_covar,
             };
             solver.solve(&compiled, &problem, &mut scratch)

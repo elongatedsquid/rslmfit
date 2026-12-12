@@ -649,6 +649,7 @@ impl<X: Copy + Send + Sync + 'static> std::fmt::Display for FitReport<X> {
         let stat_label = match self.objective {
             Objective::LeastSquares => "chi-square",
             Objective::PoissonCash => "Cash C-stat",
+            _ => "deviance",
         };
         writeln!(f, "    {stat_label:<18} = {:.6e}", self.chisq)?;
         if let Some(rchi) = self.reduced_chisq {
@@ -743,7 +744,7 @@ pub(crate) fn compute_gof_p_value(
     chisq: f64,
     dof: usize,
     scale_covar: bool,
-    objective: Objective,
+    objective: &Objective,
 ) -> Option<f64> {
     if dof == 0
         || (scale_covar && matches!(objective, Objective::LeastSquares))

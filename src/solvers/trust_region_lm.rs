@@ -16,8 +16,9 @@ use crate::report::{FitReport, TerminationReason};
 use crate::solver::{FitProblem, Solver};
 use crate::solvers::PoissonFisher;
 use crate::solvers::common::{
-    assemble_normal_equations, assemble_weighted_system, build_report, eval_scalar_cost,
-    is_step_converged, scaled_gradient_cos_norm,
+    add_priors_to_normal_eqs, assemble_normal_equations, assemble_problem_weighted_system,
+    build_report, eval_problem_cost, is_step_converged, prior_row_count, priors_are_quadratic,
+    scaled_gradient_cos_norm,
 };
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -108,7 +109,7 @@ impl TrustRegionLm {
         scratch: &mut EvalScratch,
         initial_phi: &[f64],
     ) -> Result<FitReport<X>> {
-        if problem.objective == Objective::PoissonCash {
+        if problem.objective == Objective::PoissonCash && problem.priors.is_empty() {
             return PoissonFisher {
                 max_iter: self.max_iter,
                 ftol: self.ftol,
@@ -142,24 +143,33 @@ impl TrustRegionLm {
         let mut rhs_a = DVector::<f64>::zeros(p);
 
         // Direct QR augmented-Jacobian workspace (avoids squaring condition number)
-        let use_qr = self.qr_step && !self.large_residual;
+        let quad_priors = priors_are_quadratic(problem.priors);
+        let n_prior_rows = if quad_priors {
+            prior_row_count(problem.priors)
+        } else {
+            0
+        };
+        let n_rows = m + n_prior_rows;
+        let use_qr = (self.qr_step && !self.large_residual && quad_priors)
+            || problem.cov_cholesky.is_some()
+            || !matches!(problem.objective, Objective::LeastSquares);
         let mut jw_mat = if use_qr {
-            DMatrix::<f64>::zeros(m, p)
+            DMatrix::<f64>::zeros(n_rows, p)
         } else {
             DMatrix::<f64>::zeros(0, 0)
         };
         let mut rw_vec = if use_qr {
-            DVector::<f64>::zeros(m)
+            DVector::<f64>::zeros(n_rows)
         } else {
             DVector::<f64>::zeros(0)
         };
         let mut aug_mat = if use_qr {
-            DMatrix::<f64>::zeros(m + p, p)
+            DMatrix::<f64>::zeros(n_rows + p, p)
         } else {
             DMatrix::<f64>::zeros(0, 0)
         };
         let mut aug_rhs = if use_qr {
-            DVector::<f64>::zeros(m + p)
+            DVector::<f64>::zeros(n_rows + p)
         } else {
             DVector::<f64>::zeros(0)
         };
@@ -180,20 +190,22 @@ impl TrustRegionLm {
         for iter in 0..self.max_iter {
             niter = iter + 1;
 
-            let (vals, jac) = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
+            let _ = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
+            let vals = &scratch.reg_vals[..m];
+            let jac = &scratch.reg_jacs[..m * p];
             nfev += 1;
             njev += 1;
 
             let (cost, g_cos) = if use_qr {
-                let c = assemble_weighted_system(
+                let c = assemble_problem_weighted_system(
                     vals,
                     jac,
-                    problem.y,
-                    problem.sqrt_weights,
-                    problem.loss,
+                    problem,
+                    compiled,
+                    scratch,
                     &mut jw_mat,
                     &mut rw_vec,
-                );
+                )?;
                 grad = jw_mat.transpose() * &rw_vec;
                 let r_norm = if c > 1e-300 { (2.0 * c).sqrt() } else { 0.0 };
                 let mut max_cos = 0.0_f64;
@@ -210,7 +222,7 @@ impl TrustRegionLm {
                 }
                 (c, max_cos)
             } else {
-                let c = assemble_normal_equations(
+                let mut c = assemble_normal_equations(
                     vals,
                     jac,
                     problem.y,
@@ -219,6 +231,15 @@ impl TrustRegionLm {
                     &mut h_mat,
                     &mut grad,
                 );
+                if !problem.priors.is_empty() {
+                    c += add_priors_to_normal_eqs(
+                        problem.priors,
+                        compiled,
+                        scratch,
+                        &mut h_mat,
+                        &mut grad,
+                    )?;
+                }
                 if self.large_residual {
                     if let Some(ref p_prev) = prev_phi {
                         // DGW / NL2SOL secant update for S_k ~ sum_i r_i * Hess(f_i)
@@ -297,18 +318,18 @@ impl TrustRegionLm {
                     let sqrt_lam = lambda.sqrt();
                     for c in 0..p {
                         let inv_dc = 1.0 / diag_scale[c];
-                        for i in 0..m {
+                        for i in 0..n_rows {
                             aug_mat[(i, c)] = jw_mat[(i, c)] * inv_dc;
                         }
                         for r in 0..p {
-                            aug_mat[(m + r, c)] = if r == c { sqrt_lam } else { 0.0 };
+                            aug_mat[(n_rows + r, c)] = if r == c { sqrt_lam } else { 0.0 };
                         }
                     }
-                    for i in 0..m {
+                    for i in 0..n_rows {
                         aug_rhs[i] = rw_vec[i];
                     }
                     for r in 0..p {
-                        aug_rhs[m + r] = 0.0;
+                        aug_rhs[n_rows + r] = 0.0;
                     }
 
                     let qr = aug_mat.clone().qr();
@@ -331,7 +352,10 @@ impl TrustRegionLm {
 
                     let mut a_s_opt = None;
                     if self.geodesic_acceleration
+                        && problem.objective == Objective::LeastSquares
                         && problem.loss.is_linear()
+                        && problem.cov_cholesky.is_none()
+                        && problem.priors.is_empty()
                         && let Ok(Some(_)) =
                             compiled.eval_directional_d2(scratch, problem.x, &phi, v_s.as_slice())
                     {
@@ -341,7 +365,7 @@ impl TrustRegionLm {
                             let swi = problem.sqrt_weights.map_or(1.0, |sw| sw[i]);
                             aug_rhs[i] = -0.5 * swi * f_vv[i];
                         }
-                        for r in 0..p {
+                        for r in 0..(n_rows - m + p) {
                             aug_rhs[m + r] = 0.0;
                         }
                         qr.q_tr_mul(&mut aug_rhs);
@@ -466,20 +490,16 @@ impl TrustRegionLm {
                     phi_try[j] = phi[j] + dphi[j];
                 }
 
-                let Ok(vals_try) = compiled.eval(scratch, problem.x, &phi_try) else {
+                let Ok(_) = compiled.eval(scratch, problem.x, &phi_try) else {
                     lambda *= nu;
                     nu *= 2.0;
                     continue;
                 };
                 nfev += 1;
 
-                let Ok(cost_try) = eval_scalar_cost(
-                    vals_try,
-                    problem.y,
-                    problem.sqrt_weights,
-                    problem.loss,
-                    Objective::LeastSquares,
-                ) else {
+                let Ok(cost_try) =
+                    eval_problem_cost(&scratch.reg_vals[..m], problem, compiled, scratch)
+                else {
                     lambda *= nu;
                     nu *= 2.0;
                     continue;

@@ -81,8 +81,10 @@ pub mod confidence;
 pub mod error;
 pub mod expr;
 pub mod models;
+pub mod multi_output;
 pub mod objective;
 pub mod params;
+pub mod prior;
 pub mod report;
 pub mod solver;
 pub mod solvers;
@@ -100,8 +102,10 @@ pub use confidence::{
 };
 pub use error::{FitError, Result};
 pub use expr::{BinaryOp, Model};
+pub use multi_output::{ChannelPoint, ComplexModel, MultiOutputModel};
 pub use objective::{Loss, Objective, Weights};
 pub use params::{DerivedId, ParamId, ParamKey, ParamMapping, Parameter, Parameters, Tie};
+pub use prior::Prior;
 pub use report::{DerivedValue, FTestResult, FitReport, FitSummary, LrtResult, TerminationReason};
 pub use solver::{FitBuilder, FitProblem, Solver};
 pub use solvers::{

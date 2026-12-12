@@ -87,9 +87,9 @@ impl ProfileOptions {
         self
     }
 
-    /// Set the statistical [`Objective`] (`LeastSquares` or `PoissonCash`).
+    /// Set the statistical [`Objective`] (`LeastSquares`, `PoissonCash`, etc.).
     #[must_use]
-    pub const fn with_objective(mut self, objective: Objective) -> Self {
+    pub fn with_objective(mut self, objective: Objective) -> Self {
         self.objective = objective;
         self
     }
@@ -266,7 +266,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 y,
                 sw.as_deref(),
                 options.loss,
-                options.objective,
+                &options.objective,
             )
             .ok()?;
             return Some(2.0f64.mul_add(c, -self.objective_cost).max(0.0));
@@ -277,15 +277,15 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             .fit(&p_fixed, x, y)
             .weights(options.weights.clone())
             .loss(options.loss)
-            .objective(options.objective)
+            .objective(options.objective.clone())
             .scale_covar(self.scale_covar);
         let rep = match options.objective {
-            Objective::LeastSquares => builder
-                .solver(TrustRegionLm::default().with_max_iter(100))
-                .run()
-                .ok()?,
             Objective::PoissonCash => builder
                 .solver(PoissonFisher::default().with_max_iter(100))
+                .run()
+                .ok()?,
+            _ => builder
+                .solver(TrustRegionLm::default().with_max_iter(100))
                 .run()
                 .ok()?,
         };

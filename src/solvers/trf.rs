@@ -10,12 +10,11 @@
 use nalgebra::{DMatrix, DVector};
 
 use crate::error::{FitError, Result};
-use crate::objective::Objective;
 use crate::report::{FitReport, TerminationReason};
 use crate::solver::{FitProblem, Solver};
 use crate::solvers::common::{
-    POISSON_MODEL_FLOOR, assemble_weighted_system, build_report, cash_deviance, eval_scalar_cost,
-    is_step_converged,
+    assemble_problem_weighted_system, build_report, eval_problem_cost, is_step_converged,
+    prior_row_count, priors_are_quadratic,
 };
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -155,10 +154,19 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
         let mut jv_cl = vec![0.0_f64; p];
         let mut g_min = vec![0.0_f64; p];
 
-        let mut jw_mat = DMatrix::<f64>::zeros(m, p);
-        let mut rw_vec = DVector::<f64>::zeros(m);
-        let mut aug_mat = DMatrix::<f64>::zeros(m + p, p);
-        let mut aug_rhs = DVector::<f64>::zeros(m + p);
+        let n_prior_rows = if priors_are_quadratic(problem.priors) {
+            prior_row_count(problem.priors)
+        } else {
+            return Err(FitError::InvalidConfig(
+                "Trf supports Gaussian and SmoothnessL2 priors; use Lbfgs/LbfgsB for Prior::Custom",
+            ));
+        };
+        let n_rows = m + n_prior_rows;
+
+        let mut jw_mat = DMatrix::<f64>::zeros(n_rows, p);
+        let mut rw_vec = DVector::<f64>::zeros(n_rows);
+        let mut aug_mat = DMatrix::<f64>::zeros(n_rows + p, p);
+        let mut aug_rhs = DVector::<f64>::zeros(n_rows + p);
 
         let mut lambda = self.initial_lambda;
         let mut nu = 2.0_f64;
@@ -170,32 +178,19 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
         for iter in 0..self.max_iter {
             niter = iter + 1;
 
-            let (vals, jac) = raw_compiled.eval_and_jacobian(&mut raw_scratch, problem.x, &x)?;
+            let _ = raw_compiled.eval_and_jacobian(&mut raw_scratch, problem.x, &x)?;
             nfev += 1;
             njev += 1;
 
-            let cost = match problem.objective {
-                Objective::LeastSquares => assemble_weighted_system(
-                    vals,
-                    jac,
-                    problem.y,
-                    problem.sqrt_weights,
-                    problem.loss,
-                    &mut jw_mat,
-                    &mut rw_vec,
-                ),
-                Objective::PoissonCash => {
-                    let dev = cash_deviance(vals, problem.y)?;
-                    for i in 0..m {
-                        let inv_sqrt_f = 1.0 / vals[i].max(POISSON_MODEL_FLOOR).sqrt();
-                        rw_vec[i] = (problem.y[i] - vals[i]) * inv_sqrt_f;
-                        for c in 0..p {
-                            jw_mat[(i, c)] = jac[c * m + i] * inv_sqrt_f;
-                        }
-                    }
-                    0.5 * dev
-                }
-            };
+            let cost = assemble_problem_weighted_system(
+                &raw_scratch.reg_vals[..m],
+                &raw_scratch.reg_jacs[..m * p],
+                problem,
+                &raw_compiled,
+                &raw_scratch,
+                &mut jw_mat,
+                &mut rw_vec,
+            )?;
 
             // Descent RHS grad = J_w^T r_w = -nabla E(x)
             let grad = jw_mat.transpose() * &rw_vec;
@@ -252,7 +247,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                 let sqrt_lam = lambda.sqrt();
                 for c in 0..p {
                     let sc = eff_scale[c];
-                    for i in 0..m {
+                    for i in 0..n_rows {
                         aug_mat[(i, c)] = jw_mat[(i, c)] * sc;
                     }
                     // Include Coleman-Li curvature term |g_c| * |jv_c| in diagonal damping
@@ -260,14 +255,14 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                         / (diag_scale[c] * diag_scale[c]).max(1e-60);
                     let diag_damp = lambda.mul_add(1.0, cl_curv).max(0.0).sqrt().max(sqrt_lam);
                     for r in 0..p {
-                        aug_mat[(m + r, c)] = if r == c { diag_damp } else { 0.0 };
+                        aug_mat[(n_rows + r, c)] = if r == c { diag_damp } else { 0.0 };
                     }
                 }
-                for i in 0..m {
+                for i in 0..n_rows {
                     aug_rhs[i] = rw_vec[i];
                 }
                 for r in 0..p {
-                    aug_rhs[m + r] = 0.0;
+                    aug_rhs[n_rows + r] = 0.0;
                 }
 
                 let qr = aug_mat.clone().qr();
@@ -300,15 +295,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
 
                 let eval_cand = |cand: &[f64], sc: &mut EvalScratch, nfev: &mut usize| -> Option<f64> {
                     *nfev += 1;
-                    let vals_try = raw_compiled.eval(sc, problem.x, cand).ok()?;
-                    eval_scalar_cost(
-                        vals_try,
-                        problem.y,
-                        problem.sqrt_weights,
-                        problem.loss,
-                        problem.objective,
-                    )
-                    .ok()
+                    let _ = raw_compiled.eval(sc, problem.x, cand).ok()?;
+                    eval_problem_cost(&sc.reg_vals[..m], problem, &raw_compiled, sc).ok()
                 };
 
                 let cost_proj = eval_cand(&x_proj, &mut raw_scratch, &mut nfev);
