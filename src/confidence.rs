@@ -188,6 +188,7 @@ pub struct ProfileContourGrid2D {
 fn resolve_profile_threshold(
     dof: usize,
     reduced_chisq: Option<f64>,
+    scale_covar: bool,
     options: &ProfileOptions,
     min_joint_params: usize,
 ) -> Result<(f64, f64, f64, f64)> {
@@ -214,8 +215,7 @@ fn resolve_profile_threshold(
     };
 
     let p_clamped = confidence.clamp(1e-15, 1.0 - 1e-15);
-    let use_f = matches!(options.objective, Objective::LeastSquares)
-        && options.weights.default_scale_covar();
+    let use_f = matches!(options.objective, Objective::LeastSquares) && scale_covar;
 
     if !use_f {
         let crit = if options.confidence.is_none() && k == 1 {
@@ -269,7 +269,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 options.objective,
             )
             .ok()?;
-            return Some(2.0f64.mul_add(c, -self.chisq).max(0.0));
+            return Some(2.0f64.mul_add(c, -self.objective_cost).max(0.0));
         }
         let builder = self
             .compiled
@@ -277,7 +277,8 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             .fit(&p_fixed, x, y)
             .weights(options.weights.clone())
             .loss(options.loss)
-            .objective(options.objective);
+            .objective(options.objective)
+            .scale_covar(self.scale_covar);
         let rep = match options.objective {
             Objective::LeastSquares => builder
                 .solver(TrustRegionLm::default().with_max_iter(100))
@@ -288,7 +289,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 .run()
                 .ok()?,
         };
-        Some((rep.chisq - self.chisq).max(0.0))
+        Some((rep.objective_cost - self.objective_cost).max(0.0))
     }
 
     /// Compute an asymmetric 1D profile confidence interval for `key`.
@@ -305,8 +306,13 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         options: &ProfileOptions,
     ) -> Result<ProfileInterval> {
         options.loss.validate()?;
-        let (confidence, sigma_level, delta_target, step_mult) =
-            resolve_profile_threshold(self.dof, self.reduced_chisq, options, 1)?;
+        let (confidence, sigma_level, delta_target, step_mult) = resolve_profile_threshold(
+            self.dof,
+            self.reduced_chisq,
+            self.scale_covar,
+            options,
+            1,
+        )?;
 
         let name = key.as_param_name();
         let best = self.value(name)?;
@@ -363,7 +369,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             }
 
             if !bracketed {
-                return (hi_v, false);
+                return (lo_v, false);
             }
 
             let tol = 1e-5 * stderr;
@@ -553,8 +559,13 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             ));
         }
 
-        let (confidence, _, critical_delta, _) =
-            resolve_profile_threshold(self.dof, self.reduced_chisq, options, 2)?;
+        let (confidence, _, critical_delta, _) = resolve_profile_threshold(
+            self.dof,
+            self.reduced_chisq,
+            self.scale_covar,
+            options,
+            2,
+        )?;
 
         let px_meta = self
             .params
@@ -565,21 +576,34 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             .get(name_y)
             .ok_or_else(|| FitError::UnknownParameter(name_y.to_owned()))?;
 
-        let mut delta_stat = Vec::with_capacity(grid_y.len());
-        for &gy in grid_y {
-            let mut row = Vec::with_capacity(grid_x.len());
-            for &gx in grid_x {
-                if gx < px_meta.min || gx > px_meta.max || gy < py_meta.min || gy > py_meta.max {
-                    row.push(f64::INFINITY);
-                    continue;
-                }
-                let val = self
-                    .eval_fixed_profile_delta(&[(name_x, gx), (name_y, gy)], x, y, options)
-                    .unwrap_or(f64::INFINITY);
-                row.push(val);
+        let eval_cell = |gx: f64, gy: f64| -> f64 {
+            if gx < px_meta.min || gx > px_meta.max || gy < py_meta.min || gy > py_meta.max {
+                return f64::INFINITY;
             }
-            delta_stat.push(row);
-        }
+            self.eval_fixed_profile_delta(&[(name_x, gx), (name_y, gy)], x, y, options)
+                .unwrap_or(f64::INFINITY)
+        };
+
+        #[cfg(feature = "parallel")]
+        let delta_stat: Vec<Vec<f64>> = {
+            use rayon::prelude::*;
+            let nx = grid_x.len();
+            let coords: Vec<(f64, f64)> = grid_y
+                .iter()
+                .flat_map(|&gy| grid_x.iter().map(move |&gx| (gx, gy)))
+                .collect();
+            let flat: Vec<f64> = coords
+                .into_par_iter()
+                .map(|(gx, gy)| eval_cell(gx, gy))
+                .collect();
+            flat.chunks(nx).map(<[f64]>::to_vec).collect()
+        };
+
+        #[cfg(not(feature = "parallel"))]
+        let delta_stat: Vec<Vec<f64>> = grid_y
+            .iter()
+            .map(|&gy| grid_x.iter().map(|&gx| eval_cell(gx, gy)).collect())
+            .collect();
 
         Ok(ProfileContourGrid2D {
             param_x: name_x.to_owned(),

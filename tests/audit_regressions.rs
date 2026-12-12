@@ -435,3 +435,191 @@ fn w6_w8_s1_s3_s7_validation_sum_ridders_prefix_collision_and_serde() {
     assert_eq!(rep_b.value(g2.amplitude()).unwrap(), 0.0);
     assert!(rep_b.at_boundary.contains(&g2.amplitude().as_str().to_owned()));
 }
+
+#[test]
+fn audit2_masked_weights_exclude_zero_weight_points_from_stats() {
+    let line = Linear::new("l_");
+    let model = Model::from(line.clone());
+    let params = model.make_params().unwrap();
+
+    // 10 clean points + 5 huge outlier points masked with weight 0.0
+    let mut x: Vec<f64> = (0..10).map(f64::from).collect();
+    let mut y: Vec<f64> = x.iter().map(|&xi| 2.0 * xi + 3.0).collect();
+    let mut w = vec![1.0_f64; 10];
+    for k in 0..5 {
+        x.push(10.0 + f64::from(k));
+        y.push(1e6);
+        w.push(0.0);
+    }
+
+    let rep = model
+        .fit(&params, &x, &y)
+        .weights(Weights::Direct(w))
+        .run()
+        .unwrap();
+    assert!(rep.converged());
+    assert_eq!(rep.n_data(), 10);
+    assert_eq!(rep.dof, 8); // 10 active - 2 free params (not 15 - 2 = 13!)
+    assert!(rep.rss < 1e-12, "masked outliers leaked into rss={}", rep.rss);
+    assert!((rep.r_squared - 1.0).abs() < 1e-12);
+    assert!((rep.value(line.slope()).unwrap() - 2.0).abs() < 1e-8);
+    assert!((rep.value(line.intercept()).unwrap() - 3.0).abs() < 1e-8);
+}
+
+#[test]
+fn audit2_profile_ci_robust_scale_covar_lrt_residuals_prediction_band_and_display() {
+    let line = Linear::new("l_");
+    let model = Model::from(line.clone());
+    let params = model.make_params().unwrap();
+
+    let x: Vec<f64> = (0..20).map(f64::from).collect();
+    let y: Vec<f64> = x
+        .iter()
+        .enumerate()
+        .map(|(i, &xi)| 1.5 * xi + 2.0 + if i % 2 == 0 { 0.3 } else { -0.3 })
+        .collect();
+
+    // Explicit scale_covar(false) override on unweighted fit -> profile CI must use chi2(1), not F
+    let rep_unscaled = model
+        .fit(&params, &x, &y)
+        .scale_covar(false)
+        .run()
+        .unwrap();
+    let ci_unscaled = rep_unscaled
+        .profile_confidence_interval(
+            line.slope(),
+            &x,
+            &y,
+            &ProfileOptions::default().with_sigma_level(1.0),
+        )
+        .unwrap();
+    assert!((ci_unscaled.critical_delta - 1.0).abs() < 1e-12);
+
+    // Robust Huber profile CI must bracket cleanly using consistent objective_cost
+    let rep_huber = model
+        .fit(&params, &x, &y)
+        .loss(Loss::Huber(1.0))
+        .run()
+        .unwrap();
+    let ci_huber = rep_huber
+        .profile_confidence_interval(
+            line.slope(),
+            &x,
+            &y,
+            &ProfileOptions::default().with_loss(Loss::Huber(1.0)),
+        )
+        .unwrap();
+    assert!(ci_huber.lower < ci_huber.best && ci_huber.best < ci_huber.upper);
+
+    // Residuals, weighted residuals, prediction band (wider than confidence band), Display & FitSummary
+    let res = rep_huber.residuals(&x, &y).unwrap();
+    assert_eq!(res.len(), x.len());
+    let wres = rep_huber
+        .weighted_residuals(&x, &y, &Weights::Sigma(vec![0.5; x.len()]))
+        .unwrap();
+    assert!((wres[0] - 2.0 * res[0]).abs() < 1e-12);
+
+    let (cl, cu) = rep_huber.eval_confidence_band(&x, 0.95).unwrap();
+    let (pl, pu) = rep_huber.eval_prediction_band(&x, 0.95).unwrap();
+    for i in 0..x.len() {
+        assert!(pl[i] < cl[i] && pu[i] > cu[i]);
+    }
+
+    let rendered = format!("{rep_huber}");
+    assert!(rendered.contains("[[Fit Statistics]]"));
+    assert!(rendered.contains("[[Variables]]"));
+    assert!(rendered.contains("l_slope"));
+
+    #[cfg(feature = "serde")]
+    {
+        let summary = rep_huber.summary();
+        let json = serde_json::to_string(&summary).unwrap();
+        let rt: rslmfit::FitSummary = serde_json::from_str(&json).unwrap();
+        assert_eq!(rt.n_data, rep_huber.n_data());
+        assert_eq!(rt.dof, rep_huber.dof);
+    }
+
+    // Likelihood-ratio test for nested PoissonCash models + f_test rejection on PoissonCash
+    let x_p: Vec<f64> = (0..25).map(f64::from).collect();
+    let y_p: Vec<f64> = x_p
+        .iter()
+        .map(|&xi| 10.0 + 30.0 * (-0.5 * ((xi - 12.0) / 2.5).powi(2)).exp())
+        .collect();
+    let bkg = Constant::new("b_");
+    let pk = Gaussian::new("p_");
+    let m_null = Model::from(bkg.clone());
+    let mut p_null = m_null.make_params().unwrap();
+    p_null.set(bkg.c0(), 12.0).unwrap().min(0.1).unwrap();
+    let rep_null = m_null
+        .fit(&p_null, &x_p, &y_p)
+        .objective(Objective::PoissonCash)
+        .run()
+        .unwrap();
+
+    let m_full = pk.clone() + bkg.clone();
+    let mut p_full = m_full.make_params().unwrap();
+    p_full.set(bkg.c0(), 10.0).unwrap().min(0.1).unwrap();
+    p_full.set(pk.amplitude(), 25.0).unwrap().min(0.0).unwrap();
+    p_full.set(pk.center(), 12.0).unwrap();
+    p_full.set(pk.sigma(), 2.5).unwrap();
+    let rep_full = m_full
+        .fit(&p_full, &x_p, &y_p)
+        .objective(Objective::PoissonCash)
+        .run()
+        .unwrap();
+
+    assert!(matches!(
+        rep_full.f_test(&rep_null),
+        Err(FitError::IncompatibleObjective { .. })
+    ));
+    let lrt = rep_full.likelihood_ratio_test(&rep_null).unwrap();
+    assert_eq!(lrt.df, 3);
+    assert!(lrt.delta_stat > 50.0);
+    assert!(lrt.p_value < 1e-10);
+}
+
+#[test]
+fn audit2_batch_poisson_scale_covar_heterogeneous_and_small_scale_de() {
+    let line = Linear::new("l_");
+    let model = Model::from(line.clone());
+    let mut params = model.make_params().unwrap();
+    params.set(line.slope(), 0.2).unwrap().min(0.0).unwrap();
+    params.set(line.intercept(), 5.0).unwrap().min(0.1).unwrap();
+    let compiled = model.compile(&params).unwrap();
+
+    let x1 = [0.0, 1.0, 2.0, 3.0, 4.0];
+    let y1 = [5.0, 5.5, 6.0, 6.5, 7.0];
+    let x2 = [0.0, 2.0, 4.0, 6.0];
+    let y2 = [10.0, 12.0, 14.0, 16.0];
+
+    let cfg = rslmfit::BatchConfig {
+        objective: Objective::PoissonCash,
+        ..rslmfit::BatchConfig::default()
+    };
+    let reps = compiled.fit_batch_heterogeneous(
+        &rslmfit::PoissonFisher::default(),
+        &[
+            (&x1[..], &y1[..], Weights::Unweighted),
+            (&x2[..], &y2[..], Weights::Unweighted),
+        ],
+        &cfg,
+    );
+    assert!((reps[0].as_ref().unwrap().value(line.slope()).unwrap() - 0.5).abs() < 1e-6);
+    assert!((reps[1].as_ref().unwrap().value(line.slope()).unwrap() - 1.0).abs() < 1e-6);
+    assert!(reps[0].as_ref().unwrap().p_value.is_some());
+
+    // Small-magnitude data with DifferentialEvolution must not prematurely terminate on gen 1
+    let x_s: Vec<f64> = (0..20).map(f64::from).collect();
+    let y_s: Vec<f64> = x_s.iter().map(|&xi| 1e-5 * (2.0 * xi + 3.0)).collect();
+    let mut p_s = model.make_params().unwrap();
+    p_s.set(line.slope(), 0.0).unwrap();
+    p_s.set(line.intercept(), 0.0).unwrap();
+    let rep_de = model
+        .fit(&p_s, &x_s, &y_s)
+        .solver(DifferentialEvolution::default().with_max_generations(60))
+        .run()
+        .unwrap();
+    assert!(rep_de.converged());
+    assert!((rep_de.value(line.slope()).unwrap() - 2e-5).abs() < 1e-10);
+    assert!((rep_de.value(line.intercept()).unwrap() - 3e-5).abs() < 1e-10);
+}
