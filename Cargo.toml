@@ -15,6 +15,10 @@ default = ["parallel", "serde"]
 parallel = ["dep:rayon"]
 serde = ["dep:serde", "nalgebra/serde-serialize"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--html-in-header", "katex-header.html"]
+
 [dependencies]
 libm = "0.2.16"
 nalgebra = "0.35.0"
