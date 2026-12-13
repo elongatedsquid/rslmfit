@@ -6,7 +6,7 @@ Traces the core zero-allocation `rslmfit` fitting pipeline from algebraic model 
 sequenceDiagram
     participant USER as Caller
     participant MOD as Model (expr.rs)
-    participant PAR as Parameters (params.rs)
+    participant PARAMS as Parameters (params.rs)
     participant TAPE as CompiledModel + EvalScratch (tape.rs)
     participant BLD as FitBuilder (solver.rs)
     participant SLV as Solver (e.g. TrustRegionLm)
@@ -14,11 +14,11 @@ sequenceDiagram
 
     Note over USER,COM: 1. Compose & Parameterize
     USER->>MOD: Combine built-in or custom Components (+ - * / sum)
-    USER->>PAR: model.make_params() · set values, bounds, vary, Tie constraints
+    USER->>PARAMS: model.make_params() · set values, bounds, vary, Tie constraints
     USER->>BLD: model.fit(&params, &x, &y).weights(...).loss(...).priors(...).solver(...)
 
     Note over USER,COM: 2. Compile Bytecode Tape & Validate
-    BLD->>PAR: Compile ParamMapping (topological CompiledTie order + BoundTransform)
+    BLD->>PARAMS: Compile ParamMapping (topological CompiledTie order + BoundTransform)
     BLD->>TAPE: Model::compile(&params) -> flat CompiledLeaves + TapeOps (Send + Sync)
     BLD->>TAPE: Allocate single reusable EvalScratch slab
     BLD->>BLD: Validate x/y/priors + Weights::resolve_whitening (Diag or GLS Cholesky)

@@ -31,25 +31,27 @@ flowchart TD
     REP["solvers/common::build_report() -> FitReport"]
 
     START --> EXP
-    EXP -- "No" --> OBJ_CHK
-    OBJ_CHK -- "Yes" --> DEF_PF --> REP
-    OBJ_CHK -- "No" --> DEF_LM --> REP
+    EXP -->|"No"| OBJ_CHK
+    OBJ_CHK -->|"Yes"| DEF_PF
+    DEF_PF --> REP
+    OBJ_CHK -->|"No"| DEF_LM
+    DEF_LM --> REP
 
-    EXP -- "Yes" --> META
-    EXP -- "Yes" --> LOCAL
+    EXP -->|"Yes"| META
+    EXP -->|"Yes"| LOCAL
 
     AL --> LOCAL
     MS --> LOCAL
     BH --> LOCAL
-    DE -. "polish" .-> DEF_PF
-    DE -. "polish" .-> DEF_LM
+    DE -.->|"polish"| DEF_PF
+    DE -.->|"polish"| DEF_LM
 
-    LM_C -- "Yes (delegate)" --> DEF_PF
-    LM_C -- "No" --> DEF_LM
+    LM_C -->|"Yes (delegate)"| DEF_PF
+    LM_C -->|"No"| DEF_LM
 
     VP --> VP_OK
-    VP_OK -- "Yes" --> REP
-    VP_OK -- "No (fallback)" --> DEF_LM
+    VP_OK -->|"Yes"| REP
+    VP_OK -->|"No (fallback)"| DEF_LM
 
     TRF --> REP
     LBFGS --> REP

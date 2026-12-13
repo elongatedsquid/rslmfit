@@ -62,10 +62,10 @@ flowchart TD
     LBFGS --> COMMON
     NM --> COMMON
     VP --> COMMON
-    VP -. "fallback" .-> LM
+    VP -.->|"fallback"| LM
     SP --> COMMON
-    DE -. "polish" .-> LM
-    DE -. "polish" .-> PF
+    DE -.->|"polish"| LM
+    DE -.->|"polish"| PF
     MS --> TRAIT
     BH --> TRAIT
     AL --> TRAIT

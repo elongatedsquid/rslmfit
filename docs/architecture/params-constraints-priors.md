@@ -30,15 +30,15 @@ flowchart TD
 
     PID --> PARAM --> PSET
     TIE --> PSET
-    PSET -- "compile()" --> MAP
+    PSET -->|"compile()"| MAP
     AD --> MAP
-    PSET -. "validation" .-> FERR
+    PSET -.->|"validation"| FERR
 
     PR --> PREVAL
     MAP --> PREVAL
     AD --> PREVAL
 
     CENUM --> KERN
-    KERN -- "adapts into Prior::Custom" --> PR
-    AL -- "delegates inner solves to S: Solver" --> PREVAL
+    KERN -->|"adapts into Prior::Custom"| PR
+    AL -->|"delegates inner solves to S: Solver"| PREVAL
 ```

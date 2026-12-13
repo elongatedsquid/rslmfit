@@ -43,7 +43,7 @@ flowchart TD
     MD --> CT
 
     CT --> NODE --> MODEL
-    MODEL -- "Model::compile(&Parameters)" --> CMOD
+    MODEL -->|"Model::compile(&Parameters)"| CMOD
     CMOD --> LEAF
     CMOD --> OP
     CMOD <--> SCR

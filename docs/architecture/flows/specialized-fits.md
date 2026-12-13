@@ -27,8 +27,10 @@ flowchart TD
         O_EX["ExactOdr: joint optimization over model params + latent x-errors delta_x -> TrustRegionLm"]
         O_OUT["OdrReport"]
         O_IN --> O_METH
-        O_METH -- "EffectiveVariance" --> O_EV --> O_OUT
-        O_METH -- "ExactOdr" --> O_EX --> O_OUT
+        O_METH -->|"EffectiveVariance"| O_EV
+        O_EV --> O_OUT
+        O_METH -->|"ExactOdr"| O_EX
+        O_EX --> O_OUT
     end
 
     subgraph BATCH["4. Parallel Zero-Alloc Batch Fitting (batch.rs)"]

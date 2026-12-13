@@ -35,17 +35,17 @@ flowchart TD
 
     REP --> PI
     REP --> C2D
-    PI -- "fix target + refit nuisance via FitBuilder (LM / PoissonFisher)" --> FBLD["solver.rs (FitBuilder)"]
-    C2D -- "grid refits" --> FBLD
+    PI -->|"fix target + refit nuisance via FitBuilder (LM / PoissonFisher)"| FBLD["solver.rs (FitBuilder)"]
+    C2D -->|"grid refits"| FBLD
 
     REP --> BR
     BM --> BR
-    BR -- "warm-start compiled.with_initial_phi + subset_weights" --> SLV["Solver::solve"]
-    MSEL -- "subset_weights" --> BR
+    BR -->|"warm-start compiled.with_initial_phi + subset_weights"| SLV["Solver::solve"]
+    MSEL -->|"subset_weights"| BR
 
     REP --> ES --> CH
-    ES -- "log-posterior" --> COM["solvers/common.rs + prior.rs + ParamMapping"]
+    ES -->|"log-posterior"| COM["solvers/common.rs + prior.rs + ParamMapping"]
 
     REP --> CMP
-    CV -- "compile once + fold solves" --> SLV
+    CV -->|"compile once + fold solves"| SLV
 ```

@@ -30,8 +30,8 @@ flowchart TD
     FBH --> SLV
     FBP --> SLV
 
-    T_CORE -. "verifies" .-> TAPE
-    T_SLV -. "verifies" .-> SLV
-    T_ADV -. "verifies" .-> SLV
-    T_INF -. "verifies" .-> SLV
+    T_CORE -.->|"verifies"| TAPE
+    T_SLV -.->|"verifies"| SLV
+    T_ADV -.->|"verifies"| SLV
+    T_INF -.->|"verifies"| SLV
 ```
