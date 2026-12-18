@@ -8,12 +8,15 @@
 //! - Nielsen continuous damping update $\lambda \leftarrow \lambda \max(1/3, 1 - (2\rho - 1)^3)$
 //! - Optional Transtrum–Sethna Geodesic Acceleration via exact [`Jet2`](crate::autodiff::Jet2)
 
+use std::fmt;
+use std::sync::Arc;
+
 use nalgebra::{DMatrix, DVector};
 
 use crate::error::{FitError, Result};
 use crate::objective::Objective;
 use crate::report::{FitReport, TerminationReason};
-use crate::solver::{FitProblem, Solver};
+use crate::solver::{CallbackAction, FitProblem, IterationInfo, Solver};
 use crate::solvers::PoissonFisher;
 use crate::solvers::common::{
     add_priors_to_normal_eqs, assemble_normal_equations, assemble_problem_weighted_system,
@@ -22,8 +25,11 @@ use crate::solvers::common::{
 };
 use crate::tape::{CompiledModel, EvalScratch};
 
+/// Shared iteration callback type for [`TrustRegionLm`].
+pub type IterationCallback = Arc<dyn Fn(&IterationInfo) -> CallbackAction + Send + Sync>;
+
 /// Trust-Region Levenberg-Marquardt optimizer.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TrustRegionLm {
     /// Maximum number of outer Levenberg-Marquardt iterations (default `300`).
     pub max_iter: usize,
@@ -48,6 +54,28 @@ pub struct TrustRegionLm {
     /// Enable Dennis–Gay–Welsch (`NL2SOL`) secant residual-curvature augmentation
     /// $S_k \approx \sum_i r_i \nabla^2 f_i$ for large-residual problems (default `false`).
     pub large_residual: bool,
+    /// Record per-iteration total objective cost in [`FitReport::cost_history`] (default `false`).
+    pub record_history: bool,
+    pub(crate) callback: Option<IterationCallback>,
+}
+
+impl fmt::Debug for TrustRegionLm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrustRegionLm")
+            .field("max_iter", &self.max_iter)
+            .field("ftol", &self.ftol)
+            .field("xtol", &self.xtol)
+            .field("gtol", &self.gtol)
+            .field("initial_lambda", &self.initial_lambda)
+            .field("max_lambda", &self.max_lambda)
+            .field("geodesic_acceleration", &self.geodesic_acceleration)
+            .field("max_accel_ratio", &self.max_accel_ratio)
+            .field("qr_step", &self.qr_step)
+            .field("large_residual", &self.large_residual)
+            .field("record_history", &self.record_history)
+            .field("has_callback", &self.callback.is_some())
+            .finish()
+    }
 }
 
 impl Default for TrustRegionLm {
@@ -63,6 +91,8 @@ impl Default for TrustRegionLm {
             max_accel_ratio: 0.75,
             qr_step: true,
             large_residual: false,
+            record_history: false,
+            callback: None,
         }
     }
 }
@@ -100,6 +130,22 @@ impl TrustRegionLm {
         self
     }
 
+    /// Enable or disable recording the objective cost at each outer iteration in
+    /// [`FitReport::cost_history`].
+    pub const fn with_record_history(mut self, enabled: bool) -> Self {
+        self.record_history = enabled;
+        self
+    }
+
+    /// Attach a per-iteration observer / early-stopping callback.
+    pub fn with_callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(&IterationInfo) -> CallbackAction + Send + Sync + 'static,
+    {
+        self.callback = Some(Arc::new(callback));
+        self
+    }
+
     /// Run LM starting from an explicit latent vector `initial_phi` (used by
     /// `GlobalThenLocal` polish and `VarPro`).
     pub(crate) fn solve_from_phi<X: Copy + Send + Sync + 'static>(
@@ -126,7 +172,13 @@ impl TrustRegionLm {
         if p == 0 {
             return Err(FitError::NoFreeParameters);
         }
-        if m < p {
+        let quad_priors = priors_are_quadratic(problem.priors);
+        let n_prior_rows = if quad_priors {
+            prior_row_count(problem.priors)
+        } else {
+            0
+        };
+        if m + n_prior_rows < p {
             return Err(FitError::NotEnoughData {
                 data_points: m,
                 free_params: p,
@@ -144,12 +196,6 @@ impl TrustRegionLm {
 
         // Direct QR augmented-Jacobian workspace (avoids squaring condition number).
         // Only valid when all priors are quadratic (Gaussian / SmoothnessL2).
-        let quad_priors = priors_are_quadratic(problem.priors);
-        let n_prior_rows = if quad_priors {
-            prior_row_count(problem.priors)
-        } else {
-            0
-        };
         let n_rows = m + n_prior_rows;
         let use_qr = quad_priors
             && ((self.qr_step && !self.large_residual)
@@ -191,6 +237,7 @@ impl TrustRegionLm {
         let mut nfev = 0_usize;
         let mut njev = 0_usize;
         let mut termination = TerminationReason::MaxIterations;
+        let mut cost_history = Vec::new();
 
         for iter in 0..self.max_iter {
             niter = iter + 1;
@@ -328,6 +375,23 @@ impl TrustRegionLm {
                 let gc = scaled_gradient_cos_norm(grad.as_slice(), &h_mat, c);
                 (c, gc)
             };
+
+            if self.record_history {
+                cost_history.push(cost);
+            }
+            if let Some(cb) = &self.callback {
+                let info = IterationInfo {
+                    iter: niter,
+                    cost,
+                    grad_norm: g_cos,
+                    lambda,
+                    nfev,
+                };
+                if cb(&info) == CallbackAction::Stop {
+                    termination = TerminationReason::UserStopped;
+                    break;
+                }
+            }
 
             if g_cos <= self.gtol {
                 termination = TerminationReason::GradientTolerance;
@@ -583,7 +647,7 @@ impl TrustRegionLm {
             }
         }
 
-        build_report(
+        let mut report = build_report(
             compiled,
             problem,
             scratch,
@@ -592,7 +656,9 @@ impl TrustRegionLm {
             nfev,
             njev,
             termination,
-        )
+        )?;
+        report.cost_history = cost_history;
+        Ok(report)
     }
 }
 

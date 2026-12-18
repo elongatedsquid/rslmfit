@@ -124,7 +124,7 @@ pub use report::{
     DerivedValue, FTestResult, FitDiagnostics, FitReport, FitSummary, KaastraGof, LrtResult,
     TerminationReason,
 };
-pub use solver::{FitBuilder, FitProblem, Solver};
+pub use solver::{CallbackAction, FitBuilder, FitProblem, IterationInfo, Solver};
 pub use solvers::{
     BasinHopping, DifferentialEvolution, Lbfgs, LbfgsB, MultiStart, NelderMead, PoissonFisher,
     SamplingStrategy, SparseJacobian, SparseLm, Trf, TrustRegionLm, VarPro,

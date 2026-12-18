@@ -1231,6 +1231,16 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
         }
     }
 
+    // Compute data-only normal matrix H_data = J_data^T J_data before scaling jw_mat,
+    // needed for effective degrees of freedom EDF = tr(Sigma_{phi,unscaled} H_data)
+    // whenever MAP/smoothness priors are active.
+    let h_data = if problem.priors.is_empty() {
+        None
+    } else {
+        let j_data = jw_mat.rows(0, m);
+        Some(j_data.transpose() * j_data)
+    };
+
     // Compute equilibrated covariance in latent space:
     // - Quadratic-only priors: direct thin SVD on J_w (avoids squaring condition number).
     // - Custom priors present: form H = J_data^T J_data + H_priors (includes ALL priors!)
@@ -1327,14 +1337,30 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
         (cond, c_mat)
     };
 
+    let effective_dof = h_data.as_ref().map_or(p as f64, |hd| {
+        let mut tr = 0.0_f64;
+        for r in 0..p {
+            for c in 0..p {
+                tr = cov_phi[(r, c)].mul_add(hd[(r, c)], tr);
+            }
+        }
+        tr.clamp(0.0, p as f64)
+    });
+
     // For non-LeastSquares likelihood objectives, inverse Fisher information is already properly scaled.
-    if problem.objective == Objective::LeastSquares && problem.scale_covar && dof > 0 {
-        let s2 = if problem.loss.is_linear() {
-            reduced_chisq.unwrap_or(1.0)
-        } else {
-            robust_variance_scale(vals, problem.y, problem.sqrt_weights, data_cost, dof)
-        };
-        cov_phi *= s2;
+    if problem.objective == Objective::LeastSquares && problem.scale_covar {
+        if dof > 0 {
+            let s2 = if problem.loss.is_linear() {
+                reduced_chisq.unwrap_or(1.0)
+            } else {
+                robust_variance_scale(vals, problem.y, problem.sqrt_weights, data_cost, dof)
+            };
+            cov_phi *= s2;
+        } else if !problem.priors.is_empty() && (n_active as f64) > effective_dof + 1e-6 {
+            let eff_resid_dof = (n_active as f64) - effective_dof;
+            let s2 = primary_stat / eff_resid_dof;
+            cov_phi *= s2;
+        }
     }
 
     // Physical parameter covariance: Sigma_theta = M * Sigma_phi * M^T
@@ -1501,6 +1527,7 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
         chisq: primary_stat,
         reduced_chisq,
         dof,
+        effective_dof,
         p_value,
         r_squared,
         adj_r_squared,
@@ -1512,6 +1539,7 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
         njev: njev + 1,
         termination,
         at_boundary,
+        cost_history: Vec::new(),
     })
 }
 

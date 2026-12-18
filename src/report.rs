@@ -45,6 +45,8 @@ pub enum TerminationReason {
     Stagnated,
     /// Reached `max_iter`.
     MaxIterations,
+    /// Stopped early by a user-supplied iteration callback.
+    UserStopped,
 }
 
 impl TerminationReason {
@@ -168,6 +170,9 @@ pub struct FitSummary {
     pub n_data: usize,
     /// Residual degrees of freedom.
     pub dof: usize,
+    /// Effective degrees of freedom $\operatorname{tr}(\Sigma_{\phi,\text{unscaled}} J_{\text{data}}^T J_{\text{data}})$
+    /// (equals `n_free` when unpenalized, strictly less than `n_free` under active MAP/smoothness priors).
+    pub effective_dof: f64,
     /// Upper-tail goodness-of-fit $p$-value, when variances are known or under `PoissonCash`.
     pub p_value: Option<f64>,
     /// Coefficient of determination $R^2$.
@@ -190,6 +195,8 @@ pub struct FitSummary {
     pub termination: TerminationReason,
     /// Names of free parameters pinned against a box bound.
     pub at_boundary: Vec<String>,
+    /// Per-iteration total objective cost recorded when history recording is enabled.
+    pub cost_history: Vec<f64>,
 }
 
 /// Complete outcome of a model fit.
@@ -230,6 +237,9 @@ where
     pub reduced_chisq: Option<f64>,
     /// Residual degrees of freedom $\max(0, N - p_{\text{free}})$.
     pub dof: usize,
+    /// Effective degrees of freedom $\operatorname{tr}(\Sigma_{\phi,\text{unscaled}} J_{\text{data}}^T J_{\text{data}})$
+    /// (equals `n_free` when unpenalized, strictly less than `n_free` under active MAP/smoothness priors).
+    pub effective_dof: f64,
     /// Upper-tail goodness-of-fit survival probability $P(\chi^2_{\text{dof}} \ge \chi^2_{\text{obs}})$
     /// when `dof > 0` and observation variances are known (`scale_covar == false` or `Objective::PoissonCash`).
     /// `None` for unweighted / variance-scaled OLS where residual variance is estimated from the data.
@@ -254,6 +264,8 @@ where
     pub termination: TerminationReason,
     /// Names of free parameters that converged on (or numerically adjacent to) a box bound.
     pub at_boundary: Vec<String>,
+    /// Per-iteration total objective cost recorded when history recording is enabled.
+    pub cost_history: Vec<f64>,
 }
 
 impl<X: Copy + Send + Sync + 'static> FitReport<X> {
@@ -373,6 +385,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             reduced_chisq: self.reduced_chisq,
             n_data: self.n_active,
             dof: self.dof,
+            effective_dof: self.effective_dof,
             p_value: self.p_value,
             r_squared: self.r_squared,
             adj_r_squared: self.adj_r_squared,
@@ -384,6 +397,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             njev: self.njev,
             termination: self.termination,
             at_boundary: self.at_boundary.clone(),
+            cost_history: self.cost_history.clone(),
         }
     }
 

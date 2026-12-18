@@ -106,6 +106,147 @@ impl SparseJacobian {
             *s = s.sqrt();
         }
     }
+
+    /// Compute a greedy distance-2 column graph coloring of this Jacobian's sparsity pattern.
+    ///
+    /// Two columns $j_1 \ne j_2$ receive distinct colors whenever they both appear as
+    /// non-zero entries in at least one row $i$. Returns `(n_colors, color_of_col)` where
+    /// `color_of_col.len() == self.ncols` and every color is in `0..n_colors`.
+    pub fn color_columns(&self) -> (usize, Vec<usize>) {
+        let p = self.ncols;
+        if p == 0 {
+            return (0, Vec::new());
+        }
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); p];
+        for row in 0..self.nrows {
+            let cols = &self.col_idx[self.row_ptr[row]..self.row_ptr[row + 1]];
+            for a in 0..cols.len() {
+                let ca = cols[a];
+                for &cb in &cols[(a + 1)..] {
+                    if ca != cb {
+                        adj[ca].push(cb);
+                        adj[cb].push(ca);
+                    }
+                }
+            }
+        }
+        for neighbors in &mut adj {
+            neighbors.sort_unstable();
+            neighbors.dedup();
+        }
+
+        // Largest-degree-first (Welsh–Powell) ordering for compact color counts.
+        let mut order: Vec<usize> = (0..p).collect();
+        order.sort_unstable_by(|&a, &b| adj[b].len().cmp(&adj[a].len()).then_with(|| a.cmp(&b)));
+
+        let mut colors = vec![usize::MAX; p];
+        let mut used = Vec::new();
+        let mut n_colors = 0_usize;
+        for &col in &order {
+            used.clear();
+            for &nb in &adj[col] {
+                let c = colors[nb];
+                if c != usize::MAX {
+                    if c >= used.len() {
+                        used.resize(c + 1, false);
+                    }
+                    used[c] = true;
+                }
+            }
+            let color = used.iter().position(|&u| !u).unwrap_or(used.len());
+            colors[col] = color;
+            n_colors = n_colors.max(color + 1);
+        }
+        (n_colors, colors)
+    }
+
+    /// Evaluate a sparse Jacobian with the same CSR sparsity pattern as `self` using
+    /// compressed finite differences along a distance-2 column coloring (`n_colors`
+    /// evaluations instead of `ncols`).
+    ///
+    /// `f0` is the baseline evaluation vector of length `self.nrows` at `phi`.
+    /// `eval_fn` evaluates the vector at a perturbed parameter slice into `out`.
+    pub fn eval_colored_fd<F>(
+        &self,
+        phi: &[f64],
+        f0: &[f64],
+        n_colors: usize,
+        color_of_col: &[usize],
+        mut eval_fn: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(&[f64], &mut [f64]) -> Result<()>,
+    {
+        if phi.len() != self.ncols {
+            return Err(FitError::LengthMismatch {
+                field: "phi",
+                expected: self.ncols,
+                got: phi.len(),
+            });
+        }
+        if f0.len() != self.nrows {
+            return Err(FitError::LengthMismatch {
+                field: "f0",
+                expected: self.nrows,
+                got: f0.len(),
+            });
+        }
+        if color_of_col.len() != self.ncols {
+            return Err(FitError::LengthMismatch {
+                field: "color_of_col",
+                expected: self.ncols,
+                got: color_of_col.len(),
+            });
+        }
+
+        let mut values = vec![0.0_f64; self.values.len()];
+        let mut phi_try = phi.to_vec();
+        let mut steps = vec![0.0_f64; self.ncols];
+        let mut f_pert = vec![0.0_f64; self.nrows];
+
+        for color in 0..n_colors {
+            let mut any_in_color = false;
+            for j in 0..self.ncols {
+                if color_of_col[j] == color {
+                    let h = 1.5e-8 * phi[j].abs().max(1.0);
+                    steps[j] = h;
+                    phi_try[j] = phi[j] + h;
+                    any_in_color = true;
+                }
+            }
+            if !any_in_color {
+                continue;
+            }
+
+            eval_fn(&phi_try, &mut f_pert)?;
+
+            for row in 0..self.nrows {
+                let start = self.row_ptr[row];
+                let end = self.row_ptr[row + 1];
+                let df = f_pert[row] - f0[row];
+                for idx in start..end {
+                    let c = self.col_idx[idx];
+                    if color_of_col[c] == color {
+                        values[idx] = df / steps[c];
+                    }
+                }
+            }
+
+            for j in 0..self.ncols {
+                if color_of_col[j] == color {
+                    phi_try[j] = phi[j];
+                }
+            }
+        }
+
+        Ok(Self {
+            nrows: self.nrows,
+            ncols: self.ncols,
+            row_ptr: self.row_ptr.clone(),
+            col_idx: self.col_idx.clone(),
+            values,
+        })
+    }
 }
 
 /// Matrix-free / sparse Preconditioned Conjugate Gradient Levenberg-Marquardt solver (`SparseLm`).
@@ -156,6 +297,25 @@ impl SparseLm {
         self.cg_tol = cg_tol;
         self.max_cg_iter = max_cg_iter;
         self
+    }
+
+    /// Analyze a compiled model's Jacobian sparsity pattern at its initial parameters
+    /// and compute a distance-2 column graph coloring.
+    ///
+    /// Returns `(pattern, n_colors, color_of_col)` where `pattern` is the CSR
+    /// [`SparseJacobian`] at `compiled.initial_phi()`.
+    pub fn analyze_sparsity<X: Copy + Send + Sync + 'static>(
+        compiled: &CompiledModel<X>,
+        x: &[X],
+    ) -> Result<(SparseJacobian, usize, Vec<usize>)> {
+        let m = x.len();
+        let p = compiled.n_free();
+        let mut scratch = EvalScratch::new(compiled, m);
+        let _ = compiled.eval_and_jacobian(&mut scratch, x, compiled.initial_phi())?;
+        let j_dense = DMatrix::from_column_slice(m, p, &scratch.reg_jacs[..m * p]);
+        let pattern = SparseJacobian::from_dense(&j_dense, 0.0);
+        let (n_colors, colors) = pattern.color_columns();
+        Ok((pattern, n_colors, colors))
     }
 }
 
@@ -246,19 +406,18 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
         if p == 0 {
             return Err(FitError::NoFreeParameters);
         }
-        if m < p {
-            return Err(FitError::NotEnoughData {
-                data_points: m,
-                free_params: p,
-            });
-        }
         if !priors_are_quadratic(problem.priors) {
             return Err(FitError::InvalidConfig(
                 "SparseLm supports quadratic priors (Gaussian, SmoothnessL2)",
             ));
         }
-
         let n_prior_rows = prior_row_count(problem.priors);
+        if m + n_prior_rows < p {
+            return Err(FitError::NotEnoughData {
+                data_points: m,
+                free_params: p,
+            });
+        }
         let n_rows = m + n_prior_rows;
         let mut jw_mat = DMatrix::<f64>::zeros(n_rows, p);
         let mut rw_vec = DVector::<f64>::zeros(n_rows);

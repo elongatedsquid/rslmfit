@@ -11,6 +11,31 @@ use crate::report::FitReport;
 use crate::solvers::{PoissonFisher, TrustRegionLm};
 use crate::tape::{CompiledModel, EvalScratch};
 
+/// Per-iteration solver state passed to a user-supplied iteration callback.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IterationInfo {
+    /// 1-based outer iteration index.
+    pub iter: usize,
+    /// Current total objective cost (data + priors).
+    pub cost: f64,
+    /// Current scaled gradient cosine-norm.
+    pub grad_norm: f64,
+    /// Current trust-region / Levenberg-Marquardt damping parameter $\lambda$.
+    pub lambda: f64,
+    /// Cumulative objective evaluations performed so far.
+    pub nfev: usize,
+}
+
+/// Action returned by a user-supplied solver iteration callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallbackAction {
+    /// Continue optimizing.
+    Continue,
+    /// Stop optimization immediately and return the current iterate with
+    /// [`TerminationReason::UserStopped`](crate::report::TerminationReason::UserStopped).
+    Stop,
+}
+
 /// Configuration passed into any [`Solver<X>`] implementation.
 #[derive(Debug, Clone)]
 pub struct FitProblem<'a, X: Copy + Send + Sync + 'static> {
