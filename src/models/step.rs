@@ -18,12 +18,16 @@ fn step_guess_vals(x: &[f64], y: &[f64]) -> Option<(f64, f64, f64)> {
     if n < 4 || n != y.len() {
         return None;
     }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
     let q = (n / 4).max(1);
-    let left_mean = y[..q].iter().sum::<f64>() / (q as f64);
-    let right_mean = y[n - q..].iter().sum::<f64>() / (q as f64);
+    let left_mean = order[..q].iter().map(|&i| y[i]).sum::<f64>() / (q as f64);
+    let right_mean = order[n - q..].iter().map(|&i| y[i]).sum::<f64>() / (q as f64);
     let step = left_mean - right_mean;
-    let center = 0.5 * (x[0] + x[n - 1]);
-    let width = ((x[n - 1] - x[0]).abs() / 10.0).max(1e-4);
+    let x_lo = x[order[0]];
+    let x_hi = x[order[n - 1]];
+    let center = 0.5 * (x_lo + x_hi);
+    let width = ((x_hi - x_lo).abs() / 10.0).max(1e-4);
     Some((step, center, width))
 }
 

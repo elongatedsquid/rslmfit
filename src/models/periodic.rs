@@ -47,6 +47,31 @@ impl Sine {
     }
 }
 
+fn count_strict_crossings(x: &[f64], y: &[f64], baseline: f64) -> (usize, f64) {
+    let mut order: Vec<usize> = (0..x.len()).collect();
+    order.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
+    let span = (x[order[order.len() - 1]] - x[order[0]]).abs().max(1e-6);
+    let mut crossings = 0_usize;
+    let mut prev_sign: i8 = 0;
+    for &i in &order {
+        let d = y[i] - baseline;
+        let s: i8 = if d > 0.0 {
+            1
+        } else if d < 0.0 {
+            -1
+        } else {
+            0
+        };
+        if s != 0 {
+            if prev_sign != 0 && s != prev_sign {
+                crossings += 1;
+            }
+            prev_sign = s;
+        }
+    }
+    (crossings, span)
+}
+
 impl Component<f64> for Sine {
     fn prefix(&self) -> &str {
         &self.prefix
@@ -69,16 +94,10 @@ impl Component<f64> for Sine {
         let mean_y = y.iter().sum::<f64>() / (y.len() as f64);
         let amp = (0.5 * (max_y - min_y)).max(1e-6);
 
-        // Estimate angular frequency from mean-crossing count
-        let mut crossings = 0_usize;
-        for w in y.windows(2) {
-            if (w[0] - mean_y) * (w[1] - mean_y) <= 0.0 {
-                crossings += 1;
-            }
-        }
-        let span = (x[x.len() - 1] - x[0]).abs().max(1e-6);
-        let freq = if crossings >= 2 {
-            0.5 * (crossings as f64) * std::f64::consts::PI / span
+        // Estimate angular frequency from strict mean-crossing count (each half-cycle = pi rad)
+        let (crossings, span) = count_strict_crossings(x, y, mean_y);
+        let freq = if crossings >= 1 {
+            (crossings as f64) * std::f64::consts::PI / span
         } else {
             TAU / span
         };
@@ -191,15 +210,9 @@ impl Component<f64> for DampedSine {
             return;
         }
         let max_abs = y.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1e-6);
-        let span = (x[x.len() - 1] - x[0]).abs().max(1e-6);
-        let mut crossings = 0_usize;
-        for w in y.windows(2) {
-            if w[0] * w[1] <= 0.0 {
-                crossings += 1;
-            }
-        }
-        let freq = if crossings >= 2 {
-            0.5 * (crossings as f64) * std::f64::consts::PI / span
+        let (crossings, span) = count_strict_crossings(x, y, 0.0);
+        let freq = if crossings >= 1 {
+            (crossings as f64) * std::f64::consts::PI / span
         } else {
             TAU / span
         };

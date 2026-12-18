@@ -509,10 +509,34 @@ impl Chebyshev {
     }
 
     /// Configure the domain window `[x_min, x_max]` mapped onto `[-1, 1]`.
+    ///
+    /// # Panics
+    /// Panics if `x_min` or `x_max` is non-finite or `x_min >= x_max`.
+    /// Use [`Chebyshev::try_with_window`] for fallible validation.
     pub const fn with_window(mut self, x_min: f64, x_max: f64) -> Self {
+        assert!(
+            x_min.is_finite() && x_max.is_finite() && x_min < x_max,
+            "Chebyshev::with_window requires finite x_min < x_max"
+        );
         self.x_min = x_min;
         self.x_max = x_max;
         self
+    }
+
+    /// Fallibly configure the domain window `[x_min, x_max]` mapped onto `[-1, 1]`.
+    pub fn try_with_window(
+        mut self,
+        x_min: f64,
+        x_max: f64,
+    ) -> crate::error::Result<Self> {
+        if !x_min.is_finite() || !x_max.is_finite() || x_min >= x_max {
+            return Err(crate::error::FitError::InvalidConfig(
+                "Chebyshev window requires finite x_min < x_max",
+            ));
+        }
+        self.x_min = x_min;
+        self.x_max = x_max;
+        Ok(self)
     }
 
     /// Return the Chebyshev series degree $d$.

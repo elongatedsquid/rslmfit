@@ -54,6 +54,20 @@ impl BSpline {
                 ));
             }
         }
+        // Reject knot multiplicity > degree + 1 (produces degenerate zero-width basis functions)
+        let mut run = 1_usize;
+        for w in knots.windows(2) {
+            if w[1] == w[0] {
+                run += 1;
+                if run > degree + 1 {
+                    return Err(FitError::InvalidConfig(
+                        "BSpline knot multiplicity must not exceed degree + 1",
+                    ));
+                }
+            } else {
+                run = 1;
+            }
+        }
         let n_basis = knots.len() - degree - 1;
         if knots[degree] >= knots[n_basis] {
             return Err(FitError::InvalidConfig(
@@ -137,9 +151,23 @@ impl BSpline {
         &self.knots
     }
 
+    /// Fallibly return the parameter handle for the $k$-th B-spline control weight (`c{k}`),
+    /// or `None` if `k >= self.n_basis()`.
+    pub fn try_coeff(&self, k: usize) -> Option<ParamId> {
+        (k < self.n_basis).then(|| self.param_id(coeff_name(k)))
+    }
+
     /// Parameter handle for the $k$-th B-spline control weight (`c{k}`).
+    ///
+    /// # Panics
+    /// Panics if `k >= self.n_basis()`. Use [`BSpline::try_coeff`] for fallible access.
     pub fn coeff(&self, k: usize) -> ParamId {
-        self.param_id(coeff_name(k))
+        self.try_coeff(k).unwrap_or_else(|| {
+            panic!(
+                "BSpline::coeff({k}) out of bounds for n_basis {}",
+                self.n_basis
+            )
+        })
     }
 
     /// Ordered parameter handles for all control weights `c0..c_{K-1}`.

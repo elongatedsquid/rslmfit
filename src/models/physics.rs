@@ -182,8 +182,14 @@ impl Component<f64> for BiExponential {
         if x.len() < 4 || x.len() != y.len() {
             return;
         }
-        let max_y = y.iter().copied().fold(1.0_f64, f64::max).max(1e-6);
-        let span = (x[x.len() - 1] - x[0]).abs().max(1.0);
+        let max_y = y
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max)
+            .max(1e-12);
+        let x_min = x.iter().copied().fold(f64::INFINITY, f64::min);
+        let x_max = x.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let span = (x_max - x_min).abs().max(1e-6);
         drop(params.set(self.amplitude_1(), 0.65 * max_y));
         drop(params.set(self.decay_1(), 4.0 / span));
         drop(params.set(self.amplitude_2(), 0.35 * max_y));

@@ -41,11 +41,38 @@ fn grad_voigt_fwhm(p: &[f64], g: &mut [f64]) {
     g[3] = 2.0 * (0.5346 + 0.2166 * fl / root);
 }
 
-const VOIGT_DERIVED: [DerivedSpec; 1] = [DerivedSpec {
-    name: "fwhm",
-    eval: eval_voigt_fwhm,
-    grad: grad_voigt_fwhm,
-}];
+fn eval_voigt_height(p: &[f64]) -> f64 {
+    let (a, sig, gam) = (p[0], p[2], p[3]);
+    let y = gam / (SQRT_2 * sig);
+    (a / (TAU.sqrt() * sig)) * crate::special::erfcx(y)
+}
+
+fn grad_voigt_height(p: &[f64], g: &mut [f64]) {
+    let (a, sig, gam) = (p[0], p[2], p[3]);
+    let y = gam / (SQRT_2 * sig);
+    let ex = crate::special::erfcx(y);
+    let dex_dy = (2.0 * y).mul_add(ex, -FRAC_2_SQRT_PI);
+    let inv_s2pi_sig = 1.0 / (TAU.sqrt() * sig);
+    g[0] = inv_s2pi_sig * ex;
+    g[1] = 0.0;
+    // dh/dsigma = -(a / (sqrt(2pi) sigma^2)) * (ex + y * dex_dy)
+    g[2] = -(a * inv_s2pi_sig / sig) * y.mul_add(dex_dy, ex);
+    // dh/dgamma = (a / (sqrt(2pi) sigma)) * dex_dy / (sqrt(2) sigma)
+    g[3] = (a * inv_s2pi_sig / (SQRT_2 * sig)) * dex_dy;
+}
+
+const VOIGT_DERIVED: [DerivedSpec; 2] = [
+    DerivedSpec {
+        name: "fwhm",
+        eval: eval_voigt_fwhm,
+        grad: grad_voigt_fwhm,
+    },
+    DerivedSpec {
+        name: "height",
+        eval: eval_voigt_height,
+        grad: grad_voigt_height,
+    },
+];
 
 /// Exact normalized Voigt profile component (`area`, `center`, `sigma`, `gamma`).
 #[derive(Debug, Clone)]
@@ -84,6 +111,11 @@ impl Voigt {
     /// Derived quantity handle for the Olivero-Longbothum Voigt FWHM approximation.
     pub fn fwhm(&self) -> DerivedId {
         self.derived_id("fwhm")
+    }
+
+    /// Derived quantity handle for the exact peak height $f(\mu) = \frac{A}{\sqrt{2\pi}\sigma}\operatorname{erfcx}\!\left(\frac{\gamma}{\sqrt{2}\sigma}\right)$.
+    pub fn height(&self) -> DerivedId {
+        self.derived_id("height")
     }
 }
 

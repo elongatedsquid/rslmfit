@@ -406,11 +406,121 @@ fn grad_skew_area(p: &[f64], g: &mut [f64]) {
     g[3] = 0.0;
 }
 
-const SKEW_DERIVED: [DerivedSpec; 1] = [DerivedSpec {
-    name: "area",
-    eval: eval_skew_area,
-    grad: grad_skew_area,
-}];
+fn skew_unit_shape(z: f64, gamma: f64) -> f64 {
+    (-0.5 * z * z).exp() * (1.0 + crate::special::erf(gamma * z / SQRT_2))
+}
+
+fn skew_mode_z(gamma: f64) -> f64 {
+    if gamma.abs() < 1e-12 {
+        return 0.0;
+    }
+    let sign = gamma.signum();
+    let ag = gamma.abs();
+    // For gamma > 0, mode z* > 0 satisfies d/dz ln(f) = -z + sqrt(2/pi)*gamma*exp(-g^2 z^2 / 2)/(1 + erf(g z / sqrt(2))) = 0
+    let c = std::f64::consts::FRAC_2_SQRT_PI * std::f64::consts::FRAC_1_SQRT_2 * ag;
+    let dlog = |z: f64| -> f64 {
+        let gz = ag * z;
+        let denom = (1.0 + crate::special::erf(gz / SQRT_2)).max(1e-300);
+        (c * (-0.5 * gz * gz).exp()) / denom - z
+    };
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    while dlog(hi) > 0.0 && hi < 20.0 {
+        hi *= 2.0;
+    }
+    for _ in 0..70 {
+        let mid = 0.5 * (lo + hi);
+        if dlog(mid) > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    sign * 0.5 * (lo + hi)
+}
+
+fn eval_skew_mode(p: &[f64]) -> f64 {
+    p[2].mul_add(skew_mode_z(p[3]), p[1])
+}
+
+fn eval_skew_fwhm(p: &[f64]) -> f64 {
+    let (sig, gam) = (p[2], p[3]);
+    let zm = skew_mode_z(gam);
+    let half = 0.5 * skew_unit_shape(zm, gam);
+    let mut l_out = zm - 1.0;
+    while skew_unit_shape(l_out, gam) > half && l_out > zm - 50.0 {
+        l_out -= 2.0;
+    }
+    let mut lo = l_out;
+    let mut hi = zm;
+    for _ in 0..70 {
+        let mid = 0.5 * (lo + hi);
+        if skew_unit_shape(mid, gam) < half {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let zl = 0.5 * (lo + hi);
+
+    let mut r_out = zm + 1.0;
+    while skew_unit_shape(r_out, gam) > half && r_out < zm + 50.0 {
+        r_out += 2.0;
+    }
+    let mut lo_r = zm;
+    let mut hi_r = r_out;
+    for _ in 0..70 {
+        let mid = 0.5 * (lo_r + hi_r);
+        if skew_unit_shape(mid, gam) > half {
+            lo_r = mid;
+        } else {
+            hi_r = mid;
+        }
+    }
+    let zr = 0.5 * (lo_r + hi_r);
+    sig * (zr - zl).max(0.0)
+}
+
+fn fd_grad_skew(f: fn(&[f64]) -> f64, p: &[f64], g: &mut [f64]) {
+    let eps = 1e-6;
+    let mut q = [p[0], p[1], p[2], p[3]];
+    for j in 0..4 {
+        let h = eps * p[j].abs().max(1e-3);
+        let h_eff = if j == 2 { h.min(0.25 * p[j]) } else { h };
+        q[j] = p[j] + h_eff;
+        let fp = f(&q);
+        q[j] = p[j] - h_eff;
+        let fm = f(&q);
+        q[j] = p[j];
+        g[j] = (fp - fm) / (2.0 * h_eff);
+    }
+}
+
+fn grad_skew_mode(p: &[f64], g: &mut [f64]) {
+    fd_grad_skew(eval_skew_mode, p, g);
+}
+
+fn grad_skew_fwhm(p: &[f64], g: &mut [f64]) {
+    fd_grad_skew(eval_skew_fwhm, p, g);
+}
+
+const SKEW_DERIVED: [DerivedSpec; 3] = [
+    DerivedSpec {
+        name: "area",
+        eval: eval_skew_area,
+        grad: grad_skew_area,
+    },
+    DerivedSpec {
+        name: "mode",
+        eval: eval_skew_mode,
+        grad: grad_skew_mode,
+    },
+    DerivedSpec {
+        name: "fwhm",
+        eval: eval_skew_fwhm,
+        grad: grad_skew_fwhm,
+    },
+];
 
 #[inline]
 fn eval_skew_gaussian_scalar<S: Scalar>(x: f64, a: S, mu: S, sig: S, gamma: S) -> S {
@@ -461,6 +571,16 @@ impl SkewedGaussian {
     /// Derived quantity handle for the exact integrated area $A\sigma\sqrt{2\pi}$.
     pub fn area(&self) -> DerivedId {
         self.derived_id("area")
+    }
+
+    /// Derived quantity handle for the peak mode (location of maximum).
+    pub fn mode(&self) -> DerivedId {
+        self.derived_id("mode")
+    }
+
+    /// Derived quantity handle for the exact numerical full-width at half-maximum (FWHM).
+    pub fn fwhm(&self) -> DerivedId {
+        self.derived_id("fwhm")
     }
 }
 

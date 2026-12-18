@@ -45,7 +45,124 @@ fn grad_sigma_total(p: &[f64], g: &mut [f64]) {
     g[3] = p[3] / st;
 }
 
-const DERIVED: [DerivedSpec; 2] = [
+fn bortel_mode_z(sig: f64, tau: f64) -> f64 {
+    // Solve erfcx(z) = sqrt(2/pi) * tau / sig using bracketed bisection on ln(erfcx(z)).
+    let target = (std::f64::consts::FRAC_2_SQRT_PI * std::f64::consts::FRAC_1_SQRT_2) * (tau / sig);
+    let ln_target = target.max(1e-300).ln();
+    let ln_erfcx = |z: f64| -> f64 {
+        if z >= 0.0 {
+            crate::special::erfcx(z).max(1e-300).ln()
+        } else {
+            z.mul_add(z, crate::special::erfc(z).max(1e-300).ln())
+        }
+    };
+    let mut lo = -25.0_f64;
+    let mut hi = (1.0 / (target.max(1e-12) * std::f64::consts::PI.sqrt()))
+        .max(5.0)
+        .mul_add(2.0, 5.0);
+    while ln_erfcx(lo) < ln_target && lo > -1e4 {
+        lo *= 2.0;
+    }
+    while ln_erfcx(hi) > ln_target && hi < 1e12 {
+        hi *= 2.0;
+    }
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        if ln_erfcx(mid) > ln_target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+fn eval_bortel_mode(p: &[f64]) -> f64 {
+    let (mu, sig, tau) = (p[1], p[2], p[3]);
+    let z_star = bortel_mode_z(sig, tau);
+    (SQRT_2 * sig).mul_add(z_star, mu - (sig * sig) / tau)
+}
+
+fn eval_bortel_height(p: &[f64]) -> f64 {
+    let x_m = eval_bortel_mode(p);
+    eval_bortel_scalar(x_m, p[0], p[1], p[2], p[3])
+}
+
+fn eval_bortel_fwhm(p: &[f64]) -> f64 {
+    let (a, mu, sig, tau) = (p[0], p[1], p[2], p[3]);
+    if a <= 0.0 {
+        return 0.0;
+    }
+    let x_m = eval_bortel_mode(p);
+    let half = 0.5 * eval_bortel_scalar(x_m, a, mu, sig, tau);
+    let scale = sig.hypot(tau).max(1e-9);
+
+    let mut l_out = x_m - scale;
+    while eval_bortel_scalar(l_out, a, mu, sig, tau) > half && (x_m - l_out) < 1e6 * scale {
+        l_out = 2.0_f64.mul_add(-(x_m - l_out), l_out);
+    }
+    let mut lo = l_out;
+    let mut hi = x_m;
+    for _ in 0..70 {
+        let mid = 0.5 * (lo + hi);
+        if eval_bortel_scalar(mid, a, mu, sig, tau) < half {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let x_left = 0.5 * (lo + hi);
+
+    let mut r_out = x_m + scale;
+    while eval_bortel_scalar(r_out, a, mu, sig, tau) > half && (r_out - x_m) < 1e6 * scale {
+        r_out = 2.0_f64.mul_add(r_out - x_m, r_out);
+    }
+    let mut lo_r = x_m;
+    let mut hi_r = r_out;
+    for _ in 0..70 {
+        let mid = 0.5 * (lo_r + hi_r);
+        if eval_bortel_scalar(mid, a, mu, sig, tau) > half {
+            lo_r = mid;
+        } else {
+            hi_r = mid;
+        }
+    }
+    let x_right = 0.5 * (lo_r + hi_r);
+    (x_right - x_left).max(0.0)
+}
+
+fn fd_grad_4(f: fn(&[f64]) -> f64, p: &[f64], g: &mut [f64]) {
+    let eps = 1e-6;
+    let mut q = [p[0], p[1], p[2], p[3]];
+    for j in 0..4 {
+        let h = eps * p[j].abs().max(1e-3);
+        let h_eff = if j >= 2 { h.min(0.25 * p[j]) } else { h };
+        if h_eff <= 0.0 {
+            g[j] = 0.0;
+            continue;
+        }
+        q[j] = p[j] + h_eff;
+        let fp = f(&q);
+        q[j] = p[j] - h_eff;
+        let fm = f(&q);
+        q[j] = p[j];
+        g[j] = (fp - fm) / (2.0 * h_eff);
+    }
+}
+
+fn grad_bortel_mode(p: &[f64], g: &mut [f64]) {
+    fd_grad_4(eval_bortel_mode, p, g);
+}
+
+fn grad_bortel_height(p: &[f64], g: &mut [f64]) {
+    fd_grad_4(eval_bortel_height, p, g);
+}
+
+fn grad_bortel_fwhm(p: &[f64], g: &mut [f64]) {
+    fd_grad_4(eval_bortel_fwhm, p, g);
+}
+
+const DERIVED: [DerivedSpec; 5] = [
     DerivedSpec {
         name: "centroid",
         eval: eval_centroid,
@@ -55,6 +172,21 @@ const DERIVED: [DerivedSpec; 2] = [
         name: "sigma_total",
         eval: eval_sigma_total,
         grad: grad_sigma_total,
+    },
+    DerivedSpec {
+        name: "mode",
+        eval: eval_bortel_mode,
+        grad: grad_bortel_mode,
+    },
+    DerivedSpec {
+        name: "height",
+        eval: eval_bortel_height,
+        grad: grad_bortel_height,
+    },
+    DerivedSpec {
+        name: "fwhm",
+        eval: eval_bortel_fwhm,
+        grad: grad_bortel_fwhm,
     },
 ];
 
@@ -116,6 +248,21 @@ impl Bortel {
     /// Derived quantity handle for the total standard deviation $\sqrt{\sigma^2 + \tau^2}$.
     pub fn sigma_total(&self) -> DerivedId {
         self.derived_id("sigma_total")
+    }
+
+    /// Derived quantity handle for the peak mode (location of maximum).
+    pub fn mode(&self) -> DerivedId {
+        self.derived_id("mode")
+    }
+
+    /// Derived quantity handle for the peak height $f(x_{\text{mode}})$.
+    pub fn height(&self) -> DerivedId {
+        self.derived_id("height")
+    }
+
+    /// Derived quantity handle for the exact numerical full-width at half-maximum (FWHM).
+    pub fn fwhm(&self) -> DerivedId {
+        self.derived_id("fwhm")
     }
 }
 
