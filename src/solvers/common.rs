@@ -1207,6 +1207,30 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
         None
     };
 
+    // W5: For StudentT { nu }, replace data rows 0..m of jw_mat with exact expected Fisher
+    // information rows sqrt((nu + 1) / (nu + 3)) * J_w0 before inverting for covariance.
+    if let Objective::StudentT { nu } = problem.objective {
+        let fisher_scale = ((nu + 1.0) / (nu + 3.0)).sqrt();
+        if let Some(l) = problem.cov_cholesky {
+            let j_mat = DMatrix::from_column_slice(m, p, jac);
+            if let Some(jw0) = l.solve_lower_triangular(&j_mat) {
+                for i in 0..m {
+                    for c in 0..p {
+                        jw_mat[(i, c)] = fisher_scale * jw0[(i, c)];
+                    }
+                }
+            }
+        } else {
+            for i in 0..m {
+                let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
+                let w = fisher_scale * swi;
+                for c in 0..p {
+                    jw_mat[(i, c)] = w * jac[c * m + i];
+                }
+            }
+        }
+    }
+
     // Compute equilibrated covariance in latent space:
     // - Quadratic-only priors: direct thin SVD on J_w (avoids squaring condition number).
     // - Custom priors present: form H = J_data^T J_data + H_priors (includes ALL priors!)
@@ -1399,21 +1423,49 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
     } else {
         None
     };
-    let (aic, bic) = match problem.objective {
-        Objective::LeastSquares => {
+    let (aic, bic, k_info) = match problem.objective {
+        Objective::LeastSquares if problem.scale_covar => {
+            // Estimated residual variance adds 1 parameter (K = p + 1).
+            let k = p + 1;
+            let kf = k as f64;
             let safe_stat = (primary_stat / mf).max(1e-300);
             (
-                mf.mul_add(safe_stat.ln(), 2.0 * pf),
-                mf.mul_add(safe_stat.ln(), pf * mf.ln()),
+                mf.mul_add(safe_stat.ln(), 2.0 * kf),
+                mf.mul_add(safe_stat.ln(), kf * mf.ln()),
+                k,
+            )
+        }
+        Objective::LeastSquares => {
+            // Known-variance WLS / GLS: -2 ln L = chi^2 + const (K = p).
+            (
+                2.0f64.mul_add(pf, primary_stat),
+                pf.mul_add(mf.ln(), primary_stat),
+                p,
+            )
+        }
+        Objective::StudentT { nu } => {
+            // Include exact Student-t log-normalizing constant so AIC/BIC are comparable across nu.
+            let log_norm = 0.5_f64.mul_add(
+                (std::f64::consts::PI * nu).ln(),
+                statrs::function::gamma::ln_gamma(0.5 * nu)
+                    - statrs::function::gamma::ln_gamma(0.5 * (nu + 1.0)),
+            );
+            let neg2_ll = (2.0 * mf).mul_add(log_norm, primary_stat);
+            (
+                2.0f64.mul_add(pf, neg2_ll),
+                pf.mul_add(mf.ln(), neg2_ll),
+                p,
             )
         }
         _ => (
             2.0f64.mul_add(pf, primary_stat),
             pf.mul_add(mf.ln(), primary_stat),
+            p,
         ),
     };
-    let aicc = if n_active > p + 1 {
-        Some(aic + (2.0 * pf * (pf + 1.0)) / ((n_active - p - 1) as f64))
+    let aicc = if n_active > k_info + 1 {
+        let kf = k_info as f64;
+        Some(aic + (2.0 * kf * (kf + 1.0)) / ((n_active - k_info - 1) as f64))
     } else {
         None
     };
@@ -1424,6 +1476,7 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
         dof,
         problem.scale_covar,
         &problem.objective,
+        problem.loss,
     );
 
     Ok(FitReport {
@@ -1431,6 +1484,9 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
         phi,
         cov_phi,
         scale_covar: problem.scale_covar,
+        is_unweighted: problem.sqrt_weights.is_none() && problem.cov_cholesky.is_none(),
+        loss: problem.loss,
+        priors: problem.priors.to_vec(),
         objective: problem.objective.clone(),
         n_active,
         objective_cost,

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::bootstrap::sorted_quantile;
 use crate::error::{FitError, Result};
 use crate::objective::{Loss, Objective, ResolvedWeights, Weights};
-use crate::params::ParamKey;
+use crate::params::{ParamKey, Tie};
 use crate::prior::{Prior, eval_priors_cost};
 use crate::report::FitReport;
 use crate::solvers::common::eval_scalar_cost_gls;
@@ -38,6 +38,13 @@ pub struct McmcConfig {
     pub init_scale: f64,
     /// Deterministic PRNG seed (default: `0xA1F1_4E10`).
     pub seed: u64,
+    /// When `true` and the objective is linear [`Objective::LeastSquares`], analytically
+    /// marginalize over unknown observation variance $\sigma^2$ with Jeffreys prior
+    /// $p(\sigma^2) \propto 1/\sigma^2$, yielding the exact Student-$t$ marginal
+    /// log-likelihood $-\frac{N}{2}\ln(\text{RSS}(\theta))$ instead of plugging in fixed
+    /// $\hat{\sigma}^2 = \chi^2_\nu$ (default: `false`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub marginalize_sigma: bool,
 }
 
 impl Default for McmcConfig {
@@ -50,6 +57,7 @@ impl Default for McmcConfig {
             stretch_a: 2.0,
             init_scale: 0.1,
             seed: 0xA1F1_4E10,
+            marginalize_sigma: false,
         }
     }
 }
@@ -101,6 +109,14 @@ impl McmcConfig {
     #[must_use]
     pub const fn with_seed(mut self, seed: u64) -> Self {
         self.seed = seed;
+        self
+    }
+
+    /// Enable or disable analytical marginalization over unknown $\sigma^2$
+    /// (Jeffreys prior Student-$t$ marginal posterior for linear `LeastSquares`).
+    #[must_use]
+    pub const fn with_marginalize_sigma(mut self, marginalize_sigma: bool) -> Self {
+        self.marginalize_sigma = marginalize_sigma;
         self
     }
 }
@@ -179,6 +195,113 @@ impl McmcChain {
         let mut col: Vec<f64> = self.samples.iter().map(|s| s[col_idx]).collect();
         col.sort_by(f64::total_cmp);
         Ok(sorted_quantile(&col, q))
+    }
+
+    /// Evaluate an arbitrary derived expression (`Tie`) across all retained posterior
+    /// samples and return its exact posterior summary (median, mean, std, credible
+    /// intervals, split-$\hat{R}$, and ESS).
+    pub fn eval_derived(&self, expr: &Tie) -> Result<McmcParamSummary> {
+        let idx_of = |name: &str| -> Result<usize> {
+            self.param_names
+                .iter()
+                .position(|n| n == name)
+                .ok_or_else(|| FitError::UnknownParameter(name.to_owned()))
+        };
+        let mut vals = Vec::with_capacity(self.samples.len());
+        match expr {
+            Tie::Alias(target) => {
+                let idx = idx_of(target)?;
+                for s in &self.samples {
+                    vals.push(s[idx]);
+                }
+            }
+            Tie::Scale { target, factor } => {
+                let idx = idx_of(target)?;
+                for s in &self.samples {
+                    vals.push(factor * s[idx]);
+                }
+            }
+            Tie::Affine {
+                target,
+                scale,
+                offset,
+            } => {
+                let idx = idx_of(target)?;
+                for s in &self.samples {
+                    vals.push(scale.mul_add(s[idx], *offset));
+                }
+            }
+            Tie::LinearComb { terms, offset } => {
+                let mut pairs = Vec::with_capacity(terms.len());
+                for (name, coeff) in terms {
+                    pairs.push((idx_of(name)?, *coeff));
+                }
+                for s in &self.samples {
+                    let mut v = *offset;
+                    for &(idx, c) in &pairs {
+                        v = c.mul_add(s[idx], v);
+                    }
+                    vals.push(v);
+                }
+            }
+            Tie::Expr(nl) => {
+                let mut indices = Vec::with_capacity(nl.inputs.len());
+                for name in &nl.inputs {
+                    indices.push(idx_of(name)?);
+                }
+                let mut buf = vec![0.0_f64; indices.len()];
+                for s in &self.samples {
+                    for (slot, &idx) in indices.iter().enumerate() {
+                        buf[slot] = s[idx];
+                    }
+                    let v = nl.kernel.eval_f64(&buf);
+                    if !v.is_finite() {
+                        return Err(FitError::NonFiniteEvaluation);
+                    }
+                    vals.push(v);
+                }
+            }
+        }
+
+        if vals.is_empty() {
+            return Err(FitError::InvalidConfig("McmcChain has no retained samples"));
+        }
+        let n = vals.len();
+        let mean = vals.iter().sum::<f64>() / (n as f64);
+        let var = if n > 1 {
+            vals.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / ((n - 1) as f64)
+        } else {
+            0.0
+        };
+        let std = var.max(0.0).sqrt();
+
+        // Reconstruct per-walker traces (samples are stored walker-major)
+        let per_walker = if self.n_walkers > 0 && n.is_multiple_of(self.n_walkers) {
+            n / self.n_walkers
+        } else {
+            0
+        };
+        let (r_hat, ess) = if per_walker >= 4 {
+            let chains: Vec<Vec<f64>> = (0..self.n_walkers)
+                .map(|w| vals[w * per_walker..(w + 1) * per_walker].to_vec())
+                .collect();
+            split_rhat_and_ess(&chains)
+        } else {
+            (1.0, n as f64)
+        };
+
+        vals.sort_by(f64::total_cmp);
+        Ok(McmcParamSummary {
+            median: sorted_quantile(&vals, 0.5),
+            mean,
+            std,
+            q16: sorted_quantile(&vals, 0.16),
+            q84: sorted_quantile(&vals, 0.84),
+            q025: sorted_quantile(&vals, 0.025),
+            q975: sorted_quantile(&vals, 0.975),
+            r_hat,
+            ess,
+        })
     }
 
     /// Empirical posterior covariance matrix across all retained draws.
@@ -274,9 +397,18 @@ impl EnsembleSampler {
             ));
         }
 
+        if y.iter().any(|v| !v.is_finite()) {
+            return Err(FitError::NonFiniteInput("y"));
+        }
+        loss.validate()?;
+        report.objective.validate(y.len())?;
+
         // Recompile from report.params so bounds are always enforced even when `report`
         // came from a physical-space box-constrained solver (Trf / LbfgsB).
         let compiled = report.compiled.source_model.compile(&report.params)?;
+        for prior in priors {
+            prior.validate(compiled.mapping())?;
+        }
         let phi0 = compiled.initial_phi().to_vec();
         let p = compiled.n_free();
         if p == 0 {
@@ -295,16 +427,59 @@ impl EnsembleSampler {
 
         let m = x.len();
         let resolved = weights.resolve_whitening(y)?;
+        let n_active_pts = match &resolved {
+            ResolvedWeights::Diag(v) => v.iter().filter(|&&s| s > 0.0).count(),
+            _ => m,
+        };
         let (sqrt_weights, cov_cholesky) = match resolved {
             ResolvedWeights::Unweighted => (None, None),
             ResolvedWeights::Diag(v) => (Some(v), None),
             ResolvedWeights::Cholesky(l) => (None, Some(l)),
         };
         let obs_var = if report.objective == Objective::LeastSquares && report.scale_covar {
-            report.reduced_chisq.unwrap_or(1.0).max(1e-30)
+            if !loss.is_linear() {
+                report.eval(x).map_or_else(
+                    |_| report.reduced_chisq.unwrap_or(1.0).max(1e-30),
+                    |fitted| {
+                        let mut abs_r: Vec<f64> = (0..m)
+                            .filter_map(|i| {
+                                let swi = sqrt_weights.as_deref().map_or(1.0, |s| s[i]);
+                                if sqrt_weights.is_some() && swi <= 0.0 {
+                                    None
+                                } else {
+                                    Some((swi * (y[i] - fitted[i])).abs())
+                                }
+                            })
+                            .collect();
+                        if abs_r.is_empty() {
+                            report.reduced_chisq.unwrap_or(1.0).max(1e-30)
+                        } else {
+                            abs_r.sort_by(f64::total_cmp);
+                            let mid = abs_r.len() / 2;
+                            let mad = if abs_r.len().is_multiple_of(2) {
+                                0.5 * (abs_r[mid - 1] + abs_r[mid])
+                            } else {
+                                abs_r[mid]
+                            };
+                            let s = mad / 0.674_489_750_196_081_7;
+                            if s > 1e-15 {
+                                s * s
+                            } else {
+                                report.reduced_chisq.unwrap_or(1.0).max(1e-30)
+                            }
+                        }
+                    },
+                )
+            } else {
+                report.reduced_chisq.unwrap_or(1.0).max(1e-30)
+            }
         } else {
             1.0
         };
+        let use_marginal_sigma = cfg.marginalize_sigma
+            && report.objective == Objective::LeastSquares
+            && loss.is_linear()
+            && n_active_pts > 0;
 
         let eval_log_prob = |phi: &[f64], scratch: &mut EvalScratch| -> f64 {
             let log_jac = compiled.mapping().log_jacobian_det(phi);
@@ -332,7 +507,10 @@ impl EnsembleSampler {
                     Err(_) => return f64::NEG_INFINITY,
                 }
             };
-            let ll = if report.objective == Objective::LeastSquares {
+            let ll = if use_marginal_sigma {
+                // Jeffreys prior p(sigma^2) ~ 1/sigma^2 -> marginal Student-t log-likelihood
+                -0.5 * (n_active_pts as f64) * (2.0 * data_cost).max(1e-300).ln()
+            } else if report.objective == Objective::LeastSquares {
                 -data_cost / obs_var
             } else {
                 -data_cost
@@ -409,6 +587,9 @@ impl EnsembleSampler {
             if !lp_w.is_finite() {
                 phi_w.clone_from(&phi0);
                 lp_w = eval_log_prob(&phi_w, &mut init_scratch);
+            }
+            if !lp_w.is_finite() {
+                return Err(FitError::NonFiniteEvaluation);
             }
             walkers.push(phi_w);
             log_probs.push(lp_w);
@@ -603,29 +784,36 @@ fn split_rhat_and_ess(chains: &[Vec<f64>]) -> (f64, f64) {
             .sum::<f64>();
 
     if w <= 1e-30 {
-        return (1.0, (m * half_len) as f64);
+        return if b > 1e-30 {
+            (f64::INFINITY, 1.0)
+        } else {
+            (1.0, (m * half_len) as f64)
+        };
     }
     let var_plus = ((n - 1.0) / n).mul_add(w, b / n);
     let r_hat = (var_plus / w).max(1.0).sqrt();
 
-    // Estimate integrated autocorrelation time via initial positive sequence on pooled lag covariances.
-    let max_lag = (half_len / 2).min(128);
-    let mut rho_sum = 0.0_f64;
-    let mut prev_pair = f64::INFINITY;
-    let mut lag = 1_usize;
+    // Exact Geyer initial positive sequence over (0, 1), (2, 3), ... lag pairs
+    // with no artificial lag cap (stops naturally at first non-positive pair).
+    let max_lag = half_len;
+    let r1_init = pooled_autocorr(&split, &means, var_plus, w, 1);
+    let p0 = 1.0 + r1_init;
+    let mut pair_sum = if p0 > 0.0 { p0 } else { 0.0 };
+    let mut prev_pair = p0.max(0.0);
+    let mut lag = 2_usize;
     while lag + 1 < max_lag {
-        let r1 = pooled_autocorr(&split, &means, var_plus, w, lag);
-        let r2 = pooled_autocorr(&split, &means, var_plus, w, lag + 1);
-        let pair = r1 + r2;
+        let r_even = pooled_autocorr(&split, &means, var_plus, w, lag);
+        let r_odd = pooled_autocorr(&split, &means, var_plus, w, lag + 1);
+        let pair = r_even + r_odd;
         if pair <= 0.0 {
             break;
         }
         let clipped = pair.min(prev_pair);
-        rho_sum += clipped;
+        pair_sum += clipped;
         prev_pair = clipped;
         lag += 2;
     }
-    let tau = 2.0f64.mul_add(rho_sum, 1.0).max(1.0);
+    let tau = 2.0f64.mul_add(pair_sum, -1.0).max(1.0);
     let ess = ((m * half_len) as f64 / tau).clamp(1.0, (m * half_len) as f64);
     (r_hat, ess)
 }

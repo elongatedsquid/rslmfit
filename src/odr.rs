@@ -621,6 +621,7 @@ impl<'a> OdrBuilder<'a> {
             report.dof,
             self.scale_covar,
             &Objective::LeastSquares,
+            self.loss,
         );
         let mf = (m.max(1)) as f64;
         let pf = p as f64;

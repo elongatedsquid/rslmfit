@@ -66,6 +66,8 @@ pub fn compare_models<X: Copy + Send + Sync + 'static>(
         ));
     }
     let n_ref = models[0].1.n_data();
+    let obj_ref = &models[0].1.objective;
+    let scale_ref = models[0].1.scale_covar;
     for &(_, r) in &models[1..] {
         if r.n_data() != n_ref {
             return Err(FitError::LengthMismatch {
@@ -73,6 +75,11 @@ pub fn compare_models<X: Copy + Send + Sync + 'static>(
                 expected: n_ref,
                 got: r.n_data(),
             });
+        }
+        if &r.objective != obj_ref || r.scale_covar != scale_ref {
+            return Err(FitError::InvalidConfig(
+                "compare_models requires all candidate reports to share the same objective and scale_covar",
+            ));
         }
         if !r.aic.is_finite() || !r.bic.is_finite() {
             return Err(FitError::NonFiniteEvaluation);
@@ -330,6 +337,56 @@ pub(crate) fn subset_weights(weights: &Weights, indices: &[usize]) -> Result<Wei
     }
 }
 
+/// Subset a per-observation [`Objective`] (`PoissonGaussianBg` or `CensoredNormal`)
+/// to match `indices`, cloning observation-independent objectives unchanged.
+pub(crate) fn subset_objective(objective: &Objective, indices: &[usize]) -> Result<Objective> {
+    match objective {
+        Objective::PoissonGaussianBg { bg, bg_sigma } => {
+            let mut sub_bg = Vec::with_capacity(indices.len());
+            let mut sub_sig = Vec::with_capacity(indices.len());
+            for &i in indices {
+                let Some(&b) = bg.get(i) else {
+                    return Err(FitError::LengthMismatch {
+                        field: "bg",
+                        expected: i + 1,
+                        got: bg.len(),
+                    });
+                };
+                let Some(&s) = bg_sigma.get(i) else {
+                    return Err(FitError::LengthMismatch {
+                        field: "bg_sigma",
+                        expected: i + 1,
+                        got: bg_sigma.len(),
+                    });
+                };
+                sub_bg.push(b);
+                sub_sig.push(s);
+            }
+            Ok(Objective::PoissonGaussianBg {
+                bg: sub_bg,
+                bg_sigma: sub_sig,
+            })
+        }
+        Objective::CensoredNormal { upper_limit } => {
+            let mut sub_ul = Vec::with_capacity(indices.len());
+            for &i in indices {
+                let Some(&u) = upper_limit.get(i) else {
+                    return Err(FitError::LengthMismatch {
+                        field: "upper_limit",
+                        expected: i + 1,
+                        got: upper_limit.len(),
+                    });
+                };
+                sub_ul.push(u);
+            }
+            Ok(Objective::CensoredNormal {
+                upper_limit: sub_ul,
+            })
+        }
+        other => Ok(other.clone()),
+    }
+}
+
 /// Perform $k$-fold or leave-one-out cross-validation of `model` on `(x, y)`.
 ///
 /// Parallelized across folds via `rayon` when the `parallel` feature is enabled.
@@ -359,6 +416,11 @@ where
             "cross_validate requires at least 2 data points",
         ));
     }
+    if y.iter().any(|v| !v.is_finite()) {
+        return Err(FitError::NonFiniteInput("y"));
+    }
+    config.loss.validate()?;
+    config.objective.validate(n)?;
 
     let folds: Vec<Vec<usize>> = match config.strategy {
         CvStrategy::LeaveOneOut => (0..n).map(|i| vec![i]).collect(),
@@ -383,11 +445,19 @@ where
         }
     };
 
-    // Validate weights and pre-compile once to catch config errors upfront.
-    drop(weights.resolve_whitening(y)?);
+    // Validate weights, priors, and pre-compile once to catch config errors upfront.
+    let resolved_full = weights.resolve_whitening(y)?;
+    let is_active_pt: Vec<bool> = match &resolved_full {
+        ResolvedWeights::Diag(sw) => sw.iter().map(|&s| s > 0.0).collect(),
+        _ => vec![true; n],
+    };
     let compiled = model.compile(params)?;
+    for prior in &config.priors {
+        prior.validate(compiled.mapping())?;
+    }
 
-    let eval_fold = |val_indices: &Vec<usize>| -> std::result::Result<(Vec<(usize, f64)>, f64), ()> {
+    type FoldEval = std::result::Result<(Vec<(usize, f64)>, Option<f64>), ()>;
+    let eval_fold = |val_indices: &Vec<usize>| -> FoldEval {
         let mut is_val = vec![false; n];
         for &idx in val_indices {
             is_val[idx] = true;
@@ -396,6 +466,7 @@ where
         let x_train: Vec<X> = train_indices.iter().map(|&i| x[i]).collect();
         let y_train: Vec<f64> = train_indices.iter().map(|&i| y[i]).collect();
         let w_train = subset_weights(weights, &train_indices).map_err(|_| ())?;
+        let obj_train = subset_objective(&config.objective, &train_indices).map_err(|_| ())?;
         let resolved = w_train.resolve_whitening(&y_train).map_err(|_| ())?;
         let (sw, cov_l) = match &resolved {
             ResolvedWeights::Unweighted => (None, None),
@@ -408,7 +479,7 @@ where
             sqrt_weights: sw,
             cov_cholesky: cov_l,
             loss: config.loss,
-            objective: config.objective.clone(),
+            objective: obj_train,
             priors: &config.priors,
             scale_covar: matches!(w_train, Weights::Unweighted),
         };
@@ -419,13 +490,17 @@ where
         let preds = report.eval(&x_val).map_err(|_| ())?;
 
         let mut se_sum = 0.0_f64;
+        let mut act_cnt = 0_usize;
         let mut pairs = Vec::with_capacity(val_indices.len());
         for (&idx, &pred) in val_indices.iter().zip(preds.iter()) {
-            let diff = y[idx] - pred;
-            se_sum = diff.mul_add(diff, se_sum);
             pairs.push((idx, pred));
+            if is_active_pt[idx] {
+                let diff = y[idx] - pred;
+                se_sum = diff.mul_add(diff, se_sum);
+                act_cnt += 1;
+            }
         }
-        let mse = se_sum / (val_indices.len() as f64);
+        let mse = (act_cnt > 0).then(|| se_sum / (act_cnt as f64));
         Ok((pairs, mse))
     };
 
@@ -440,8 +515,10 @@ where
 
     for res in fold_results {
         match res {
-            Ok((pairs, mse)) => {
-                fold_mse.push(mse);
+            Ok((pairs, mse_opt)) => {
+                if let Some(mse) = mse_opt {
+                    fold_mse.push(mse);
+                }
                 for (idx, pred) in pairs {
                     predictions[idx] = pred;
                 }
@@ -474,7 +551,7 @@ where
     let mut total_se = 0.0_f64;
     let mut total_cnt = 0_usize;
     for i in 0..n {
-        if predictions[i].is_finite() {
+        if is_active_pt[i] && predictions[i].is_finite() {
             let d = y[i] - predictions[i];
             total_se = d.mul_add(d, total_se);
             total_cnt += 1;

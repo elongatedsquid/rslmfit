@@ -12,7 +12,24 @@ use crate::autodiff::Dual;
 use crate::error::{FitError, Result};
 use crate::objective::{Loss, Objective, ResolvedWeights, Weights};
 use crate::params::{ParamKey, Parameters, Tie};
+use crate::prior::{Prior, add_priors_normal_equations};
 use crate::tape::{CompiledModel, EvalScratch};
+
+/// Small-sample leverage adjustment for Huber–White sandwich covariance estimators.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum SandwichKind {
+    /// Classic White (1980) asymptotic sandwich (no finite-sample correction).
+    #[default]
+    Hc0,
+    /// Degrees-of-freedom scaled sandwich $\frac{N}{N - p} \Sigma_{\text{HC0}}$.
+    Hc1,
+    /// MacKinnon–White leverage-adjusted meat $\frac{1}{1 - h_{ii}}$.
+    Hc2,
+    /// Davidson–MacKinnon jackknife-approximating meat $\frac{1}{(1 - h_{ii})^2}$ (recommended for small $N$).
+    Hc3,
+}
 
 /// Reason the optimizer stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +202,9 @@ where
     pub(crate) phi: Vec<f64>,
     pub(crate) cov_phi: DMatrix<f64>,
     pub(crate) scale_covar: bool,
+    pub(crate) is_unweighted: bool,
+    pub(crate) loss: Loss,
+    pub(crate) priors: Vec<Prior>,
     pub(crate) objective: Objective,
     pub(crate) n_active: usize,
     pub(crate) objective_cost: f64,
@@ -256,6 +276,18 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         self.objective_cost
     }
 
+    /// Robust [`Loss`] used during the fit.
+    #[inline]
+    pub const fn loss(&self) -> Loss {
+        self.loss
+    }
+
+    /// MAP [`Prior`] penalties applied during the fit.
+    #[inline]
+    pub fn priors(&self) -> &[Prior] {
+        &self.priors
+    }
+
     /// Look up the best-fit value of parameter `key`.
     pub fn value(&self, key: impl ParamKey) -> Result<f64> {
         self.params.value(key)
@@ -305,12 +337,22 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         Ok(y.iter().zip(fitted.iter()).map(|(&yi, &fi)| yi - fi).collect())
     }
 
-    /// Compute weighted residuals $\sqrt{w_i} (y_i - f(x_i; \hat{\theta}))$.
+    /// Compute weighted (or GLS-whitened $L^{-1} r$) residuals.
     pub fn weighted_residuals(&self, x: &[X], y: &[f64], weights: &Weights) -> Result<Vec<f64>> {
         let mut res = self.residuals(x, y)?;
-        if let Some(sw_vec) = weights.resolve_sqrt_weights(y)? {
-            for (ri, &swi) in res.iter_mut().zip(sw_vec.iter()) {
-                *ri *= swi;
+        match weights.resolve_whitening(y)? {
+            ResolvedWeights::Unweighted => {}
+            ResolvedWeights::Diag(sw_vec) => {
+                for (ri, &swi) in res.iter_mut().zip(sw_vec.iter()) {
+                    *ri *= swi;
+                }
+            }
+            ResolvedWeights::Cholesky(l) => {
+                let r_vec = DVector::from_column_slice(&res);
+                let z = l
+                    .solve_lower_triangular(&r_vec)
+                    .ok_or(FitError::SingularCovariance)?;
+                res.copy_from_slice(z.as_slice());
             }
         }
         Ok(res)
@@ -510,10 +552,14 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
 
     /// Pointwise prediction band `(lower, upper)` for a **new observation** at `x`
     /// at coverage `confidence` $\in (0, 1)$:
-    /// $f(x_i) \pm t_{\text{crit}} \sqrt{\sigma_f(x_i)^2 + s^2}$, where $s^2 = \chi^2_\nu$
-    /// for scaled OLS (`scale_covar == true`) or $1.0$ for known-variance WLS.
+    /// $f(x_i) \pm t_{\text{crit}} \sqrt{\sigma_f(x_i)^2 + s^2}$.
     ///
-    /// Returns [`FitError::IncompatibleObjective`] for [`Objective::PoissonCash`].
+    /// For unweighted OLS (`scale_covar == true`), $s^2 = \text{RSS} / \text{dof}$ in
+    /// physical $y$-units. For heteroscedastic weighted fits, prefer
+    /// [`FitReport::eval_prediction_band_with_sigma`] to supply the per-point noise
+    /// standard deviations $\sigma_{\text{new}}(x_i)$ explicitly.
+    ///
+    /// Returns [`FitError::IncompatibleObjective`] for non-`LeastSquares` objectives.
     pub fn eval_prediction_band(
         &self,
         x: &[X],
@@ -522,14 +568,22 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         if self.objective != Objective::LeastSquares {
             return Err(FitError::IncompatibleObjective {
                 solver: "eval_prediction_band",
-                objective: "PoissonCash",
+                objective: "non-LeastSquares",
             });
         }
         let crit = self.critical_multiplier(confidence)?;
         let obs_var = if self.scale_covar {
-            self.reduced_chisq.ok_or(FitError::InvalidConfig(
-                "eval_prediction_band with estimated variance requires dof > 0",
-            ))?
+            if self.dof == 0 {
+                return Err(FitError::InvalidConfig(
+                    "eval_prediction_band with estimated variance requires dof > 0",
+                ));
+            }
+            if self.is_unweighted {
+                self.reduced_chisq.unwrap_or(self.rss / (self.dof as f64))
+            } else {
+                // Physical y-unit residual variance when weights were supplied
+                self.rss / (self.dof as f64)
+            }
         } else {
             1.0
         };
@@ -561,10 +615,74 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         Ok((lower, upper))
     }
 
+    /// Pointwise prediction band `(fitted, lower, upper)` for new observations at `x`
+    /// with known per-point noise standard deviations `sigma_new` at coverage `confidence` $\in (0, 1)$:
+    /// $f(x_i) \pm c_{\text{crit}} \sqrt{\sigma_f(x_i)^2 + s_{\text{scale}} \sigma_{\text{new}, i}^2}$.
+    pub fn eval_prediction_band_with_sigma(
+        &self,
+        x: &[X],
+        sigma_new: &[f64],
+        confidence: f64,
+    ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+        if self.objective != Objective::LeastSquares {
+            return Err(FitError::IncompatibleObjective {
+                solver: "eval_prediction_band_with_sigma",
+                objective: "non-LeastSquares",
+            });
+        }
+        if x.len() != sigma_new.len() {
+            return Err(FitError::LengthMismatch {
+                field: "sigma_new",
+                expected: x.len(),
+                got: sigma_new.len(),
+            });
+        }
+        if sigma_new.iter().any(|&s| !s.is_finite() || s < 0.0) {
+            return Err(FitError::InvalidConfig(
+                "sigma_new must contain finite non-negative standard deviations",
+            ));
+        }
+        let crit = self.critical_multiplier(confidence)?;
+        let scale_factor = if self.scale_covar {
+            self.reduced_chisq.ok_or(FitError::InvalidConfig(
+                "eval_prediction_band_with_sigma with estimated variance requires dof > 0",
+            ))?
+        } else {
+            1.0
+        };
+        let m = x.len();
+        let n_free = self.compiled.n_free();
+        let mut scratch = EvalScratch::new(&self.compiled, m);
+        let _ = self
+            .compiled
+            .eval_and_jacobian(&mut scratch, x, &self.phi)?;
+        let vals = &scratch.reg_vals[..m];
+        let jac_phi = &scratch.reg_jacs[..m * n_free];
+
+        let mut lower = Vec::with_capacity(m);
+        let mut upper = Vec::with_capacity(m);
+        for i in 0..m {
+            let mut var_i = 0.0_f64;
+            for a in 0..n_free {
+                let ja = jac_phi[a * m + i];
+                let mut sum_b = 0.0;
+                for b in 0..n_free {
+                    sum_b = self.cov_phi[(a, b)].mul_add(jac_phi[b * m + i], sum_b);
+                }
+                var_i = ja.mul_add(sum_b, var_i);
+            }
+            let obs_var_i = scale_factor.max(0.0) * sigma_new[i] * sigma_new[i];
+            let half = crit * (var_i.max(0.0) + obs_var_i).sqrt();
+            lower.push(vals[i] - half);
+            upper.push(vals[i] + half);
+        }
+        Ok((vals.to_vec(), lower, upper))
+    }
+
     /// Nested-model $F$-test comparing `self` (full model) against `restricted`
     /// (a simpler nested model with `restricted.dof > self.dof` fit to the same data).
     ///
-    /// Valid for [`Objective::LeastSquares`] fits; for [`Objective::PoissonCash`],
+    /// Valid for [`Objective::LeastSquares`] fits; for likelihood objectives,
     /// use [`FitReport::likelihood_ratio_test`].
     pub fn f_test(&self, restricted: &Self) -> Result<FTestResult> {
         if self.objective != Objective::LeastSquares
@@ -572,7 +690,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         {
             return Err(FitError::IncompatibleObjective {
                 solver: "f_test",
-                objective: "PoissonCash (use likelihood_ratio_test)",
+                objective: "non-LeastSquares (use likelihood_ratio_test)",
             });
         }
         if self.n_active != restricted.n_active {
@@ -737,6 +855,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             }
             var = grad[i].mul_add(sum_j, var);
         }
+        if !value.is_finite() || !var.is_finite() {
+            return Err(FitError::NonFiniteEvaluation);
+        }
         Ok(DerivedValue {
             value,
             stderr: var.max(0.0).sqrt(),
@@ -752,19 +873,27 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
 
     /// Compute the Huber–White heteroscedasticity- and misspecification-robust
     /// sandwich covariance matrix $\Sigma_{\text{sw}} = M (H^{-1} B H^{-1}) M^T$
-    /// in physical parameter space (same ordering as [`FitReport::param_names`]).
-    ///
-    /// Uses the exact Triggs second-derivative bread
-    /// $H = \sum_i \max(0, \rho'(s_i) + 2 s_i \rho''(s_i)) \, j_i j_i^T$
-    /// and outer-product score meat
-    /// $B = \sum_i (\rho'(s_i))^2 r_i^2 \, j_i j_i^T$, where $r_i$ and $j_i$ are
-    /// weighted (or GLS-whitened) residuals and Jacobian rows.
+    /// in physical parameter space (HC0; see [`FitReport::sandwich_covariance_hc`]
+    /// for HC1/HC2/HC3 finite-sample leverage adjustments).
     pub fn sandwich_covariance(
         &self,
         x: &[X],
         y: &[f64],
         weights: &Weights,
         loss: Loss,
+    ) -> Result<DMatrix<f64>> {
+        self.sandwich_covariance_hc(x, y, weights, loss, SandwichKind::Hc0)
+    }
+
+    /// Compute the Huber–White sandwich covariance matrix with selectable
+    /// finite-sample adjustment ([`SandwichKind::Hc0`], `Hc1`, `Hc2`, or `Hc3`).
+    pub fn sandwich_covariance_hc(
+        &self,
+        x: &[X],
+        y: &[f64],
+        weights: &Weights,
+        loss: Loss,
+        kind: SandwichKind,
     ) -> Result<DMatrix<f64>> {
         if x.len() != y.len() {
             return Err(FitError::LengthMismatch {
@@ -773,6 +902,16 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 got: y.len(),
             });
         }
+        if !matches!(
+            self.objective,
+            Objective::LeastSquares | Objective::StudentT { .. }
+        ) {
+            return Err(FitError::IncompatibleObjective {
+                solver: "sandwich_covariance",
+                objective: "non-LeastSquares/StudentT",
+            });
+        }
+        loss.validate()?;
         let m = x.len();
         let p = self.compiled.n_free();
         let n_total = self.compiled.n_total_params();
@@ -788,6 +927,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         // Resolve whitened residuals and Jacobian rows.
         let mut r_w = vec![0.0_f64; m];
         let mut j_w = DMatrix::<f64>::zeros(m, p);
+        let mut n_act = 0_usize;
         match weights.resolve_whitening(y)? {
             ResolvedWeights::Cholesky(l) => {
                 let diff = DVector::from_iterator(
@@ -809,10 +949,14 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                         j_w[(i, c)] = jz[i];
                     }
                 }
+                n_act = m;
             }
             ResolvedWeights::Diag(sw) => {
                 for i in 0..m {
                     let swi = sw[i];
+                    if swi > 0.0 {
+                        n_act += 1;
+                    }
                     r_w[i] = swi * (y[i] - vals[i]);
                     for c in 0..p {
                         j_w[(i, c)] = swi * jac_phi[c * m + i];
@@ -826,8 +970,33 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                         j_w[(i, c)] = jac_phi[c * m + i];
                     }
                 }
+                n_act = m;
             }
         }
+
+        // Compute leverages h_ii for HC2/HC3 if requested.
+        let leverages: Vec<f64> = if matches!(kind, SandwichKind::Hc2 | SandwichKind::Hc3) && m > 0 {
+            let mut h = vec![0.0_f64; m];
+            let svd = j_w.clone().svd(true, false);
+            if let Some(u) = &svd.u {
+                let s_max = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
+                let tol = s_max * 1e-13;
+                let k = svd.singular_values.len();
+                for i in 0..m {
+                    let mut hii = 0.0_f64;
+                    for j in 0..k {
+                        if svd.singular_values[j] > tol {
+                            let uij = u[(i, j)];
+                            hii = uij.mul_add(uij, hii);
+                        }
+                    }
+                    h[i] = hii.clamp(0.0, 1.0 - 1e-12);
+                }
+            }
+            h
+        } else {
+            vec![0.0; m]
+        };
 
         // Assemble bread H and meat B in latent phi space.
         let mut bread = DMatrix::<f64>::zeros(p, p);
@@ -835,9 +1004,28 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         for i in 0..m {
             let ri = r_w[i];
             let s = ri * ri;
-            let (_, d1, d2) = loss.eval_rho_d1_d2(s);
-            let h_w = 2.0f64.mul_add(s * d2, d1).max(0.0);
-            let b_w = (d1 * ri) * (d1 * ri);
+            let (h_w, score_i) = match self.objective {
+                Objective::StudentT { nu } => {
+                    let denom = nu + s;
+                    let d1 = (nu + 1.0) / denom;
+                    let hw = (nu + 1.0) * (nu - s) / (denom * denom);
+                    (hw, d1 * ri)
+                }
+                _ => {
+                    let (_, d1, d2) = loss.eval_rho_d1_d2(s);
+                    let hw = 2.0f64.mul_add(s * d2, d1);
+                    (hw, d1 * ri)
+                }
+            };
+            let hc_mult = match kind {
+                SandwichKind::Hc0 | SandwichKind::Hc1 => 1.0,
+                SandwichKind::Hc2 => 1.0 / (1.0 - leverages[i]),
+                SandwichKind::Hc3 => {
+                    let omh = 1.0 - leverages[i];
+                    1.0 / (omh * omh)
+                }
+            };
+            let b_w = hc_mult * score_i * score_i;
             for a in 0..p {
                 let ja = j_w[(i, a)];
                 for b in a..p {
@@ -855,11 +1043,23 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             }
         }
 
+        // Include prior Hessian in bread when MAP priors were used in the fit.
+        if !self.priors.is_empty() {
+            let mut dummy_rhs = DVector::<f64>::zeros(p);
+            let _ = add_priors_normal_equations(
+                &self.priors,
+                self.compiled.mapping(),
+                &scratch,
+                &mut bread,
+                &mut dummy_rhs,
+            )?;
+        }
+
         // Equilibrated pseudoinverse of symmetric bread H.
         let mut d_inv = vec![1.0_f64; p];
         let mut h_scaled = bread.clone();
         for j in 0..p {
-            let dj = bread[(j, j)].max(0.0).sqrt();
+            let dj = bread[(j, j)].abs().sqrt();
             if dj > 1e-30 {
                 d_inv[j] = 1.0 / dj;
             }
@@ -882,14 +1082,18 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 .iter()
                 .map(|&ev| if ev > tol { 1.0 / ev } else { 0.0 }),
         );
-        let mut h_inv = &eig.eigenvectors * DMatrix::from_diagonal(&inv_ev) * eig.eigenvectors.transpose();
+        let mut h_inv =
+            &eig.eigenvectors * DMatrix::from_diagonal(&inv_ev) * eig.eigenvectors.transpose();
         for a in 0..p {
             for b in 0..p {
                 h_inv[(a, b)] *= d_inv[a] * d_inv[b];
             }
         }
 
-        let cov_phi_sw = &h_inv * &meat * &h_inv;
+        let mut cov_phi_sw = &h_inv * &meat * &h_inv;
+        if kind == SandwichKind::Hc1 && n_act > p {
+            cov_phi_sw *= (n_act as f64) / ((n_act - p) as f64);
+        }
 
         // Map to physical parameter space via M = d(theta)/d(phi).
         let mut m_mat = DMatrix::<f64>::zeros(n_total, p);
@@ -930,6 +1134,13 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             return Err(FitError::IncompatibleObjective {
                 solver: "kaastra_gof",
                 objective: "non-PoissonCash",
+            });
+        }
+        if x.len() != self.n_active {
+            return Err(FitError::LengthMismatch {
+                field: "x",
+                expected: self.n_active,
+                got: x.len(),
             });
         }
         let mu = self.eval(x)?;
@@ -1027,6 +1238,61 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                     }
                 }
             }
+        }
+
+        // Apply GLM Fisher weighting for non-LeastSquares objectives so leverage &
+        // Pearson residuals match the exact GLM hat matrix.
+        match &self.objective {
+            Objective::PoissonCash => {
+                for i in 0..m {
+                    if !active[i] {
+                        continue;
+                    }
+                    let inv_sqrt_f = 1.0 / vals[i].max(1e-12).sqrt();
+                    r_w[i] = (y[i] - vals[i]) * inv_sqrt_f;
+                    for c in 0..p {
+                        j_w[(i, c)] = jac_phi[c * m + i] * inv_sqrt_f;
+                    }
+                }
+            }
+            Objective::NegativeBinomial { alpha } => {
+                for i in 0..m {
+                    if !active[i] {
+                        continue;
+                    }
+                    let fi = vals[i].max(1e-12);
+                    let inv_sqrt_v = 1.0 / (fi * alpha.mul_add(fi, 1.0)).sqrt();
+                    r_w[i] = (y[i] - fi) * inv_sqrt_v;
+                    for c in 0..p {
+                        j_w[(i, c)] = jac_phi[c * m + i] * inv_sqrt_v;
+                    }
+                }
+            }
+            Objective::Binomial => {
+                let sw_opt = weights.resolve_sqrt_weights(y)?;
+                for i in 0..m {
+                    if !active[i] {
+                        continue;
+                    }
+                    let ni = sw_opt.as_ref().map_or(1.0, |s| s[i] * s[i]);
+                    let fi = vals[i].clamp(1e-12, 1.0 - 1e-12);
+                    let w_s = (ni / (fi * (1.0 - fi))).sqrt();
+                    r_w[i] = w_s * (y[i] - fi);
+                    for c in 0..p {
+                        j_w[(i, c)] = w_s * jac_phi[c * m + i];
+                    }
+                }
+            }
+            Objective::StudentT { nu } => {
+                let s_t = ((nu + 1.0) / (nu + 3.0)).sqrt();
+                for i in 0..m {
+                    r_w[i] *= s_t;
+                    for c in 0..p {
+                        j_w[(i, c)] *= s_t;
+                    }
+                }
+            }
+            _ => {}
         }
 
         // Leverage h_ii = ||U_{i,:}||^2 from thin SVD of J_w (numerical rank-safe).
@@ -1234,9 +1500,15 @@ pub(crate) fn compute_gof_p_value(
     dof: usize,
     scale_covar: bool,
     objective: &Objective,
+    loss: Loss,
 ) -> Option<f64> {
     if dof == 0
         || (scale_covar && matches!(objective, Objective::LeastSquares))
+        || !loss.is_linear()
+        || matches!(
+            objective,
+            Objective::StudentT { .. } | Objective::CensoredNormal { .. }
+        )
         || !chisq.is_finite()
     {
         return None;
@@ -1348,10 +1620,10 @@ fn anderson_darling_normal(res: &[f64]) -> f64 {
     };
     let mut s = 0.0_f64;
     for i in 0..n {
-        let f_i = norm.cdf(z[i]).clamp(1e-15, 1.0 - 1e-15);
-        let f_rev = norm.cdf(z[n - 1 - i]).clamp(1e-15, 1.0 - 1e-15);
+        let f_i = norm.cdf(z[i]).clamp(1e-300, 1.0 - 1e-16);
+        let sf_rev = norm.sf(z[n - 1 - i]).clamp(1e-300, 1.0 - 1e-16);
         let coeff = (2 * i + 1) as f64;
-        s = coeff.mul_add(f_i.ln() + (1.0 - f_rev).ln(), s);
+        s = coeff.mul_add(f_i.ln() + sf_rev.ln(), s);
     }
     let a2 = (-nf - s / nf).max(0.0);
     a2 * (1.0 + 0.75 / nf + 2.25 / (nf * nf))

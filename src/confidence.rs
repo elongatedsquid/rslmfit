@@ -227,8 +227,13 @@ fn resolve_profile_threshold(
         };
         Ok((confidence, eq_sigma, crit, crit.sqrt()))
     } else {
+        if dof == 0 {
+            return Err(FitError::InvalidConfig(
+                "profile confidence interval with estimated variance requires dof > 0",
+            ));
+        }
         let s2 = reduced_chisq.unwrap_or(1.0).max(1e-12);
-        let unscaled = if dof > 0 && (options.confidence.is_some() || eq_sigma <= 7.5) {
+        let unscaled = if options.confidence.is_some() || eq_sigma <= 7.5 {
             let f_dist = FisherSnedecor::new(k as f64, dof as f64).map_err(|_| {
                 FitError::InvalidConfig("invalid F-distribution degrees of freedom")
             })?;
@@ -259,17 +264,28 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         let compiled = self.compiled.source_model.compile(&p_fixed).ok()?;
         if compiled.n_free() == 0 {
             let mut sc = crate::tape::EvalScratch::new(&compiled, x.len());
-            let vals = compiled.eval(&mut sc, x, &[]).ok()?;
-            let sw = options.weights.resolve_sqrt_weights(y).ok()?;
-            let c = crate::solvers::common::eval_scalar_cost(
-                vals,
+            let _ = compiled.eval(&mut sc, x, &[]).ok()?;
+            let resolved_w = options.weights.resolve_whitening(y).ok()?;
+            let (sw, cov_l) = match &resolved_w {
+                crate::objective::ResolvedWeights::Unweighted => (None, None),
+                crate::objective::ResolvedWeights::Diag(v) => (Some(v.as_slice()), None),
+                crate::objective::ResolvedWeights::Cholesky(l) => (None, Some(l)),
+            };
+            let c_data = crate::solvers::common::eval_scalar_cost_gls(
+                &sc.reg_vals[..x.len()],
                 y,
-                sw.as_deref(),
+                sw,
+                cov_l,
                 options.loss,
                 &options.objective,
             )
             .ok()?;
-            return Some(2.0f64.mul_add(c, -self.objective_cost).max(0.0));
+            let c_prior = if self.priors.is_empty() {
+                0.0
+            } else {
+                crate::prior::eval_priors_cost(&self.priors, compiled.mapping(), &sc).ok()?
+            };
+            return Some(2.0f64.mul_add(c_data + c_prior, -self.objective_cost).max(0.0));
         }
         let builder = self
             .compiled
@@ -278,6 +294,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             .weights(options.weights.clone())
             .loss(options.loss)
             .objective(options.objective.clone())
+            .priors(self.priors.clone())
             .scale_covar(self.scale_covar);
         let rep = match options.objective {
             Objective::PoissonCash => builder
@@ -305,7 +322,18 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         y: &[f64],
         options: &ProfileOptions,
     ) -> Result<ProfileInterval> {
+        if x.len() != y.len() {
+            return Err(FitError::LengthMismatch {
+                field: "y",
+                expected: x.len(),
+                got: y.len(),
+            });
+        }
+        if y.iter().any(|v| !v.is_finite()) {
+            return Err(FitError::NonFiniteInput("y"));
+        }
         options.loss.validate()?;
+        options.objective.validate(y.len())?;
         let (confidence, sigma_level, delta_target, step_mult) = resolve_profile_threshold(
             self.dof,
             self.reduced_chisq,

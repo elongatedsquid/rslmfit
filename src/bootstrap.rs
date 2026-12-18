@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use statrs::distribution::{ContinuousCDF, Normal};
 
 use crate::error::{FitError, Result};
-use crate::model_selection::subset_weights;
+use crate::model_selection::{subset_objective, subset_weights};
 use crate::objective::{Loss, ResolvedWeights, Weights};
 use crate::params::ParamKey;
 use crate::prior::Prior;
@@ -30,8 +30,11 @@ use crate::tape::EvalScratch;
 pub enum BootstrapMethod {
     /// Resample `(x_i, y_i, w_i)` pairs with replacement (robust to heteroscedasticity).
     Pairs,
-    /// Resample fitted residuals with replacement and add to $\hat{y}_i$.
+    /// Resample whitened active fitted residuals with replacement and add to $\hat{y}_i$.
     Residual,
+    /// Wild (Rademacher $\pm 1$) fixed-design bootstrap: $y_i^* = \hat{y}_i + v_i r_i$
+    /// with $v_i \in \{-1, +1\}$ equally likely (robust to heteroscedasticity on fixed grids).
+    Wild,
     /// Draw synthetic Gaussian observations $y_i^* \sim \mathcal{N}(\hat{y}_i, \sigma_i^2)$.
     ParametricNormal,
     /// Draw synthetic Poisson counts $y_i^* \sim \text{Poisson}(\hat{y}_i)$.
@@ -190,12 +193,48 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 "bootstrap requires n_samples >= 2",
             ));
         }
+        if y.iter().any(|v| !v.is_finite()) {
+            return Err(FitError::NonFiniteInput("y"));
+        }
+        config.loss.validate()?;
+        self.objective.validate(y.len())?;
+        if config.method == BootstrapMethod::Pairs && matches!(weights, Weights::Covariance(_)) {
+            return Err(FitError::InvalidConfig(
+                "BootstrapMethod::Pairs is incompatible with Weights::Covariance (duplicate rows create a singular covariance); use Residual, Wild, or ParametricNormal",
+            ));
+        }
         Self::validate_confidence(config.confidence)?;
 
         let m = x.len();
         let resolved_full = weights.resolve_whitening(y)?;
         let fitted = self.eval(x)?;
         let residuals: Vec<f64> = y.iter().zip(fitted.iter()).map(|(&yi, &fi)| yi - fi).collect();
+
+        // Precompute whitened active residuals for BootstrapMethod::Residual
+        let active_whitened_res: Vec<f64> = if config.method == BootstrapMethod::Residual {
+            match &resolved_full {
+                ResolvedWeights::Unweighted => residuals.clone(),
+                ResolvedWeights::Diag(sw) => residuals
+                    .iter()
+                    .zip(sw.iter())
+                    .filter_map(|(&r, &s)| (s > 0.0).then_some(s * r))
+                    .collect(),
+                ResolvedWeights::Cholesky(l) => {
+                    let r_vec = nalgebra::DVector::from_column_slice(&residuals);
+                    l.solve_lower_triangular(&r_vec)
+                        .ok_or(FitError::SingularCovariance)?
+                        .as_slice()
+                        .to_vec()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        if config.method == BootstrapMethod::Residual && active_whitened_res.is_empty() {
+            return Err(FitError::InvalidConfig(
+                "BootstrapMethod::Residual requires at least one active (positive-weight) residual",
+            ));
+        }
 
         // Determine per-point noise std or GLS Cholesky factor for ParametricNormal.
         let param_normal_scale = if self.scale_covar {
@@ -225,6 +264,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         // Warm-start every replicate at the converged solution while preserving parameter bounds
         // (essential when the original report came from physical-space solvers like Trf or LbfgsB).
         let warm_compiled = self.compiled.source_model.compile(&self.params)?;
+        for prior in &config.priors {
+            prior.validate(warm_compiled.mapping())?;
+        }
         let n_params = self.param_names.len();
         let orig_vals: Vec<f64> = self
             .param_names
@@ -234,7 +276,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
 
         let run_one = |rep: usize| -> Option<Vec<f64>> {
             let mut rng = Rng::new(config.seed ^ ((rep as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
-            let (xb, yb, wb) = match config.method {
+            let (xb, yb, wb, obj_b) = match config.method {
                 BootstrapMethod::Pairs => {
                     let mut idx = Vec::with_capacity(m);
                     for _ in 0..m {
@@ -243,15 +285,51 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                     let xb: Vec<X> = idx.iter().map(|&i| x[i]).collect();
                     let yb: Vec<f64> = idx.iter().map(|&i| y[i]).collect();
                     let wb = subset_weights(weights, &idx).ok()?;
-                    (xb, yb, wb)
+                    let obj_b = subset_objective(&self.objective, &idx).ok()?;
+                    (xb, yb, wb, obj_b)
                 }
                 BootstrapMethod::Residual => {
+                    let n_aw = active_whitened_res.len();
                     let mut yb = Vec::with_capacity(m);
-                    for &fi in &fitted {
-                        let r = residuals[rng.next_usize(m)];
-                        yb.push(fi + r);
+                    match &resolved_full {
+                        ResolvedWeights::Unweighted => {
+                            for &fi in &fitted {
+                                let r = active_whitened_res[rng.next_usize(n_aw)];
+                                yb.push(fi + r);
+                            }
+                        }
+                        ResolvedWeights::Diag(sw) => {
+                            for i in 0..m {
+                                if sw[i] > 0.0 {
+                                    let z = active_whitened_res[rng.next_usize(n_aw)];
+                                    yb.push(fitted[i] + z / sw[i]);
+                                } else {
+                                    yb.push(y[i]);
+                                }
+                            }
+                        }
+                        ResolvedWeights::Cholesky(l) => {
+                            let z: Vec<f64> = (0..m)
+                                .map(|_| active_whitened_res[rng.next_usize(n_aw)])
+                                .collect();
+                            for i in 0..m {
+                                let mut noise = 0.0_f64;
+                                for j in 0..=i {
+                                    noise = l[(i, j)].mul_add(z[j], noise);
+                                }
+                                yb.push(fitted[i] + noise);
+                            }
+                        }
                     }
-                    (x.to_vec(), yb, weights.clone())
+                    (x.to_vec(), yb, weights.clone(), self.objective.clone())
+                }
+                BootstrapMethod::Wild => {
+                    let mut yb = Vec::with_capacity(m);
+                    for i in 0..m {
+                        let sign: f64 = if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 };
+                        yb.push(sign.mul_add(residuals[i], fitted[i]));
+                    }
+                    (x.to_vec(), yb, weights.clone(), self.objective.clone())
                 }
                 BootstrapMethod::ParametricNormal => {
                     let mut yb = Vec::with_capacity(m);
@@ -270,14 +348,14 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                             yb.push(sigma_vec[i].mul_add(z, fitted[i]));
                         }
                     }
-                    (x.to_vec(), yb, weights.clone())
+                    (x.to_vec(), yb, weights.clone(), self.objective.clone())
                 }
                 BootstrapMethod::ParametricPoisson => {
                     let mut yb = Vec::with_capacity(m);
                     for &fi in &fitted {
                         yb.push(rng.next_poisson(fi.max(0.0)) as f64);
                     }
-                    (x.to_vec(), yb, weights.clone())
+                    (x.to_vec(), yb, weights.clone(), self.objective.clone())
                 }
             };
 
@@ -293,12 +371,15 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 sqrt_weights: sw,
                 cov_cholesky: cov_l,
                 loss: config.loss,
-                objective: self.objective.clone(),
+                objective: obj_b,
                 priors: &config.priors,
                 scale_covar: self.scale_covar,
             };
             let mut scratch = EvalScratch::new(&warm_compiled, xb.len());
             let rep_fit = solver.solve(&warm_compiled, &problem, &mut scratch).ok()?;
+            if !rep_fit.converged() {
+                return None;
+            }
 
             let mut draw = Vec::with_capacity(n_params);
             for name in &self.param_names {
@@ -331,7 +412,11 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         let alpha = 1.0 - config.confidence;
         let q_lo = 0.5 * alpha;
         let q_hi = 0.5f64.mul_add(-alpha, 1.0);
-        let z_alpha = norm.inverse_cdf(q_hi);
+        let z_lo = norm.inverse_cdf(q_lo);
+        let z_hi = norm.inverse_cdf(q_hi);
+
+        // Infinitesimal-jackknife BCa acceleration a_j = sum(L_ij^3) / (6 * (sum(L_ij^2))^(3/2))
+        let accel = self.compute_bca_acceleration(x, y, &resolved_full, &residuals);
 
         let mut means = vec![0.0_f64; n_params];
         let mut summaries = BTreeMap::new();
@@ -346,15 +431,25 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 / ((n_converged - 1) as f64);
             let std = var.max(0.0).sqrt();
 
-            // Bias-correction z0 = Phi^-1(P(theta* < theta_hat)).
+            // Bias-corrected and accelerated (BCa) quantile endpoints.
             let n_less = col.iter().filter(|&&v| v < orig_vals[j]).count();
             let frac = ((n_less as f64) / (n_converged as f64)).clamp(
                 0.5 / (n_converged as f64),
                 1.0 - 0.5 / (n_converged as f64),
             );
             let z0 = norm.inverse_cdf(frac);
-            let bc_lo_q = norm.cdf(2.0f64.mul_add(z0, -z_alpha)).clamp(0.0, 1.0);
-            let bc_hi_q = norm.cdf(2.0f64.mul_add(z0, z_alpha)).clamp(0.0, 1.0);
+            let a_j = accel[j];
+            let bca_q = |z_a: f64| -> f64 {
+                let num = z0 + z_a;
+                let den = a_j.mul_add(-num, 1.0);
+                if den.abs() > 1e-12 {
+                    norm.cdf(z0 + num / den).clamp(0.0, 1.0)
+                } else {
+                    norm.cdf(z0 + num).clamp(0.0, 1.0)
+                }
+            };
+            let bc_lo_q = bca_q(z_lo);
+            let bc_hi_q = bca_q(z_hi);
 
             col.sort_by(f64::total_cmp);
             summaries.insert(
@@ -394,6 +489,75 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             n_converged,
             convergence_rate: (n_converged as f64) / (config.n_samples as f64),
         })
+    }
+
+    fn compute_bca_acceleration(
+        &self,
+        x: &[X],
+        _y: &[f64],
+        resolved: &ResolvedWeights,
+        residuals: &[f64],
+    ) -> Vec<f64> {
+        let m = x.len();
+        let p = self.compiled.n_free();
+        let n_total = self.param_names.len();
+        let mut accel = vec![0.0_f64; n_total];
+        if m < 3 || p == 0 {
+            return accel;
+        }
+        let mut scratch = EvalScratch::new(&self.compiled, m);
+        if self
+            .compiled
+            .eval_and_jacobian(&mut scratch, x, &self.phi)
+            .is_err()
+        {
+            return accel;
+        }
+        let jac_phi = &scratch.reg_jacs[..m * p];
+        let mut m_mat = DMatrix::<f64>::zeros(n_total, p);
+        for c in 0..p {
+            for r in 0..n_total {
+                m_mat[(r, c)] = scratch.m_jac[c * n_total + r];
+            }
+        }
+        let m_cov = &m_mat * &self.cov_phi; // n_total x p
+
+        // Whitened residual and Jacobian per observation
+        let mut s2 = vec![0.0_f64; n_total];
+        let mut s3 = vec![0.0_f64; n_total];
+        let mut j_row = nalgebra::DVector::<f64>::zeros(p);
+        for i in 0..m {
+            let w_i = match resolved {
+                ResolvedWeights::Unweighted => 1.0,
+                ResolvedWeights::Diag(sw) => {
+                    if sw[i] <= 0.0 {
+                        continue;
+                    }
+                    sw[i] * sw[i]
+                }
+                ResolvedWeights::Cholesky(_) => 1.0,
+            };
+            let ri = residuals[i] * w_i;
+            for c in 0..p {
+                j_row[c] = jac_phi[c * m + i];
+            }
+            let infl = &m_cov * &j_row * ri;
+            for j in 0..n_total {
+                let v = infl[j];
+                let v2 = v * v;
+                s2[j] += v2;
+                s3[j] = v2.mul_add(v, s3[j]);
+            }
+        }
+        for j in 0..n_total {
+            if s2[j] > 1e-30 {
+                let a = s3[j] / (6.0 * s2[j].powf(1.5));
+                if a.is_finite() {
+                    accel[j] = a.clamp(-0.25, 0.25);
+                }
+            }
+        }
+        accel
     }
 }
 
