@@ -4,7 +4,8 @@ use thiserror::Error;
 
 /// Unified error type returned by model construction, parameter compilation,
 /// and optimization routines.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, PartialEq, Error)]
+#[non_exhaustive]
 pub enum FitError {
     /// Two components in the same model registered the same full parameter name.
     #[error("duplicate parameter name `{0}` (use distinct component prefixes)")]

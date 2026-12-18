@@ -291,10 +291,12 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for MultiStart<S> 
                 Ok(rep) => {
                     total_nfev += rep.nfev;
                     total_njev += rep.njev;
-                    let is_better = best.as_ref().is_none_or(|b| {
-                        rep.objective_cost().is_finite()
-                            && rep.objective_cost() < b.objective_cost()
-                    });
+                    if !rep.objective_cost().is_finite() {
+                        continue;
+                    }
+                    let is_better = best
+                        .as_ref()
+                        .is_none_or(|b| rep.objective_cost() < b.objective_cost());
                     if is_better {
                         best = Some(rep);
                     }
@@ -350,15 +352,25 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for BasinHopping<S
         let mut total_niter = current.niter;
         let mut best = current.clone();
         let mut cur_phi = compiled.initial_phi().to_vec();
-        // Sync cur_phi from converged `current` physical parameters
-        for (free_idx, &param_idx) in compiled.mapping.free_to_param.iter().enumerate() {
-            let name = &compiled.mapping.names[param_idx];
-            if let Ok(v) = current.value(name.as_str())
-                && let ParamRole::Free { transform, .. } = compiled.mapping.roles[param_idx]
-            {
-                cur_phi[free_idx] = transform.to_latent(v);
+        // Sync cur_phi from converged `current` physical parameters (clamped away from
+        // extreme latent infinities so boundary hits can hop back into the interior)
+        let sync_phi = |rep: &FitReport<X>, out: &mut [f64]| {
+            for (free_idx, &param_idx) in compiled.mapping.free_to_param.iter().enumerate() {
+                let name = &compiled.mapping.names[param_idx];
+                if let Ok(v) = rep.value(name.as_str())
+                    && let ParamRole::Free { transform, .. } = compiled.mapping.roles[param_idx]
+                {
+                    let raw = transform.to_latent(v);
+                    out[free_idx] = match transform {
+                        BoundTransform::Box { .. } => raw.clamp(-12.0, 12.0),
+                        BoundTransform::Lower(_) => raw.max(-15.0),
+                        BoundTransform::Upper(_) => raw.min(15.0),
+                        BoundTransform::Unconstrained => raw,
+                    };
+                }
             }
-        }
+        };
+        sync_phi(&current, &mut cur_phi);
 
         let mut cand_phi = vec![0.0_f64; p];
         for _ in 0..self.n_iter {
@@ -396,15 +408,10 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for BasinHopping<S
             let de = cand_rep.objective_cost() - current.objective_cost();
             let accept = de <= 0.0 || rng.next_f64() < (-de / self.temperature).exp();
             if accept {
-                for (free_idx, &param_idx) in compiled.mapping.free_to_param.iter().enumerate() {
-                    let name = &compiled.mapping.names[param_idx];
-                    if let Ok(v) = cand_rep.value(name.as_str())
-                        && let ParamRole::Free { transform, .. } = compiled.mapping.roles[param_idx]
-                    {
-                        cur_phi[free_idx] = transform.to_latent(v);
-                    }
-                }
-                if cand_rep.objective_cost() < best.objective_cost() {
+                sync_phi(&cand_rep, &mut cur_phi);
+                if cand_rep.objective_cost().is_finite()
+                    && cand_rep.objective_cost() < best.objective_cost()
+                {
                     best = cand_rep.clone();
                 }
                 current = cand_rep;

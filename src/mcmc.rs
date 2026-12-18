@@ -440,6 +440,10 @@ impl EnsembleSampler {
                 let updates: Vec<(Vec<f64>, f64, bool)> =
                     (0..half).into_par_iter().map(propose_one).collect();
                 #[cfg(not(feature = "parallel"))]
+                #[expect(
+                    clippy::needless_collect,
+                    reason = "propose_one borrows walkers immutably before active half is updated"
+                )]
                 let updates: Vec<(Vec<f64>, f64, bool)> = (0..half).map(propose_one).collect();
 
                 for (local_i, (new_phi, new_lp, acc)) in updates.into_iter().enumerate() {

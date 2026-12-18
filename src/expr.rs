@@ -82,10 +82,16 @@ impl<X: Copy + Send + Sync + 'static> Model<X> {
     }
 
     /// Build a [`Parameters`] table populated with default values and bounds
-    /// from every leaf component in this model.
+    /// from every distinct leaf component in this model.
     pub fn make_params(&self) -> Result<Parameters> {
         let mut params = Parameters::new();
+        let mut seen_ptrs: Vec<*const ()> = Vec::new();
         for leaf in self.leaves() {
+            let ptr = Arc::as_ptr(&leaf).cast::<()>();
+            if seen_ptrs.contains(&ptr) {
+                continue;
+            }
+            seen_ptrs.push(ptr);
             let prefix = leaf.prefix();
             for spec in leaf.param_specs() {
                 let mut p = Parameter::new(format!("{prefix}{}", spec.name), spec.default);
@@ -96,9 +102,15 @@ impl<X: Copy + Send + Sync + 'static> Model<X> {
         Ok(params)
     }
 
-    /// Run each leaf component's initial-parameter `.guess(x, y, params)` hook.
+    /// Run each distinct leaf component's initial-parameter `.guess(x, y, params)` hook.
     pub fn guess(&self, x: &[X], y: &[f64], params: &mut Parameters) {
+        let mut seen_ptrs: Vec<*const ()> = Vec::new();
         for leaf in self.leaves() {
+            let ptr = Arc::as_ptr(&leaf).cast::<()>();
+            if seen_ptrs.contains(&ptr) {
+                continue;
+            }
+            seen_ptrs.push(ptr);
             leaf.guess(x, y, params);
         }
     }
@@ -109,21 +121,60 @@ impl<X: Copy + Send + Sync + 'static> Model<X> {
         CompiledModel::compile(self, params)
     }
 
-    /// Convenience one-shot evaluation at `x` using `params`.
+    /// Convenience one-shot evaluation at `x` using exact physical values in `params`.
     pub fn eval(&self, params: &Parameters, x: &[X]) -> Result<Vec<f64>> {
-        let compiled = self.compile(params)?;
+        let mut raw = params.clone();
+        for name in raw.names() {
+            if let Ok(p) = raw.get_mut(name.as_str()) {
+                if !p.value.is_finite() {
+                    return Err(crate::error::FitError::NonFiniteInput("parameter value"));
+                }
+                if p.tie.is_none() && (p.value < p.min || p.value > p.max) {
+                    return Err(crate::error::FitError::InvalidBounds {
+                        name: name.clone(),
+                        min: p.min,
+                        max: p.max,
+                    });
+                }
+                if p.tie.is_none() {
+                    p.min = f64::NEG_INFINITY;
+                    p.max = f64::INFINITY;
+                }
+            }
+        }
+        let compiled = self.compile(&raw)?;
         let mut scratch = EvalScratch::new(&compiled, x.len());
         let values = compiled.eval(&mut scratch, x, compiled.initial_phi())?;
         Ok(values.to_vec())
     }
 
-    /// Evaluate every leaf component individually at `x`, keyed by component prefix.
+    /// Evaluate every leaf component individually at `x` using exact physical values
+    /// in `params`, keyed by component prefix.
     pub fn eval_components(
         &self,
         params: &Parameters,
         x: &[X],
     ) -> Result<BTreeMap<String, Vec<f64>>> {
-        let compiled = self.compile(params)?;
+        let mut raw = params.clone();
+        for name in raw.names() {
+            if let Ok(p) = raw.get_mut(name.as_str()) {
+                if !p.value.is_finite() {
+                    return Err(crate::error::FitError::NonFiniteInput("parameter value"));
+                }
+                if p.tie.is_none() && (p.value < p.min || p.value > p.max) {
+                    return Err(crate::error::FitError::InvalidBounds {
+                        name: name.clone(),
+                        min: p.min,
+                        max: p.max,
+                    });
+                }
+                if p.tie.is_none() {
+                    p.min = f64::NEG_INFINITY;
+                    p.max = f64::INFINITY;
+                }
+            }
+        }
+        let compiled = self.compile(&raw)?;
         let mut scratch = EvalScratch::new(&compiled, x.len());
         compiled.eval_components(&mut scratch, x, compiled.initial_phi())
     }

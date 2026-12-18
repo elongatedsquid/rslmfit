@@ -139,6 +139,12 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
         if param_idx >= n_total {
             return false;
         }
+        if matches!(
+            self.mapping.roles[param_idx],
+            ParamRole::Tied(CompiledTie::Nonlinear { .. })
+        ) {
+            return false;
+        }
         // Trace forward reachability from `param_idx` through parameter ties.
         let mut reachable = vec![false; n_total];
         reachable[param_idx] = true;
@@ -443,9 +449,8 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                                     .zip(u.iter())
                                     .zip(v.iter())
                                 {
-                                    let inv_v = 1.0 / vi;
-                                    let q = ui * inv_v;
-                                    *jui = q.mul_add(-jvi, *jui) * inv_v;
+                                    let q = ui / vi;
+                                    *jui = q.mul_add(-jvi, *jui) / vi;
                                 }
                             }
                             for (ui, &vi) in u.iter_mut().zip(v.iter()) {
@@ -556,7 +561,7 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
             .iter_mut()
             .zip(scratch.reg_jets[..m].iter())
         {
-            if !jet.d2.is_finite() {
+            if !jet.val.is_finite() || !jet.d1.is_finite() || !jet.d2.is_finite() {
                 return Err(FitError::NonFiniteEvaluation);
             }
             *slot = jet.d2;
@@ -590,6 +595,9 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
             let mut buf = vec![0.0_f64; m];
             leaf.component
                 .eval_into(x, &scratch.local_params[..k], &mut buf);
+            if buf.iter().any(|v| !v.is_finite()) {
+                return Err(FitError::NonFiniteEvaluation);
+            }
             let base_key = if leaf.component.prefix().is_empty() {
                 format!("{}_{idx}", leaf.component.kind_name())
             } else {
@@ -777,6 +785,36 @@ impl EvalScratch {
         {
             return;
         }
-        *self = Self::new(compiled, n_points.max(self.n_points));
+        let new_n_points = n_points.max(self.n_points);
+        let new_total = n_total.max(self.theta.len());
+        let new_free = n_free.max(if self.theta.is_empty() {
+            0
+        } else {
+            self.m_jac.len() / self.theta.len().max(1)
+        });
+        let new_regs = n_regs.max(if self.n_points == 0 {
+            1
+        } else {
+            self.reg_vals.len() / self.n_points.max(1)
+        });
+        let new_max_k = max_k.max(self.local_params.len());
+        let new_max_tie = max_tie.max(self.tie_f64.len());
+
+        self.n_points = new_n_points;
+        self.theta.resize(new_total, 0.0);
+        self.m_jac.resize(new_total * new_free, 0.0);
+        self.param_jets.resize(new_total, Jet2::constant(0.0));
+        self.local_params.resize(new_max_k, 0.0);
+        self.local_jets.resize(new_max_k, Jet2::constant(0.0));
+        self.local_jac.resize(new_max_k * new_n_points, 0.0);
+        self.tie_f64.resize(new_max_tie, 0.0);
+        self.tie_dual.resize(new_max_tie, Dual::constant(0.0));
+        self.tie_jet.resize(new_max_tie, Jet2::constant(0.0));
+        self.reg_vals.resize(new_regs * new_n_points, 0.0);
+        self.reg_jacs.resize(new_regs * new_free * new_n_points, 0.0);
+        self.reg_jets
+            .resize(new_regs * new_n_points, Jet2::constant(0.0));
+        self.fd_plus.resize(new_n_points, 0.0);
+        self.fd_minus.resize(new_n_points, 0.0);
     }
 }

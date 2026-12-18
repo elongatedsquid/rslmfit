@@ -59,6 +59,12 @@ impl ParamSpec {
         self.min = min;
         self
     }
+
+    /// Set the default upper bound `max` (leaving `min` unchanged).
+    pub const fn with_max(mut self, max: f64) -> Self {
+        self.max = max;
+        self
+    }
 }
 
 /// Specification of a derived physical quantity (e.g. `fwhm`, `area`).
@@ -480,8 +486,12 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for FdComponent<X> {
         out: &mut [f64],
         jac_col_major: &mut [f64],
     ) -> bool {
-        // Default Central FD without custom step delegates to the tape's zero-alloc scratchbuffers.
-        if self.fd_mode == FdMode::Central && self.step_scale.is_none() {
+        // Always handle bound-aware FD directly when specs carry finite bounds or custom mode/step.
+        let has_bounds = self
+            .specs
+            .iter()
+            .any(|s| s.min.is_finite() || s.max.is_finite());
+        if self.fd_mode == FdMode::Central && self.step_scale.is_none() && !has_bounds {
             return false;
         }
         let m = x.len();
@@ -491,18 +501,44 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for FdComponent<X> {
             return true;
         }
 
+        let valid_step = self.step_scale.filter(|s| s.is_finite() && *s > 0.0);
+        let param_scale = |p0: f64, lo: f64, hi: f64| -> f64 {
+            if p0 != 0.0 {
+                p0.abs()
+            } else if lo.is_finite() && hi.is_finite() {
+                (hi - lo).abs().max(1e-12)
+            } else {
+                1.0
+            }
+        };
+
         let mut work = local_params.to_vec();
         match self.fd_mode {
             FdMode::Forward => {
-                let eps = self.step_scale.unwrap_or_else(|| f64::EPSILON.sqrt());
+                let eps = valid_step.unwrap_or_else(|| f64::EPSILON.sqrt());
                 let mut fp = vec![0.0; m];
                 for j in 0..k {
                     let p0 = work[j];
-                    let h = eps * p0.abs().max(1.0);
-                    work[j] = p0 + h;
+                    let (lo, hi) = (self.specs[j].min, self.specs[j].max);
+                    let mut h = eps * param_scale(p0, lo, hi);
+                    let dir: f64 = if hi.is_finite() && p0 + h > hi {
+                        if lo.is_finite() {
+                            h = h.min((p0 - lo).max(1e-15));
+                        }
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    work[j] = dir.mul_add(h, p0).clamp(lo, hi);
+                    let actual_h = work[j] - p0;
+                    if actual_h.abs() <= 0.0 {
+                        jac_col_major[j * m..(j + 1) * m].fill(0.0);
+                        work[j] = p0;
+                        continue;
+                    }
                     (self.eval_fn)(x, &work, &mut fp);
                     work[j] = p0;
-                    let inv_h = 1.0 / h;
+                    let inv_h = 1.0 / actual_h;
                     let col = &mut jac_col_major[j * m..(j + 1) * m];
                     for ((jc, &fpi), &f0i) in col.iter_mut().zip(fp.iter()).zip(out.iter()) {
                         *jc = (fpi - f0i) * inv_h;
@@ -510,21 +546,48 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for FdComponent<X> {
                 }
             }
             FdMode::Central => {
-                let eps = self.step_scale.unwrap_or_else(|| f64::EPSILON.cbrt());
+                let eps = valid_step.unwrap_or_else(|| f64::EPSILON.cbrt());
                 let mut fp = vec![0.0; m];
                 let mut fm = vec![0.0; m];
                 for j in 0..k {
                     let p0 = work[j];
-                    let h = eps * p0.abs().max(1.0);
-                    work[j] = p0 + h;
-                    (self.eval_fn)(x, &work, &mut fp);
-                    work[j] = p0 - h;
-                    (self.eval_fn)(x, &work, &mut fm);
-                    work[j] = p0;
-                    let inv_2h = 0.5 / h;
+                    let (lo, hi) = (self.specs[j].min, self.specs[j].max);
+                    let h = eps * param_scale(p0, lo, hi);
+                    let can_plus = !hi.is_finite() || p0 + h <= hi;
+                    let can_minus = !lo.is_finite() || p0 - h >= lo;
                     let col = &mut jac_col_major[j * m..(j + 1) * m];
-                    for ((jc, &fpi), &fmi) in col.iter_mut().zip(fp.iter()).zip(fm.iter()) {
-                        *jc = (fpi - fmi) * inv_2h;
+                    if can_plus && can_minus {
+                        work[j] = p0 + h;
+                        (self.eval_fn)(x, &work, &mut fp);
+                        work[j] = p0 - h;
+                        (self.eval_fn)(x, &work, &mut fm);
+                        work[j] = p0;
+                        let inv_2h = 0.5 / h;
+                        for ((jc, &fpi), &fmi) in col.iter_mut().zip(fp.iter()).zip(fm.iter()) {
+                            *jc = (fpi - fmi) * inv_2h;
+                        }
+                    } else {
+                        let p_try = if can_plus {
+                            p0 + h
+                        } else if can_minus {
+                            p0 - h
+                        } else if hi - p0 >= p0 - lo {
+                            hi
+                        } else {
+                            lo
+                        };
+                        let actual_h = p_try - p0;
+                        if actual_h.abs() <= 0.0 {
+                            col.fill(0.0);
+                            continue;
+                        }
+                        work[j] = p_try;
+                        (self.eval_fn)(x, &work, &mut fp);
+                        work[j] = p0;
+                        let inv_h = 1.0 / actual_h;
+                        for ((jc, &fpi), &f0i) in col.iter_mut().zip(fp.iter()).zip(out.iter()) {
+                            *jc = (fpi - f0i) * inv_h;
+                        }
                     }
                 }
             }
@@ -535,7 +598,7 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for FdComponent<X> {
                 const CON2: f64 = CON * CON;
                 const SAFE: f64 = 2.0;
 
-                let base_eps = self.step_scale.unwrap_or(1e-2);
+                let base_eps = valid_step.unwrap_or(1e-2);
                 let mut fp = vec![0.0; m];
                 let mut fm = vec![0.0; m];
                 let mut tabs = vec![[[0.0_f64; NTAB]; NTAB]; m];
@@ -543,26 +606,60 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for FdComponent<X> {
 
                 for j in 0..k {
                     let p0 = work[j];
-                    let mut hh = base_eps * p0.abs().max(1.0);
+                    let (lo, hi) = (self.specs[j].min, self.specs[j].max);
+                    let scale = param_scale(p0, lo, hi);
+                    let mut hh = base_eps * scale;
+                    let room_lo = if lo.is_finite() { p0 - lo } else { f64::INFINITY };
+                    let room_hi = if hi.is_finite() { hi - p0 } else { f64::INFINITY };
+                    let min_room = room_lo.min(room_hi);
+                    let use_central = min_room > 1e-12 * scale;
+                    if use_central && hh > 0.5 * min_room {
+                        hh = 0.5 * min_room;
+                    }
+                    let one_sided_dir: f64 = if room_hi >= room_lo { 1.0 } else { -1.0 };
+                    if !use_central {
+                        let max_room = room_lo.max(room_hi);
+                        if hh > 0.5 * max_room {
+                            hh = 0.5 * max_room;
+                        }
+                    }
                     let col = &mut jac_col_major[j * m..(j + 1) * m];
+                    if hh <= 0.0 {
+                        col.fill(0.0);
+                        continue;
+                    }
                     best_err.fill(f64::INFINITY);
 
                     for stage in 0..NTAB {
-                        work[j] = p0 + hh;
-                        (self.eval_fn)(x, &work, &mut fp);
-                        work[j] = p0 - hh;
-                        (self.eval_fn)(x, &work, &mut fm);
-                        work[j] = p0;
+                        if use_central {
+                            work[j] = p0 + hh;
+                            (self.eval_fn)(x, &work, &mut fp);
+                            work[j] = p0 - hh;
+                            (self.eval_fn)(x, &work, &mut fm);
+                            work[j] = p0;
 
-                        let inv_2h = 0.5 / hh;
-                        for i in 0..m {
-                            tabs[i][0][stage] = (fp[i] - fm[i]) * inv_2h;
-                            if stage == 0 {
-                                col[i] = tabs[i][0][0];
+                            let inv_2h = 0.5 / hh;
+                            for i in 0..m {
+                                tabs[i][0][stage] = (fp[i] - fm[i]) * inv_2h;
+                                if stage == 0 {
+                                    col[i] = tabs[i][0][0];
+                                }
+                            }
+                        } else {
+                            work[j] = one_sided_dir.mul_add(hh, p0).clamp(lo, hi);
+                            let actual_h = work[j] - p0;
+                            (self.eval_fn)(x, &work, &mut fp);
+                            work[j] = p0;
+                            let inv_h = 1.0 / actual_h;
+                            for i in 0..m {
+                                tabs[i][0][stage] = (fp[i] - out[i]) * inv_h;
+                                if stage == 0 {
+                                    col[i] = tabs[i][0][0];
+                                }
                             }
                         }
 
-                        let mut fac = CON2;
+                        let mut fac = if use_central { CON2 } else { CON };
                         for r in 1..=stage {
                             let inv_fac = 1.0 / (fac - 1.0);
                             for i in 0..m {
@@ -577,7 +674,7 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for FdComponent<X> {
                                     col[i] = val;
                                 }
                             }
-                            fac *= CON2;
+                            fac *= if use_central { CON2 } else { CON };
                         }
 
                         // Stop contracting early if diagonal step degraded accuracy across all points

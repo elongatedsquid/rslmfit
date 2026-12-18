@@ -194,7 +194,7 @@ impl Scalar for f64 {
 // ===========================================================================
 
 /// First-order forward-mode dual number $a + b\varepsilon$ ($\varepsilon^2 = 0$).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 pub struct Dual {
     /// Primal (real) value $a$.
     pub re: f64,
@@ -230,13 +230,17 @@ impl Dual {
     }
 }
 
+impl PartialEq for Dual {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.re == other.re
+    }
+}
+
 impl PartialOrd for Dual {
     #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        match self.re.partial_cmp(&other.re) {
-            Some(std::cmp::Ordering::Equal) => self.eps.partial_cmp(&other.eps),
-            ord => ord,
-        }
+        self.re.partial_cmp(&other.re)
     }
 }
 
@@ -385,6 +389,9 @@ impl Scalar for Dual {
     }
     #[inline]
     fn abs(self) -> Self {
+        if self.re.is_nan() {
+            return Self::new(f64::NAN, f64::NAN);
+        }
         let sign = if self.re < 0.0 {
             -1.0
         } else if self.re > 0.0 {
@@ -399,6 +406,10 @@ impl Scalar for Dual {
         if n == 0 {
             return Self::constant(1.0);
         }
+        if n == i32::MIN {
+            let val = self.re.powi(n);
+            return self.chain(val, f64::from(n) * (val / self.re));
+        }
         self.chain(self.re.powi(n), f64::from(n) * self.re.powi(n - 1))
     }
     #[inline]
@@ -412,6 +423,14 @@ impl Scalar for Dual {
     fn pow(self, exp: Self) -> Self {
         if exp.eps == 0.0 {
             return self.powf(exp.re);
+        }
+        if self.re == 0.0 && exp.re > 0.0 {
+            if self.eps == 0.0 || exp.re > 1.0 {
+                return Self::constant(0.0);
+            }
+            if exp.re == 1.0 {
+                return Self::new(0.0, self.eps);
+            }
         }
         (exp * self.ln()).exp()
     }
@@ -434,7 +453,7 @@ impl Scalar for Dual {
 // ===========================================================================
 
 /// Second-order truncated Taylor jet $u(t) = \text{val} + d_1 t + \tfrac{1}{2} d_2 t^2 + O(t^3)$.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 pub struct Jet2 {
     /// Primal value $u(0)$.
     pub val: f64,
@@ -465,7 +484,7 @@ impl Jet2 {
     fn chain(self, g0: f64, g1: f64, g2: f64) -> Self {
         let d1 = if self.d1 == 0.0 { 0.0 } else { g1 * self.d1 };
         let term2 = if self.d2 == 0.0 { 0.0 } else { g1 * self.d2 };
-        let d2 = if self.d1 == 0.0 {
+        let d2 = if self.d1 == 0.0 || g2 == 0.0 {
             term2
         } else {
             g2.mul_add(self.d1 * self.d1, term2)
@@ -474,16 +493,17 @@ impl Jet2 {
     }
 }
 
+impl PartialEq for Jet2 {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.val == other.val
+    }
+}
+
 impl PartialOrd for Jet2 {
     #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        match self.val.partial_cmp(&other.val) {
-            Some(std::cmp::Ordering::Equal) => match self.d1.partial_cmp(&other.d1) {
-                Some(std::cmp::Ordering::Equal) => self.d2.partial_cmp(&other.d2),
-                ord => ord,
-            },
-            ord => ord,
-        }
+        self.val.partial_cmp(&other.val)
     }
 }
 
@@ -643,11 +663,14 @@ impl Scalar for Jet2 {
     #[inline]
     fn atan(self) -> Self {
         let g1 = 1.0 / self.val.mul_add(self.val, 1.0);
-        let g2 = -2.0 * self.val * g1 * g1;
+        let g2 = -2.0 * (self.val * g1) * g1;
         self.chain(self.val.atan(), g1, g2)
     }
     #[inline]
     fn abs(self) -> Self {
+        if self.val.is_nan() {
+            return Self::new(f64::NAN, f64::NAN, f64::NAN);
+        }
         let sign = if self.val < 0.0 {
             -1.0
         } else if self.val > 0.0 {
@@ -663,6 +686,12 @@ impl Scalar for Jet2 {
             return Self::constant(1.0);
         }
         let nf = f64::from(n);
+        if n <= i32::MIN + 1 {
+            let val = self.val.powi(n);
+            let p_m1 = val / self.val;
+            let p_m2 = p_m1 / self.val;
+            return self.chain(val, nf * p_m1, nf * (nf - 1.0) * p_m2);
+        }
         let g1 = nf * self.val.powi(n - 1);
         let g2 = if n == 1 {
             0.0
@@ -689,18 +718,26 @@ impl Scalar for Jet2 {
         if exp.d1 == 0.0 && exp.d2 == 0.0 {
             return self.powf(exp.val);
         }
+        if self.val == 0.0 && exp.val > 0.0 {
+            if (self.d1 == 0.0 && self.d2 == 0.0) || exp.val > 2.0 {
+                return Self::constant(0.0);
+            }
+            if exp.val == 1.0 && self.d1 == 0.0 && self.d2 == 0.0 {
+                return Self::constant(0.0);
+            }
+        }
         (exp * self.ln()).exp()
     }
     #[inline]
     fn erf(self) -> Self {
         let g1 = special::erf_deriv(self.val);
-        let g2 = -2.0 * self.val * g1;
+        let g2 = -2.0 * (self.val * g1);
         self.chain(special::erf(self.val), g1, g2)
     }
     #[inline]
     fn erfc(self) -> Self {
         let g1 = -special::erf_deriv(self.val);
-        let g2 = -2.0 * self.val * g1;
+        let g2 = -2.0 * (self.val * g1);
         self.chain(special::erfc(self.val), g1, g2)
     }
     #[inline]
@@ -753,17 +790,17 @@ mod tests {
         assert_eq!(j_pow1.d1, 2.0);
         assert_eq!(j_pow1.d2, 3.0);
 
-        // PartialOrd / PartialEq consistency on Dual and Jet2
+        // Primal-only PartialOrd / PartialEq consistency on Dual and Jet2
         let d_a = Dual::new(1.0, 0.0);
         let d_b = Dual::new(1.0, 1.0);
-        assert_ne!(d_a, d_b);
-        assert!(d_a < d_b);
-        assert_eq!(d_a.partial_cmp(&d_a), Some(std::cmp::Ordering::Equal));
+        assert_eq!(d_a, d_b);
+        assert_eq!(d_a.partial_cmp(&d_b), Some(std::cmp::Ordering::Equal));
+        assert!(Dual::new(0.5, 10.0) < d_a);
         let j_a = Jet2::new(1.0, 2.0, 0.0);
         let j_b = Jet2::new(1.0, 2.0, 1.0);
-        assert_ne!(j_a, j_b);
-        assert!(j_a < j_b);
-        assert_eq!(j_a.partial_cmp(&j_a), Some(std::cmp::Ordering::Equal));
+        assert_eq!(j_a, j_b);
+        assert_eq!(j_a.partial_cmp(&j_b), Some(std::cmp::Ordering::Equal));
+        assert!(Jet2::new(0.5, 10.0, 10.0) < j_a);
     }
 
     #[test]
@@ -775,8 +812,8 @@ mod tests {
                 + x.tanh()
                 + x.sinh()
                 + x.cosh()
-                + x.asin()
-                + x.acos()
+                + S::constant(2.0) * x.asin()
+                - S::constant(0.7) * x.acos()
                 + x.atan()
                 + x.ln_1p()
                 + x.exp_m1()

@@ -184,12 +184,41 @@ pub fn faddeeva_w(x: f64, y: f64) -> (f64, f64) {
         let (re, im) = faddeeva_w(-x, -y);
         // w(z) = 2 exp(-z^2) - w(-z); for z = x + i y: -z^2 = (y^2 - x^2) - i(2xy)
         let e = y.mul_add(y, -x * x).exp();
+        if !e.is_finite() {
+            if x == 0.0 {
+                return (f64::INFINITY, 0.0);
+            }
+            let (s, c) = (-2.0 * x * y).sin_cos();
+            let re_term = if c == 0.0 { 0.0 } else { (2.0 * e) * c };
+            let im_term = if s == 0.0 { 0.0 } else { (2.0 * e) * s };
+            return (re_term - re, im_term - im);
+        }
         let (s, c) = (-2.0 * x * y).sin_cos();
         return ((2.0 * e).mul_add(c, -re), (2.0 * e).mul_add(s, -im));
     }
 
     let ax = x.abs();
-    if ax + y >= 7.0 {
+    if ax.is_infinite() || y.is_infinite() {
+        return (0.0, 0.0);
+    }
+    if ax.max(y) > 1e153 {
+        // Asymptotic w(z) = i / (sqrt(pi) * z) with scaled division to avoid overflow
+        let scale = ax.max(y);
+        let sx = ax / scale;
+        let sy = y / scale;
+        let denom = sx.mul_add(sx, sy * sy) * scale;
+        let re = SQRT_PI_INV * sy / denom;
+        let mut im = SQRT_PI_INV * sx / denom;
+        if x < 0.0 {
+            im = -im;
+        }
+        return (re, im);
+    }
+
+    // Route the near-real Stokes strip (|x| < 27.3 and y < 1.0) through the
+    // Poisson-Cauchy contour + pole-residue sum so the exp(-z^2) core is never
+    // dropped for tiny y > 0. For |x| >= 27.3, exp(-x^2) underflows below f64.
+    if ax + y >= 7.0 && (y >= 1.0 || ax >= 27.3) {
         // 24-term Laplace continued fraction: w(z) = (i / sqrt(pi)) / (z - (1/2) / (z - ...))
         let (mut dr, mut di) = (ax, y);
         for k in (1..=24).rev() {
@@ -201,7 +230,6 @@ pub fn faddeeva_w(x: f64, y: f64) -> (f64, f64) {
         let norm2 = dr.mul_add(dr, di * di);
         let mut re = SQRT_PI_INV * di / norm2;
         let mut im = SQRT_PI_INV * dr / norm2;
-        // At y == 0, Re[w(x)] = exp(-x^2) exactly (continued fraction real part is 0)
         if y == 0.0 {
             re = (-ax * ax).exp();
         }

@@ -444,6 +444,7 @@ impl Parameter {
             || min > max
             || min == f64::INFINITY
             || max == f64::NEG_INFINITY
+            || (min.is_finite() && max.is_finite() && !(max - min).is_finite())
         {
             return Err(FitError::InvalidBounds {
                 name: self.name.clone(),
@@ -472,9 +473,19 @@ impl Parameter {
         self.bounds(self.min, max)
     }
 
-    /// Set whether this parameter varies (`true`) or is held fixed (`false`).
-    pub const fn vary(&mut self, vary: bool) -> &mut Self {
+    /// Set whether this parameter varies (`true`, clearing any tie) or is held fixed (`false`).
+    pub fn vary(&mut self, vary: bool) -> &mut Self {
         self.vary = vary;
+        if vary {
+            self.tie = None;
+        }
+        self
+    }
+
+    /// Clear any algebraic [`Tie`] on this parameter and restore `vary = true`.
+    pub fn untie(&mut self) -> &mut Self {
+        self.tie = None;
+        self.vary = true;
         self
     }
 
@@ -572,6 +583,14 @@ impl Parameters {
         Ok(p)
     }
 
+    /// Remove any [`Tie`] on parameter `key` and restore `vary = true`.
+    pub fn untie(&mut self, key: impl ParamKey) -> Result<&mut Parameter> {
+        let p = self.get_mut(key)?;
+        p.tie = None;
+        p.vary = true;
+        Ok(p)
+    }
+
     /// Iterate over all `(name, &Parameter)` pairs in deterministic lexicographical order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Parameter)> {
         self.entries.iter().map(|(k, v)| (k.as_str(), v))
@@ -612,6 +631,7 @@ impl BoundTransform {
             || min > max
             || min == f64::INFINITY
             || max == f64::NEG_INFINITY
+            || (min.is_finite() && max.is_finite() && !(max - min).is_finite())
         {
             return Err(FitError::InvalidBounds {
                 name: name.to_owned(),
@@ -624,7 +644,8 @@ impl BoundTransform {
             (true, false) => Ok(Self::Lower(min)),
             (false, true) => Ok(Self::Upper(max)),
             (true, true) => {
-                if (max - min) <= 0.0 {
+                let span = max - min;
+                if !span.is_finite() || span <= 0.0 {
                     Err(FitError::InvalidBounds {
                         name: name.to_owned(),
                         min,
@@ -642,15 +663,27 @@ impl BoundTransform {
         match self {
             Self::Unconstrained => theta,
             Self::Lower(a) => {
-                let u = (theta - a).max(1e-12);
-                if u > 30.0 { u } else { u.exp_m1().ln() }
+                let u = (theta - a).max(1e-15);
+                if u > 37.0 {
+                    u
+                } else if u < 1e-8 {
+                    u.ln()
+                } else {
+                    u.exp_m1().ln()
+                }
             }
             Self::Upper(b) => {
-                let u = (b - theta).max(1e-12);
-                if u > 30.0 { -u } else { -(u.exp_m1().ln()) }
+                let u = (b - theta).max(1e-15);
+                if u > 37.0 {
+                    -u
+                } else if u < 1e-8 {
+                    -u.ln()
+                } else {
+                    -(u.exp_m1().ln())
+                }
             }
             Self::Box { min, max } => {
-                let t = ((theta - min) / (max - min)).clamp(1e-6, 1.0 - 1e-6);
+                let t = ((theta - min) / (max - min)).clamp(1e-10, 1.0 - 1e-10);
                 (t / (1.0 - t)).ln()
             }
         }
@@ -662,9 +695,9 @@ impl BoundTransform {
         match self {
             Self::Unconstrained => (phi, 1.0, 0.0),
             Self::Lower(a) => {
-                let u = if phi > 30.0 {
+                let u = if phi > 37.0 {
                     phi
-                } else if phi < -30.0 {
+                } else if phi < -37.0 {
                     phi.exp()
                 } else {
                     phi.exp().ln_1p()
@@ -676,9 +709,9 @@ impl BoundTransform {
             }
             Self::Upper(b) => {
                 let m = -phi;
-                let u = if m > 30.0 {
+                let u = if m > 37.0 {
                     m
-                } else if m < -30.0 {
+                } else if m < -37.0 {
                     m.exp()
                 } else {
                     m.exp().ln_1p()
@@ -703,11 +736,30 @@ impl BoundTransform {
     pub(crate) fn is_at_boundary(self, phi: f64) -> bool {
         match self {
             Self::Unconstrained => false,
-            Self::Lower(_) => phi < -20.0,
-            Self::Upper(_) => phi > 20.0,
+            Self::Lower(a) => {
+                let u = if phi < -37.0 {
+                    phi.exp()
+                } else if phi > 37.0 {
+                    phi
+                } else {
+                    phi.exp().ln_1p()
+                };
+                phi < -35.0 && u <= 1e-12 * a.abs().max(1.0)
+            }
+            Self::Upper(b) => {
+                let m = -phi;
+                let u = if m < -37.0 {
+                    m.exp()
+                } else if m > 37.0 {
+                    m
+                } else {
+                    m.exp().ln_1p()
+                };
+                phi > 35.0 && u <= 1e-12 * b.abs().max(1.0)
+            }
             Self::Box { .. } => {
                 let s = sigmoid(phi);
-                s < 1e-5 || s > 1.0 - 1e-5
+                s < 1e-7 || s > 1.0 - 1e-7
             }
         }
     }
@@ -775,13 +827,38 @@ impl ParamMapping {
                 name_to_idx.insert(name.clone(), idx);
             }
         }
-        // Include any auxiliary parameters present in `params` (e.g. shared constants
-        // referenced by a tie expression).
-        for (name, _) in params.iter() {
-            if !name_to_idx.contains_key(name) {
-                let idx = names.len();
-                names.push(name.to_owned());
-                name_to_idx.insert(name.to_owned(), idx);
+        // Include only auxiliary parameters transitively referenced by ties from
+        // `required_names` so superset `Parameters` tables do not inject unused free params.
+        let mut queue: std::collections::VecDeque<String> = names.iter().cloned().collect();
+        while let Some(cur) = queue.pop_front() {
+            let Some(p) = params.get(cur.as_str()) else {
+                continue;
+            };
+            let Some(tie) = &p.tie else {
+                continue;
+            };
+            let mut push_dep = |dep: &str| {
+                if !name_to_idx.contains_key(dep) && params.get(dep).is_some() {
+                    let idx = names.len();
+                    names.push(dep.to_owned());
+                    name_to_idx.insert(dep.to_owned(), idx);
+                    queue.push_back(dep.to_owned());
+                }
+            };
+            match tie {
+                Tie::Alias(t)
+                | Tie::Scale { target: t, .. }
+                | Tie::Affine { target: t, .. } => push_dep(t),
+                Tie::LinearComb { terms, .. } => {
+                    for (t, _) in terms {
+                        push_dep(t);
+                    }
+                }
+                Tie::Expr(nl) => {
+                    for t in &nl.inputs {
+                        push_dep(t);
+                    }
+                }
             }
         }
 
