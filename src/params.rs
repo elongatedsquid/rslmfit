@@ -616,7 +616,7 @@ fn sigmoid(z: f64) -> f64 {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum BoundTransform {
     Unconstrained,
     Lower(f64),

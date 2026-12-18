@@ -128,26 +128,35 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
         self.is_additive
     }
 
-    /// True if all leaves referencing `param_idx` (directly or transitively via
-    /// linear ties) declare it as [`ParamLinearity::Linear`], no nonlinear tie
-    /// depends on `param_idx`, and the overall expression is purely additive.
+    /// True if the overall compiled expression is affine/linear in `param_idx`
+    /// (tracking transitive linear ties and checking every additive, subtractive,
+    /// multiplicative, and divisive operation along the tape).
     pub fn is_linear_param(&self, param_idx: usize) -> bool {
-        if !self.is_additive {
+        self.is_jointly_linear(&[param_idx])
+    }
+
+    /// True if the overall compiled expression is **jointly** affine/linear in all
+    /// parameters in `param_indices` (no two parameters in the set multiply each other,
+    /// none appear in a denominator, and none enter a nonlinear parameter or nonlinear tie).
+    pub(crate) fn is_jointly_linear(&self, param_indices: &[usize]) -> bool {
+        if param_indices.is_empty() {
             return false;
         }
         let n_total = self.mapping.n_total();
-        if param_idx >= n_total {
-            return false;
-        }
-        if matches!(
-            self.mapping.roles[param_idx],
-            ParamRole::Tied(CompiledTie::Nonlinear { .. })
-        ) {
-            return false;
-        }
-        // Trace forward reachability from `param_idx` through parameter ties.
         let mut reachable = vec![false; n_total];
-        reachable[param_idx] = true;
+        for &param_idx in param_indices {
+            if param_idx >= n_total {
+                return false;
+            }
+            if matches!(
+                self.mapping.roles[param_idx],
+                ParamRole::Tied(CompiledTie::Nonlinear { .. })
+            ) {
+                return false;
+            }
+            reachable[param_idx] = true;
+        }
+        // Trace forward reachability through parameter ties.
         for &idx in &self.mapping.eval_order {
             if let ParamRole::Tied(tie) = &self.mapping.roles[idx] {
                 match tie {
@@ -165,18 +174,64 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
             }
         }
 
-        let mut seen = false;
-        for leaf in &self.leaves {
-            for (&pi, &lin) in leaf.param_indices.iter().zip(leaf.param_linearity.iter()) {
-                if reachable[pi] {
-                    seen = true;
-                    if lin != ParamLinearity::Linear {
-                        return false;
+        // Propagate (depends_on_set, is_jointly_linear_in_set) through the register stack.
+        let mut reg_dep = vec![false; self.n_regs];
+        let mut reg_lin = vec![true; self.n_regs];
+        for &op in &self.ops {
+            match op {
+                TapeOp::Leaf { leaf_idx, dst_reg } => {
+                    let leaf = &self.leaves[leaf_idx];
+                    let mut dep = false;
+                    let mut lin = true;
+                    for (&pi, &pl) in leaf.param_indices.iter().zip(leaf.param_linearity.iter()) {
+                        if reachable[pi] {
+                            dep = true;
+                            if pl != ParamLinearity::Linear {
+                                lin = false;
+                            }
+                        }
                     }
+                    reg_dep[dst_reg] = dep;
+                    reg_lin[dst_reg] = lin;
+                }
+                TapeOp::Neg { .. } => {}
+                TapeOp::Binary {
+                    op,
+                    lhs_reg,
+                    rhs_reg,
+                } => {
+                    let dl = reg_dep[lhs_reg];
+                    let dr = reg_dep[rhs_reg];
+                    let ll = reg_lin[lhs_reg];
+                    let lr = reg_lin[rhs_reg];
+                    let (dep, lin) = match op {
+                        BinaryOp::Add | BinaryOp::Sub => (dl || dr, ll && lr),
+                        BinaryOp::Mul => {
+                            // Jointly linear iff at most one operand depends on the set and it is linear.
+                            let ok = if dl && dr {
+                                false
+                            } else if dl {
+                                ll
+                            } else if dr {
+                                lr
+                            } else {
+                                true
+                            };
+                            (dl || dr, ok)
+                        }
+                        BinaryOp::Div => {
+                            // Jointly linear iff denominator does not depend on the set and numerator is linear.
+                            let ok = !dr && ll;
+                            (dl || dr, ok)
+                        }
+                    };
+                    reg_dep[lhs_reg] = dep;
+                    reg_lin[lhs_reg] = lin;
                 }
             }
         }
-        seen
+
+        reg_dep[0] && reg_lin[0]
     }
 
     /// Source [`Parameters`] snapshot used when compiling this tape.

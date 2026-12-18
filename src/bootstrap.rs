@@ -222,8 +222,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 (Vec::new(), None)
             };
 
-        // Warm-start every replicate at the converged solution for speed and stability.
-        let warm_compiled = self.compiled.with_initial_phi(&self.phi)?;
+        // Warm-start every replicate at the converged solution while preserving parameter bounds
+        // (essential when the original report came from physical-space solvers like Trf or LbfgsB).
+        let warm_compiled = self.compiled.source_model.compile(&self.params)?;
         let n_params = self.param_names.len();
         let orig_vals: Vec<f64> = self
             .param_names

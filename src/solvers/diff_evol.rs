@@ -122,6 +122,38 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
             });
         }
 
+        if self.pop_factor == 0 {
+            return Err(FitError::InvalidConfig(
+                "DifferentialEvolution requires pop_factor >= 1",
+            ));
+        }
+        if !self.mutation_factor.is_finite()
+            || self.mutation_factor <= 0.0
+            || self.mutation_factor > 2.0
+        {
+            return Err(FitError::InvalidConfig(
+                "DifferentialEvolution requires finite mutation_factor in (0, 2]",
+            ));
+        }
+        if !self.crossover_prob.is_finite()
+            || self.crossover_prob <= 0.0
+            || self.crossover_prob > 1.0
+        {
+            return Err(FitError::InvalidConfig(
+                "DifferentialEvolution requires finite crossover_prob in (0, 1]",
+            ));
+        }
+        if !self.tol.is_finite() || self.tol < 0.0 {
+            return Err(FitError::InvalidConfig(
+                "DifferentialEvolution requires finite tol >= 0",
+            ));
+        }
+        if !self.unconstrained_radius.is_finite() || self.unconstrained_radius <= 0.0 {
+            return Err(FitError::InvalidConfig(
+                "DifferentialEvolution requires finite unconstrained_radius > 0",
+            ));
+        }
+
         let pop_size = (self.pop_factor * p).max(16);
         let phi0 = compiled.initial_phi();
         let mut rng = SplitMix64::new(self.seed);
@@ -262,17 +294,24 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
         }
 
         let best_phi = pop[best_idx].clone();
+        let best_de_cost = costs[best_idx];
 
         if self.polish {
-            let mut polished = match problem.objective {
-                Objective::PoissonCash if problem.priors.is_empty() => {
-                    PoissonFisher::default().solve_from_phi(compiled, problem, scratch, &best_phi)?
+            let polish_res = match problem.objective {
+                Objective::PoissonCash => {
+                    PoissonFisher::default().solve_from_phi(compiled, problem, scratch, &best_phi)
                 }
-                _ => TrustRegionLm::default().solve_from_phi(compiled, problem, scratch, &best_phi)?,
+                _ => TrustRegionLm::default().solve_from_phi(compiled, problem, scratch, &best_phi),
             };
-            polished.nfev += nfev;
-            polished.niter += niter;
-            return Ok(polished);
+            if let Ok(mut polished) = polish_res
+                && polished.objective_cost().is_finite()
+                && (!best_de_cost.is_finite()
+                    || polished.objective_cost() <= best_de_cost.mul_add(1.0 + 1e-12, 1e-15))
+            {
+                polished.nfev += nfev;
+                polished.niter += niter;
+                return Ok(polished);
+            }
         }
 
         build_report(

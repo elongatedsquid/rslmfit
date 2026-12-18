@@ -1,13 +1,19 @@
 //! Separable Nonlinear Least-Squares Variable Projection solver (`VarPro`).
 //!
-//! Uses Golub–Pereyra / Kaufman projection to eliminate all linear parameters
-//! (tagged [`ParamLinearity::Linear`](crate::component::ParamLinearity::Linear),
-//! e.g., peak amplitudes, step heights, and polynomial baseline coefficients)
-//! analytically at every step via thin SVD, optimizing only the reduced
-//! nonlinear subspace with column-equilibrated Nielsen-damped LM.
+//! Uses Golub–Pereyra / Kaufman projection to eliminate all jointly-linear
+//! parameters (tagged [`ParamLinearity::Linear`](crate::component::ParamLinearity::Linear),
+//! e.g., peak amplitudes, step heights, and polynomial/spline coefficients, including
+//! inside multiplicative/divisive subtrees such as `(env * peak) + bkg`) analytically
+//! at every step via active-set thin SVD, optimizing only the reduced nonlinear subspace
+//! with column-equilibrated Nielsen-damped LM.
 //!
-//! Automatically falls back to [`TrustRegionLm`] when the model is non-additive,
-//! has no linear/nonlinear split, or uses a non-quadratic robust loss.
+//! Natively supports unweighted OLS, WLS, correlated GLS (`Weights::Covariance`),
+//! box-bounded linear parameters (via Lawson–Hanson active-set BVLS), and quadratic
+//! priors ([`Prior::Gaussian`](crate::prior::Prior::Gaussian) and
+//! [`Prior::SmoothnessL2`](crate::prior::Prior::SmoothnessL2)).
+//! Automatically falls back to [`TrustRegionLm`] when the problem has no linear/nonlinear
+//! split, uses a non-quadratic robust loss or non-Gaussian objective, or includes
+//! [`Prior::Custom`](crate::prior::Prior::Custom).
 
 use nalgebra::{DMatrix, DVector};
 
@@ -17,7 +23,10 @@ use crate::params::{BoundTransform, ParamRole};
 use crate::report::{FitReport, TerminationReason};
 use crate::solver::{FitProblem, Solver};
 use crate::solvers::TrustRegionLm;
-use crate::solvers::common::{build_report, eval_scalar_cost, scaled_gradient_cos_norm};
+use crate::solvers::common::{
+    assemble_problem_weighted_system, build_report, eval_problem_cost, prior_row_count,
+    priors_are_quadratic, scaled_gradient_cos_norm,
+};
 use crate::tape::{CompiledModel, EvalScratch};
 
 /// Golub–Pereyra / Kaufman Variable Projection solver.
@@ -66,9 +75,17 @@ impl VarPro {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ActiveBound {
+    Free,
+    Lower,
+    Upper,
+}
+
 struct LinearSlot {
     free_idx: usize,
-    param_idx: usize,
+    lo: f64,
+    hi: f64,
     transform: BoundTransform,
 }
 
@@ -84,37 +101,51 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
         if p == 0 {
             return Err(FitError::NoFreeParameters);
         }
-        if m < p {
+        let n_prior_rows = if priors_are_quadratic(problem.priors) {
+            prior_row_count(problem.priors)
+        } else {
+            0
+        };
+        if m + n_prior_rows < p {
             return Err(FitError::NotEnoughData {
                 data_points: m,
                 free_params: p,
             });
         }
 
-        // Partition free parameters into linear vs nonlinear
+        // Greedily partition free parameters into a jointly-linear set vs nonlinear set.
         let mut lin_slots: Vec<LinearSlot> = Vec::new();
+        let mut lin_param_indices: Vec<usize> = Vec::new();
         let mut nl_free: Vec<usize> = Vec::new();
         for (free_idx, &param_idx) in compiled.mapping.free_to_param.iter().enumerate() {
-            if compiled.is_additive()
-                && compiled.is_linear_param(param_idx)
-                && let ParamRole::Free { transform, .. } = compiled.mapping.roles[param_idx]
-            {
-                lin_slots.push(LinearSlot {
-                    free_idx,
-                    param_idx,
-                    transform,
-                });
-            } else {
-                nl_free.push(free_idx);
+            if let ParamRole::Free { transform, .. } = compiled.mapping.roles[param_idx] {
+                let mut trial = lin_param_indices.clone();
+                trial.push(param_idx);
+                if compiled.is_jointly_linear(&trial) {
+                    let (lo, hi) = match transform {
+                        BoundTransform::Unconstrained => (f64::NEG_INFINITY, f64::INFINITY),
+                        BoundTransform::Lower(l) => (l, f64::INFINITY),
+                        BoundTransform::Upper(u) => (f64::NEG_INFINITY, u),
+                        BoundTransform::Box { min, max } => (min, max),
+                    };
+                    lin_param_indices.push(param_idx);
+                    lin_slots.push(LinearSlot {
+                        free_idx,
+                        lo,
+                        hi,
+                        transform,
+                    });
+                    continue;
+                }
             }
+            nl_free.push(free_idx);
         }
 
-        // Fallback to TrustRegionLm when problem is not separable, uses robust loss, GLS, or priors
-        if !compiled.is_additive()
-            || !problem.loss.is_linear()
+        // Fallback to TrustRegionLm when problem is not separable, uses robust loss,
+        // non-Gaussian objective, or non-quadratic Prior::Custom.
+        if !problem.loss.is_linear()
             || problem.objective != Objective::LeastSquares
-            || problem.cov_cholesky.is_some()
-            || !problem.priors.is_empty()
+            || !priors_are_quadratic(problem.priors)
             || lin_slots.is_empty()
             || nl_free.is_empty()
         {
@@ -130,18 +161,34 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
             .solve(compiled, problem, scratch);
         }
 
+        // Build an internal tape where linear parameters are unconstrained in physical
+        // coordinates (so `jac` columns are the exact physical basis without dividing by
+        // `dtheta/dphi`, even at exact bounds), while nonlinear parameters keep their
+        // original smooth bound bijections.
+        let mut vp_params = compiled.source_params().clone();
+        for &param_idx in &lin_param_indices {
+            let name = &compiled.mapping.names[param_idx];
+            if let Ok(entry) = vp_params.get_mut(name.as_str()) {
+                entry.min = f64::NEG_INFINITY;
+                entry.max = f64::INFINITY;
+            }
+        }
+        let vp_compiled = compiled.source_model.compile(&vp_params)?;
+        let mut vp_scratch = EvalScratch::new(&vp_compiled, m);
+
         let n_lin = lin_slots.len();
         let n_nl = nl_free.len();
-        let n_total = compiled.n_total_params();
+        let n_rows = m + n_prior_rows;
 
-        let mut phi = compiled.initial_phi().to_vec();
-        let mut phi_try = phi.clone();
+        let mut phi_vp = vp_compiled.initial_phi().to_vec();
+        let mut phi_try = phi_vp.clone();
         let mut diag_scale = vec![0.0_f64; n_nl];
 
-        let mut phi_mat = DMatrix::<f64>::zeros(m, n_lin);
-        let mut y_target = DVector::<f64>::zeros(m);
-        let mut j_nl = DMatrix::<f64>::zeros(m, n_nl);
-        let mut resid = DVector::<f64>::zeros(m);
+        let mut full_jw = DMatrix::<f64>::zeros(n_rows, p);
+        let mut full_rw = DVector::<f64>::zeros(n_rows);
+        let mut phi_mat = DMatrix::<f64>::zeros(n_rows, n_lin);
+        let mut y_target = DVector::<f64>::zeros(n_rows);
+        let mut j_nl = DMatrix::<f64>::zeros(n_rows, n_nl);
         let mut a_nl = DMatrix::<f64>::zeros(n_nl, n_nl);
         let mut scaled_grad = DVector::<f64>::zeros(n_nl);
 
@@ -152,160 +199,193 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
         let mut njev = 0_usize;
         let mut termination = TerminationReason::MaxIterations;
 
-        // Helper closure: project linear parameters optimally for current nonlinear slice of `phi_vec`
+        // Helper closure: project linear parameters optimally (including GLS & quadratic
+        // priors) for the current nonlinear slice of `phi_vec` via Lawson-Hanson BVLS.
         let project_linear = |phi_vec: &mut [f64],
-                              scratch: &mut EvalScratch,
+                              vp_sc: &mut EvalScratch,
+                              full_jw: &mut DMatrix<f64>,
+                              full_rw: &mut DVector<f64>,
                               phi_mat: &mut DMatrix<f64>,
                               y_target: &mut DVector<f64>|
          -> Result<(DMatrix<f64>, f64)> {
-            let _ = compiled.eval_and_jacobian(scratch, problem.x, phi_vec)?;
-            let vals = &scratch.reg_vals[..m];
-            let jac = &scratch.reg_jacs[..m * p];
-            let theta = &scratch.theta;
-            let m_jac = &scratch.m_jac;
+            let _ = vp_compiled.eval_and_jacobian(vp_sc, problem.x, phi_vec)?;
+            let _ = assemble_problem_weighted_system(
+                &vp_sc.reg_vals[..m],
+                &vp_sc.reg_jacs[..m * p],
+                problem,
+                &vp_compiled,
+                vp_sc,
+                full_jw,
+                full_rw,
+            )?;
 
-            // Extract weighted linear basis Phi_w (m x n_lin) and offset f0 = vals - Phi * c_curr
-            for i in 0..m {
-                let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
-                let mut lin_contrib = 0.0_f64;
+            // Because full_jw * c + offset = model (data) and -full_rw = model - y (data)
+            // / e_prior (priors), the exact linear residual at `c` is:
+            //   r(c) = full_rw + sum_col full_jw[:, lin_col] * (c_curr[col] - c[col])
+            //        = y_target - phi_mat * c
+            // where phi_mat[:, col] = full_jw[:, slot.free_idx]
+            //   and y_target = full_rw + sum_col phi_mat[:, col] * c_curr[col].
+            for (col, slot) in lin_slots.iter().enumerate() {
+                phi_mat
+                    .column_mut(col)
+                    .copy_from(&full_jw.column(slot.free_idx));
+            }
+            for i in 0..n_rows {
+                let mut rhs = full_rw[i];
                 for (col, slot) in lin_slots.iter().enumerate() {
-                    let dtheta_dphi = m_jac[slot.free_idx * n_total + slot.param_idx];
-                    let basis = if dtheta_dphi.abs() > 1e-15 {
-                        jac[slot.free_idx * m + i] / dtheta_dphi
-                    } else {
-                        0.0
-                    };
-                    phi_mat[(i, col)] = swi * basis;
-                    lin_contrib = theta[slot.param_idx].mul_add(basis, lin_contrib);
+                    rhs = phi_mat[(i, col)].mul_add(phi_vec[slot.free_idx], rhs);
                 }
-                let f0 = vals[i] - lin_contrib;
-                y_target[i] = swi * (problem.y[i] - f0);
+                y_target[i] = rhs;
             }
 
-            let mut active = vec![false; n_lin];
-            let mut c_vals = vec![0.0_f64; n_lin];
-            let mut u_r = DMatrix::<f64>::zeros(m, 0);
+            let mut state = vec![ActiveBound::Free; n_lin];
+            let mut c_vals: Vec<f64> = lin_slots
+                .iter()
+                .map(|slot| phi_vec[slot.free_idx].clamp(slot.lo, slot.hi))
+                .collect();
+            let mut u_r = DMatrix::<f64>::zeros(n_rows, 0);
 
-            for _as_iter in 0..=n_lin {
-                let free_cols: Vec<usize> = (0..n_lin).filter(|&c| !active[c]).collect();
-                if free_cols.is_empty() {
-                    u_r = DMatrix::zeros(m, 0);
-                    break;
-                }
-                let n_f = free_cols.len();
-                let mut phi_sub = DMatrix::<f64>::zeros(m, n_f);
-                for (sub_c, &orig_c) in free_cols.iter().enumerate() {
-                    phi_sub.column_mut(sub_c).copy_from(&phi_mat.column(orig_c));
-                }
-                let mut y_rem = y_target.clone();
-                for orig_c in 0..n_lin {
-                    if active[orig_c] {
-                        let c_act = c_vals[orig_c];
-                        for i in 0..m {
-                            y_rem[i] = (-c_act).mul_add(phi_mat[(i, orig_c)], y_rem[i]);
+            let max_as_iters = (4 * n_lin).max(4) + 1;
+            for _as_iter in 0..max_as_iters {
+                let free_cols: Vec<usize> = (0..n_lin)
+                    .filter(|&c| matches!(state[c], ActiveBound::Free))
+                    .collect();
+
+                let (svd_u_opt, svd_s_opt) = if free_cols.is_empty() {
+                    (None, None)
+                } else {
+                    let n_f = free_cols.len();
+                    let mut phi_sub = DMatrix::<f64>::zeros(n_rows, n_f);
+                    for (sub_c, &orig_c) in free_cols.iter().enumerate() {
+                        phi_sub.column_mut(sub_c).copy_from(&phi_mat.column(orig_c));
+                    }
+                    let mut y_rem = y_target.clone();
+                    for (orig_c, &st) in state.iter().enumerate() {
+                        if !matches!(st, ActiveBound::Free) {
+                            let c_act = c_vals[orig_c];
+                            for i in 0..n_rows {
+                                y_rem[i] = (-c_act).mul_add(phi_mat[(i, orig_c)], y_rem[i]);
+                            }
                         }
                     }
-                }
 
-                let svd_sub = phi_sub.svd(true, true);
-                let c_sub = svd_sub
-                    .solve(&y_rem, 1e-12)
-                    .map_err(|_| FitError::SingularCovariance)?;
+                    let svd_sub = phi_sub.svd(true, true);
+                    let c_sub = svd_sub
+                        .solve(&y_rem, 1e-12)
+                        .map_err(|_| FitError::SingularCovariance)?;
 
-                let mut newly_clamped = false;
-                for (sub_c, &orig_c) in free_cols.iter().enumerate() {
-                    let c_raw = c_sub[sub_c];
-                    match lin_slots[orig_c].transform {
-                        BoundTransform::Unconstrained => {
+                    let mut newly_clamped = false;
+                    for (sub_c, &orig_c) in free_cols.iter().enumerate() {
+                        let c_raw = c_sub[sub_c];
+                        let slot = &lin_slots[orig_c];
+                        if slot.lo.is_finite() && c_raw <= slot.lo {
+                            c_vals[orig_c] = slot.lo;
+                            state[orig_c] = ActiveBound::Lower;
+                            newly_clamped = true;
+                        } else if slot.hi.is_finite() && c_raw >= slot.hi {
+                            c_vals[orig_c] = slot.hi;
+                            state[orig_c] = ActiveBound::Upper;
+                            newly_clamped = true;
+                        } else {
                             c_vals[orig_c] = c_raw;
                         }
-                        BoundTransform::Lower(lo) => {
-                            let edge = lo + 1e-9;
-                            if c_raw <= edge {
-                                c_vals[orig_c] = edge;
-                                active[orig_c] = true;
-                                newly_clamped = true;
-                            } else {
-                                c_vals[orig_c] = c_raw;
-                            }
-                        }
-                        BoundTransform::Upper(hi) => {
-                            let edge = hi - 1e-9;
-                            if c_raw >= edge {
-                                c_vals[orig_c] = edge;
-                                active[orig_c] = true;
-                                newly_clamped = true;
-                            } else {
-                                c_vals[orig_c] = c_raw;
-                            }
-                        }
-                        BoundTransform::Box { min, max } => {
-                            let pad = 1e-7 * (max - min);
-                            if c_raw <= min + pad {
-                                c_vals[orig_c] = min + pad;
-                                active[orig_c] = true;
-                                newly_clamped = true;
-                            } else if c_raw >= max - pad {
-                                c_vals[orig_c] = max - pad;
-                                active[orig_c] = true;
-                                newly_clamped = true;
-                            } else {
-                                c_vals[orig_c] = c_raw;
-                            }
-                        }
+                    }
+
+                    if newly_clamped {
+                        continue;
+                    }
+                    (svd_sub.u, Some(svd_sub.singular_values))
+                };
+
+                // Lawson-Hanson KKT dual check: release an active bound if its gradient
+                // points strictly back into the feasible interior.
+                let mut res = y_target.clone();
+                for orig_c in 0..n_lin {
+                    let cc = c_vals[orig_c];
+                    for i in 0..n_rows {
+                        res[i] = (-cc).mul_add(phi_mat[(i, orig_c)], res[i]);
                     }
                 }
+                let res_norm = res.norm().max(1e-30);
+                let mut best_release: Option<(usize, f64)> = None;
+                for (orig_c, &st) in state.iter().enumerate() {
+                    let col = phi_mat.column(orig_c);
+                    let col_norm = col.norm();
+                    if col_norm <= 1e-30 {
+                        continue;
+                    }
+                    let w = col.dot(&res);
+                    let score = match st {
+                        ActiveBound::Free => 0.0,
+                        ActiveBound::Lower if w > 1e-12 * col_norm * res_norm => w / col_norm,
+                        ActiveBound::Upper if w < -1e-12 * col_norm * res_norm => -w / col_norm,
+                        _ => 0.0,
+                    };
+                    if score > best_release.map_or(0.0, |(_, s)| s) {
+                        best_release = Some((orig_c, score));
+                    }
+                }
+                if let Some((rel_col, _)) = best_release {
+                    state[rel_col] = ActiveBound::Free;
+                    continue;
+                }
 
-                if !newly_clamped {
-                    // Extract thin U_r (m x r) ONLY over interior free columns so Phi_free^T * r == 0 holds
-                    let s = &svd_sub.singular_values;
+                // Converged active set: extract thin U_r (n_rows x r) over interior free columns.
+                u_r = if let (Some(u), Some(s)) = (svd_u_opt, svd_s_opt) {
                     let s_max = s.iter().copied().fold(0.0_f64, f64::max);
                     let tol = s_max * 1e-12;
                     let rank = s.iter().filter(|&&sv| sv > tol).count();
-                    u_r = svd_sub
-                        .u
-                        .map_or_else(|| DMatrix::zeros(m, 0), |u| u.columns(0, rank).into_owned());
-                    break;
-                }
+                    u.columns(0, rank).into_owned()
+                } else {
+                    DMatrix::zeros(n_rows, 0)
+                };
+                break;
             }
 
-            // Map optimal linear parameters back into latent `phi_vec`
+            // Write optimal physical linear parameters into `phi_vec`
             for (col, slot) in lin_slots.iter().enumerate() {
-                phi_vec[slot.free_idx] = slot.transform.to_latent(c_vals[col]);
+                phi_vec[slot.free_idx] = c_vals[col];
             }
 
-            // Re-evaluate at updated linear parameters
-            let vals_opt = compiled.eval(scratch, problem.x, phi_vec)?;
-            let cost = eval_scalar_cost(
-                vals_opt,
-                problem.y,
-                problem.sqrt_weights,
-                problem.loss,
-                &Objective::LeastSquares,
-            )?;
+            // Re-evaluate total cost (data + GLS + priors) at updated linear parameters
+            let _ = vp_compiled.eval(vp_sc, problem.x, phi_vec)?;
+            let cost = eval_problem_cost(&vp_sc.reg_vals[..m], problem, &vp_compiled, vp_sc)?;
 
             Ok((u_r, cost))
         };
 
         // Initial linear projection before outer loop
-        let (mut u_r, mut cost) = project_linear(&mut phi, scratch, &mut phi_mat, &mut y_target)?;
+        let (mut u_r, mut cost) = project_linear(
+            &mut phi_vp,
+            &mut vp_scratch,
+            &mut full_jw,
+            &mut full_rw,
+            &mut phi_mat,
+            &mut y_target,
+        )?;
         nfev += 2;
         njev += 1;
 
         for iter in 0..self.max_iter {
             niter = iter + 1;
 
-            // 1. Evaluate full Jacobian at (alpha, c*(alpha)) and form Kaufman projected J_vp
-            let (vals, jac) = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
+            // 1. Evaluate full weighted system at (alpha, c*(alpha)) and form Kaufman J_vp
+            let _ = vp_compiled.eval_and_jacobian(&mut vp_scratch, problem.x, &phi_vp)?;
             nfev += 1;
             njev += 1;
 
-            for i in 0..m {
-                let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
-                resid[i] = swi * (problem.y[i] - vals[i]);
-                for (c, &f_idx) in nl_free.iter().enumerate() {
-                    j_nl[(i, c)] = swi * jac[f_idx * m + i];
-                }
+            let _ = assemble_problem_weighted_system(
+                &vp_scratch.reg_vals[..m],
+                &vp_scratch.reg_jacs[..m * p],
+                problem,
+                &vp_compiled,
+                &vp_scratch,
+                &mut full_jw,
+                &mut full_rw,
+            )?;
+
+            for (c, &f_idx) in nl_free.iter().enumerate() {
+                j_nl.column_mut(c).copy_from(&full_jw.column(f_idx));
             }
 
             // Kaufman projection: J_vp = J_nl - U_r * (U_r^T * J_nl)
@@ -317,7 +397,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
             };
 
             let h_nl = j_vp.transpose() * &j_vp;
-            let grad_nl = j_vp.transpose() * &resid;
+            let grad_nl = j_vp.transpose() * &full_rw;
 
             for j in 0..n_nl {
                 let col_norm = h_nl[(j, j)].max(0.0).sqrt();
@@ -364,21 +444,26 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
                 let nl_step_converged = d_alpha
                     .iter()
                     .zip(nl_free.iter())
-                    .all(|(&da, &f_idx)| da.abs() <= self.xtol * (phi[f_idx].abs() + self.xtol));
+                    .all(|(&da, &f_idx)| da.abs() <= self.xtol * (phi_vp[f_idx].abs() + self.xtol));
                 if nl_step_converged {
                     termination = TerminationReason::StepTolerance;
                     accepted = true;
                     break;
                 }
 
-                phi_try.copy_from_slice(&phi);
+                phi_try.copy_from_slice(&phi_vp);
                 for (c, &f_idx) in nl_free.iter().enumerate() {
                     phi_try[f_idx] += d_alpha[c];
                 }
 
-                let Ok((u_r_try, cost_try)) =
-                    project_linear(&mut phi_try, scratch, &mut phi_mat, &mut y_target)
-                else {
+                let Ok((u_r_try, cost_try)) = project_linear(
+                    &mut phi_try,
+                    &mut vp_scratch,
+                    &mut full_jw,
+                    &mut full_rw,
+                    &mut phi_mat,
+                    &mut y_target,
+                ) else {
                     lambda *= nu;
                     nu *= 2.0;
                     continue;
@@ -397,7 +482,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
 
                 if actual_red > 0.0 && pred_red > 0.0 {
                     let rho = actual_red / pred_red;
-                    phi.copy_from_slice(&phi_try);
+                    phi_vp.copy_from_slice(&phi_try);
                     u_r = u_r_try;
                     let prev_cost = cost;
                     cost = cost_try;
@@ -429,11 +514,17 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
             }
         }
 
+        // Map converged physical linear parameters back into `compiled`'s latent space.
+        let mut phi_final = phi_vp.clone();
+        for slot in &lin_slots {
+            phi_final[slot.free_idx] = slot.transform.to_latent(phi_vp[slot.free_idx]);
+        }
+
         build_report(
             compiled,
             problem,
             scratch,
-            phi,
+            phi_final,
             niter,
             nfev,
             njev,

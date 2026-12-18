@@ -21,13 +21,22 @@ use crate::tape::{CompiledModel, EvalScratch};
 /// Minimum model prediction floor used in Poisson Cash deviance ($f_i > 0$).
 pub const POISSON_MODEL_FLOOR: f64 = 1e-12;
 
-/// Compute exact Poisson Cash deviance:
-/// $C = 2 \sum_i \left[ f_i - y_i - y_i \ln(f_i / y_i) \right]$
-/// (using $0 \ln 0 = 0$ when $y_i = 0$). Returns `Err` if any $f_i \le 0$ or $y_i < 0$.
+/// Compute Poisson Cash deviance, skipping any bin masked with `sw[i] <= 0.0`.
 #[inline]
-pub fn cash_deviance(vals: &[f64], y: &[f64]) -> Result<f64> {
+pub fn cash_deviance_masked(
+    vals: &[f64],
+    y: &[f64],
+    sqrt_weights: Option<&[f64]>,
+) -> Result<f64> {
     let mut c = 0.0_f64;
-    for (&f, &yi) in vals.iter().zip(y.iter()) {
+    for i in 0..y.len() {
+        if let Some(sw) = sqrt_weights
+            && sw[i] <= 0.0
+        {
+            continue;
+        }
+        let f = vals[i];
+        let yi = y[i];
         if yi < 0.0 {
             return Err(FitError::NonFiniteInput("negative count in PoissonCash"));
         }
@@ -84,7 +93,7 @@ pub fn eval_scalar_cost_gls(
     objective: &Objective,
 ) -> Result<f64> {
     match objective {
-        Objective::PoissonCash => Ok(0.5 * cash_deviance(vals, y)?),
+        Objective::PoissonCash => Ok(0.5 * cash_deviance_masked(vals, y, sqrt_weights)?),
         Objective::LeastSquares => {
             if let Some(l) = cov_cholesky {
                 let diff = DVector::from_iterator(
@@ -164,7 +173,14 @@ pub fn eval_scalar_cost_gls(
         Objective::NegativeBinomial { alpha } => {
             let inv_a = 1.0 / alpha;
             let mut sum = 0.0_f64;
-            for (&f, &yi) in vals.iter().zip(y.iter()) {
+            for i in 0..y.len() {
+                if let Some(sw) = sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    continue;
+                }
+                let f = vals[i];
+                let yi = y[i];
                 if yi < 0.0 {
                     return Err(FitError::NonFiniteInput("negative count in NegativeBinomial"));
                 }
@@ -180,6 +196,11 @@ pub fn eval_scalar_cost_gls(
         Objective::Binomial => {
             let mut sum = 0.0_f64;
             for i in 0..y.len() {
+                if let Some(sw) = sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    continue;
+                }
                 let yi = y[i];
                 let fi = vals[i];
                 if !(0.0..=1.0).contains(&yi) {
@@ -202,6 +223,11 @@ pub fn eval_scalar_cost_gls(
         Objective::PoissonGaussianBg { bg, bg_sigma } => {
             let mut sum = 0.0_f64;
             for i in 0..y.len() {
+                if let Some(sw) = sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    continue;
+                }
                 let yi = y[i];
                 let fi = vals[i];
                 if yi < 0.0 {
@@ -281,13 +307,18 @@ pub fn eval_scalar_cost_and_grad_gls(
 
     match objective {
         Objective::PoissonCash => {
-            let c_half = 0.5 * cash_deviance(vals, y)?;
+            let c_half = 0.5 * cash_deviance_masked(vals, y, sqrt_weights)?;
             for c in 0..p {
                 let col = &jac[c * m..(c + 1) * m];
                 let mut g = 0.0_f64;
-                for ((&jci, &fi), &yi) in col.iter().zip(vals.iter()).zip(y.iter()) {
-                    let f_safe = fi.max(POISSON_MODEL_FLOOR);
-                    g = jci.mul_add(1.0 - yi / f_safe, g);
+                for i in 0..m {
+                    if let Some(sw) = sqrt_weights
+                        && sw[i] <= 0.0
+                    {
+                        continue;
+                    }
+                    let f_safe = vals[i].max(POISSON_MODEL_FLOOR);
+                    g = col[i].mul_add(1.0 - y[i] / f_safe, g);
                 }
                 grad_out[c] = g;
             }
@@ -392,6 +423,11 @@ pub fn eval_scalar_cost_and_grad_gls(
         Objective::NegativeBinomial { alpha } => {
             let cost = eval_scalar_cost(vals, y, sqrt_weights, loss, objective)?;
             for i in 0..m {
+                if let Some(sw) = sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    continue;
+                }
                 let fi = vals[i].max(POISSON_MODEL_FLOOR);
                 let factor = (fi - y[i]) / (fi * alpha.mul_add(fi, 1.0));
                 for c in 0..p {
@@ -403,6 +439,11 @@ pub fn eval_scalar_cost_and_grad_gls(
         Objective::Binomial => {
             let cost = eval_scalar_cost(vals, y, sqrt_weights, loss, objective)?;
             for i in 0..m {
+                if let Some(sw) = sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    continue;
+                }
                 let ni = sqrt_weights.map_or(1.0, |s| s[i] * s[i]);
                 let fi = vals[i].clamp(1e-12, 1.0 - 1e-12);
                 let factor = ni * (fi - y[i]) / (fi * (1.0 - fi));
@@ -415,6 +456,11 @@ pub fn eval_scalar_cost_and_grad_gls(
         Objective::PoissonGaussianBg { bg, bg_sigma } => {
             let cost = eval_scalar_cost(vals, y, sqrt_weights, loss, objective)?;
             for i in 0..m {
+                if let Some(sw) = sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    continue;
+                }
                 let yi = y[i];
                 let fi = vals[i];
                 let s2 = bg_sigma[i] * bg_sigma[i];
@@ -538,8 +584,17 @@ pub fn assemble_problem_weighted_system<X: Copy + Send + Sync + 'static>(
             }
         }
         Objective::PoissonCash => {
-            let dev = cash_deviance(vals, problem.y)?;
+            let dev = cash_deviance_masked(vals, problem.y, problem.sqrt_weights)?;
             for i in 0..m {
+                if let Some(sw) = problem.sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    rw_vec[i] = 0.0;
+                    for c in 0..p {
+                        jw_mat[(i, c)] = 0.0;
+                    }
+                    continue;
+                }
                 let inv_sqrt_f = 1.0 / vals[i].max(POISSON_MODEL_FLOOR).sqrt();
                 rw_vec[i] = (problem.y[i] - vals[i]) * inv_sqrt_f;
                 for c in 0..p {
@@ -601,6 +656,15 @@ pub fn assemble_problem_weighted_system<X: Copy + Send + Sync + 'static>(
                 &problem.objective,
             )?;
             for i in 0..m {
+                if let Some(sw) = problem.sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    rw_vec[i] = 0.0;
+                    for c in 0..p {
+                        jw_mat[(i, c)] = 0.0;
+                    }
+                    continue;
+                }
                 let fi = vals[i].max(POISSON_MODEL_FLOOR);
                 let inv_sqrt_v = 1.0 / (fi * alpha.mul_add(fi, 1.0)).sqrt();
                 rw_vec[i] = (problem.y[i] - fi) * inv_sqrt_v;
@@ -619,6 +683,15 @@ pub fn assemble_problem_weighted_system<X: Copy + Send + Sync + 'static>(
                 &problem.objective,
             )?;
             for i in 0..m {
+                if let Some(sw) = problem.sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    rw_vec[i] = 0.0;
+                    for c in 0..p {
+                        jw_mat[(i, c)] = 0.0;
+                    }
+                    continue;
+                }
                 let ni = problem.sqrt_weights.map_or(1.0, |s| s[i] * s[i]);
                 let fi = vals[i].clamp(1e-12, 1.0 - 1e-12);
                 let w_s = (ni / (fi * (1.0 - fi))).sqrt();
@@ -638,6 +711,15 @@ pub fn assemble_problem_weighted_system<X: Copy + Send + Sync + 'static>(
                 &problem.objective,
             )?;
             for i in 0..m {
+                if let Some(sw) = problem.sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    rw_vec[i] = 0.0;
+                    for c in 0..p {
+                        jw_mat[(i, c)] = 0.0;
+                    }
+                    continue;
+                }
                 let yi = problem.y[i];
                 let fi = vals[i];
                 let s2 = bg_sigma[i] * bg_sigma[i];
@@ -645,7 +727,8 @@ pub fn assemble_problem_weighted_system<X: Copy + Send + Sync + 'static>(
                 let disc = d.mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2))).max(0.0);
                 let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
                 let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
-                let fisher_sqrt = 1.0 / (mu + s2).sqrt();
+                let eff_var = if b_hat > 0.0 { mu + s2 } else { mu };
+                let fisher_sqrt = 1.0 / eff_var.sqrt();
                 rw_vec[i] = ((yi - mu) / mu) / fisher_sqrt;
                 for c in 0..p {
                     jw_mat[(i, c)] = jac[c * m + i] * fisher_sqrt;
@@ -879,18 +962,19 @@ pub fn assemble_normal_equations(
     0.5 * cost_sum
 }
 
-/// Assemble expected Fisher Information Matrix `F = J^T diag(1/f_i) J` and
-/// Poisson score vector `score = J^T ((y_i - f_i)/f_i)`.
-pub fn assemble_poisson_fisher(
+/// Assemble expected Fisher Information Matrix `F` and Poisson score vector,
+/// skipping any bin masked with `sw[i] <= 0.0`.
+pub fn assemble_poisson_fisher_masked(
     vals: &[f64],
     jac: &[f64],
     y: &[f64],
+    sqrt_weights: Option<&[f64]>,
     f_mat: &mut DMatrix<f64>,
     score: &mut DVector<f64>,
 ) -> Result<f64> {
     let m = y.len();
     let p = score.len();
-    let deviance = cash_deviance(vals, y)?;
+    let deviance = cash_deviance_masked(vals, y, sqrt_weights)?;
     f_mat.fill(0.0);
     score.fill(0.0);
 
@@ -898,6 +982,11 @@ pub fn assemble_poisson_fisher(
         let col_c = &jac[c * m..(c + 1) * m];
         let mut g = 0.0_f64;
         for i in 0..m {
+            if let Some(sw) = sqrt_weights
+                && sw[i] <= 0.0
+            {
+                continue;
+            }
             let inv_f = 1.0 / vals[i].max(POISSON_MODEL_FLOOR);
             g = (col_c[i] * inv_f).mul_add(y[i] - vals[i], g);
         }
@@ -907,6 +996,11 @@ pub fn assemble_poisson_fisher(
             let col_k = &jac[k * m..(k + 1) * m];
             let mut h = 0.0_f64;
             for i in 0..m {
+                if let Some(sw) = sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    continue;
+                }
                 let inv_f = 1.0 / vals[i].max(POISSON_MODEL_FLOOR);
                 h = (col_c[i] * inv_f).mul_add(col_k[i], h);
             }
@@ -1363,4 +1457,158 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
         termination,
         at_boundary,
     })
+}
+
+/// Finalize a [`FitReport`] produced by a physical-space box-constrained solver
+/// ([`Trf`](crate::solvers::Trf) or [`LbfgsB`](crate::solvers::LbfgsB)):
+/// 1. Restores original `min`/`max` bounds on `report.params` and `report.compiled.source_params`.
+/// 2. Records exact boundary hits in `report.at_boundary`.
+/// 3. Projects `report.cov_phi` onto the inactive-bound subspace for any KKT-active
+///    box constraints (where a parameter is at `lo[j]` with `g_min[j] > 0` or at `hi[j]`
+///    with `g_min[j] < 0`), then recomputes `covariance`, `uncertainties`, `correlation`,
+///    and `derived` standard errors.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_box_constrained_report<X: Copy + Send + Sync + 'static>(
+    report: &mut FitReport<X>,
+    free_names: &[String],
+    lo: &[f64],
+    hi: &[f64],
+    x: &[f64],
+    g_min: &[f64],
+    scratch: &EvalScratch,
+) {
+    let p = free_names.len();
+    let mut pinned = Vec::new();
+    let mut active_cols = Vec::new();
+
+    for (j, name) in free_names.iter().enumerate() {
+        if let Ok(entry) = report.params.get_mut(name.as_str()) {
+            entry.min = lo[j];
+            entry.max = hi[j];
+        }
+        let hit_lo = lo[j].is_finite() && (x[j] - lo[j]).abs() <= 1e-12 * lo[j].abs().max(1.0);
+        let hit_hi = hi[j].is_finite() && (hi[j] - x[j]).abs() <= 1e-12 * hi[j].abs().max(1.0);
+        if hit_lo || hit_hi {
+            pinned.push(name.clone());
+        }
+        if (hit_lo && g_min[j] > 0.0) || (hit_hi && g_min[j] < 0.0) {
+            active_cols.push(j);
+        }
+    }
+    report.at_boundary = pinned;
+    report.compiled.source_params = report.params.clone();
+
+    if active_cols.is_empty() {
+        return;
+    }
+
+    // Project cov_phi onto the nullspace of active coordinate constraints e_j^T delta = 0:
+    // Sigma_proj = Sigma - Sigma A^T (A Sigma A^T)^+ A Sigma
+    let k_act = active_cols.len();
+    let mut a_mat = DMatrix::<f64>::zeros(k_act, p);
+    for (r, &j) in active_cols.iter().enumerate() {
+        a_mat[(r, j)] = 1.0;
+    }
+    let sigma = &report.cov_phi;
+    let s_at = sigma * a_mat.transpose();
+    let a_s_at = &a_mat * &s_at;
+    let svd = a_s_at.svd(true, true);
+    let s_max = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
+    let a_s_at_pinv = if s_max > 0.0
+        && let (Some(u), Some(v_t)) = (svd.u, svd.v_t)
+    {
+        let tol = s_max * 1e-12;
+        let inv_s = DVector::from_iterator(
+            k_act,
+            svd.singular_values
+                .iter()
+                .map(|&sv| if sv > tol { 1.0 / sv } else { 0.0 }),
+        );
+        v_t.transpose() * DMatrix::from_diagonal(&inv_s) * u.transpose()
+    } else {
+        DMatrix::<f64>::zeros(k_act, k_act)
+    };
+    let mut cov_proj = sigma - &s_at * a_s_at_pinv * s_at.transpose();
+    // Symmetrize and enforce exact zeros on active bound rows/cols
+    for r in 0..p {
+        for c in 0..=r {
+            let avg = 0.5 * (cov_proj[(r, c)] + cov_proj[(c, r)]);
+            cov_proj[(r, c)] = avg;
+            cov_proj[(c, r)] = avg;
+        }
+    }
+    for &j in &active_cols {
+        for r in 0..p {
+            cov_proj[(r, j)] = 0.0;
+            cov_proj[(j, r)] = 0.0;
+        }
+    }
+    report.cov_phi = cov_proj;
+
+    // Recompute physical covariance, correlation, uncertainties, and derived SEs
+    let n_total = report.compiled.n_total_params();
+    let mut m_mat = DMatrix::<f64>::zeros(n_total, p);
+    for c in 0..p {
+        for r in 0..n_total {
+            m_mat[(r, c)] = scratch.m_jac[c * n_total + r];
+        }
+    }
+    let covariance = &m_mat * &report.cov_phi * m_mat.transpose();
+    let mut correlation = DMatrix::<f64>::zeros(n_total, n_total);
+    for i in 0..n_total {
+        let si = covariance[(i, i)].max(0.0).sqrt();
+        for j in 0..n_total {
+            let sj = covariance[(j, j)].max(0.0).sqrt();
+            correlation[(i, j)] = if si > 0.0 && sj > 0.0 {
+                (covariance[(i, j)] / (si * sj)).clamp(-1.0, 1.0)
+            } else if i == j {
+                1.0
+            } else {
+                0.0
+            };
+        }
+    }
+    for (idx, name) in report.compiled.mapping.names.iter().enumerate() {
+        let err = covariance[(idx, idx)].max(0.0).sqrt();
+        report.uncertainties.insert(name.clone(), err);
+    }
+
+    let mut local_vals = Vec::new();
+    let mut local_grad = Vec::new();
+    for leaf in &report.compiled.leaves {
+        let specs = leaf.component.derived_specs();
+        if specs.is_empty() {
+            continue;
+        }
+        let k = leaf.param_indices.len();
+        local_vals.resize(k, 0.0);
+        local_grad.resize(k, 0.0);
+        for (slot, &pi) in leaf.param_indices.iter().enumerate() {
+            local_vals[slot] = scratch.theta[pi];
+        }
+        let prefix = leaf.component.prefix();
+        for dspec in specs {
+            let val = (dspec.eval)(&local_vals);
+            local_grad.fill(0.0);
+            (dspec.grad)(&local_vals, &mut local_grad);
+            let mut var_g = 0.0_f64;
+            for a in 0..k {
+                let pa = leaf.param_indices[a];
+                for b in 0..k {
+                    let pb = leaf.param_indices[b];
+                    var_g = (local_grad[a] * local_grad[b]).mul_add(covariance[(pa, pb)], var_g);
+                }
+            }
+            report.derived.insert(
+                format!("{prefix}{}", dspec.name),
+                DerivedValue {
+                    value: val,
+                    stderr: var_g.max(0.0).sqrt(),
+                },
+            );
+        }
+    }
+
+    report.covariance = covariance;
+    report.correlation = correlation;
 }

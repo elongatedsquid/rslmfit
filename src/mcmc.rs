@@ -274,7 +274,11 @@ impl EnsembleSampler {
             ));
         }
 
-        let p = report.compiled.n_free();
+        // Recompile from report.params so bounds are always enforced even when `report`
+        // came from a physical-space box-constrained solver (Trf / LbfgsB).
+        let compiled = report.compiled.source_model.compile(&report.params)?;
+        let phi0 = compiled.initial_phi().to_vec();
+        let p = compiled.n_free();
         if p == 0 {
             return Err(FitError::NoFreeParameters);
         }
@@ -303,11 +307,11 @@ impl EnsembleSampler {
         };
 
         let eval_log_prob = |phi: &[f64], scratch: &mut EvalScratch| -> f64 {
-            let log_jac = report.compiled.mapping().log_jacobian_det(phi);
+            let log_jac = compiled.mapping().log_jacobian_det(phi);
             if !log_jac.is_finite() {
                 return f64::NEG_INFINITY;
             }
-            let Ok(vals) = report.compiled.eval(scratch, x, phi) else {
+            let Ok(vals) = compiled.eval(scratch, x, phi) else {
                 return f64::NEG_INFINITY;
             };
             let Ok(data_cost) = eval_scalar_cost_gls(
@@ -323,7 +327,7 @@ impl EnsembleSampler {
             let prior_cost = if priors.is_empty() {
                 0.0
             } else {
-                match eval_priors_cost(priors, report.compiled.mapping(), scratch) {
+                match eval_priors_cost(priors, compiled.mapping(), scratch) {
                     Ok(c) => c,
                     Err(_) => return f64::NEG_INFINITY,
                 }
@@ -337,25 +341,55 @@ impl EnsembleSampler {
             if lp.is_finite() { lp } else { f64::NEG_INFINITY }
         };
 
-        // Initialize walkers in a small ball around report.phi scaled by sqrt(diag(cov_phi)).
+        // Initialize walkers in a small ball around phi0 scaled by latent std devs.
         let mut init_rng = McmcRng::new(cfg.seed);
         let mut walkers: Vec<Vec<f64>> = Vec::with_capacity(n_walkers);
         let mut log_probs: Vec<f64> = Vec::with_capacity(n_walkers);
-        let mut init_scratch = EvalScratch::new(&report.compiled, m);
+        let mut init_scratch = EvalScratch::new(&compiled, m);
+
+        let same_latent = compiled.n_free() == report.compiled.n_free()
+            && compiled
+                .mapping()
+                .free_to_param
+                .iter()
+                .zip(report.compiled.mapping().free_to_param.iter())
+                .all(|(&a, &b)| {
+                    compiled.mapping().names[a] == report.compiled.mapping().names[b]
+                        && matches!(
+                            (&compiled.mapping().roles[a], &report.compiled.mapping().roles[b]),
+                            (
+                                crate::params::ParamRole::Free { transform: ta, .. },
+                                crate::params::ParamRole::Free { transform: tb, .. }
+                            ) if ta == tb
+                        )
+                });
 
         let phi_scales: Vec<f64> = (0..p)
             .map(|j| {
-                let s = report.cov_phi[(j, j)].max(0.0).sqrt();
-                if s.is_finite() && s > 1e-12 {
-                    s
+                if same_latent {
+                    let s = report.cov_phi[(j, j)].max(0.0).sqrt();
+                    if s.is_finite() && s > 1e-12 {
+                        return s;
+                    }
                 } else {
-                    report.phi[j].abs().max(1.0) * 1e-3
+                    let param_idx = compiled.mapping().free_to_param[j];
+                    let name = &compiled.mapping().names[param_idx];
+                    let phys_s = report.uncertainties.get(name).copied().unwrap_or(0.0);
+                    if let crate::params::ParamRole::Free { transform, .. } =
+                        compiled.mapping().roles[param_idx]
+                    {
+                        let dtheta = transform.decode_jet2(phi0[j]).1.abs();
+                        if phys_s.is_finite() && phys_s > 1e-12 && dtheta > 1e-9 {
+                            return (phys_s / dtheta).min(0.5);
+                        }
+                    }
                 }
+                phi0[j].abs().max(1.0) * 1e-3
             })
             .collect();
 
         for w in 0..n_walkers {
-            let mut phi_w = report.phi.clone();
+            let mut phi_w = phi0.clone();
             let mut lp_w = f64::NEG_INFINITY;
             for attempt in 0..32 {
                 let shrink = 0.5_f64.powi(attempt / 4);
@@ -365,7 +399,7 @@ impl EnsembleSampler {
                     } else {
                         cfg.init_scale * shrink * phi_scales[j] * init_rng.next_normal()
                     };
-                    phi_w[j] = report.phi[j] + jitter;
+                    phi_w[j] = phi0[j] + jitter;
                 }
                 lp_w = eval_log_prob(&phi_w, &mut init_scratch);
                 if lp_w.is_finite() {
@@ -373,7 +407,7 @@ impl EnsembleSampler {
                 }
             }
             if !lp_w.is_finite() {
-                phi_w.clone_from(&report.phi);
+                phi_w.clone_from(&phi0);
                 lp_w = eval_log_prob(&phi_w, &mut init_scratch);
             }
             walkers.push(phi_w);
@@ -423,7 +457,7 @@ impl EnsembleSampler {
                         prop[j] = z.mul_add(walkers[wi][j] - pj, pj);
                     }
 
-                    let mut scratch = EvalScratch::new(&report.compiled, m);
+                    let mut scratch = EvalScratch::new(&compiled, m);
                     let lp_prop = eval_log_prob(&prop, &mut scratch);
                     let lp_curr = log_probs[wi];
                     let log_acc = (pf - 1.0).mul_add(z.ln(), lp_prop - lp_curr);
@@ -459,10 +493,9 @@ impl EnsembleSampler {
 
             if step >= cfg.burn_in && (step - cfg.burn_in).is_multiple_of(cfg.thin) {
                 let mut theta = vec![0.0_f64; n_total];
-                let mut tie_s = vec![0.0_f64; report.compiled.mapping().max_tie_arity.max(1)];
+                let mut tie_s = vec![0.0_f64; compiled.mapping().max_tie_arity.max(1)];
                 for w in 0..n_walkers {
-                    report
-                        .compiled
+                    compiled
                         .mapping()
                         .decode_values(&walkers[w], &mut theta, &mut tie_s);
                     walker_traces[w].push(theta.clone());

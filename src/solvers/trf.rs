@@ -13,8 +13,8 @@ use crate::error::{FitError, Result};
 use crate::report::{FitReport, TerminationReason};
 use crate::solver::{FitProblem, Solver};
 use crate::solvers::common::{
-    assemble_problem_weighted_system, build_report, eval_problem_cost, is_step_converged,
-    prior_row_count, priors_are_quadratic,
+    assemble_problem_weighted_system, build_report, eval_problem_cost, eval_problem_cost_and_grad,
+    finalize_box_constrained_report, is_step_converged, prior_row_count, priors_are_quadratic,
 };
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -387,20 +387,24 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
             termination,
         )?;
 
-        // Restore original min/max bound metadata on report.params and populate exact boundary hits
-        let mut pinned = Vec::new();
-        for (j, name) in free_names.iter().enumerate() {
-            if let Ok(entry) = report.params.get_mut(name.as_str()) {
-                entry.min = lo[j];
-                entry.max = hi[j];
-            }
-            let hit_lo = lo[j].is_finite() && (x[j] - lo[j]).abs() <= 1e-12 * lo[j].abs().max(1.0);
-            let hit_hi = hi[j].is_finite() && (hi[j] - x[j]).abs() <= 1e-12 * hi[j].abs().max(1.0);
-            if hit_lo || hit_hi {
-                pinned.push(name.clone());
-            }
-        }
-        report.at_boundary = pinned;
+        // Recompute exact minimization gradient at final x for KKT active-bound covariance projection
+        drop(eval_problem_cost_and_grad(
+            &raw_scratch.reg_vals[..m],
+            &raw_scratch.reg_jacs[..m * p],
+            problem,
+            &raw_compiled,
+            &raw_scratch,
+            &mut g_min,
+        ));
+        finalize_box_constrained_report(
+            &mut report,
+            &free_names,
+            &lo,
+            &hi,
+            &x,
+            &g_min,
+            &raw_scratch,
+        );
 
         Ok(report)
     }

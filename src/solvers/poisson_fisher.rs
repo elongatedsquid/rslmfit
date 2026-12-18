@@ -14,7 +14,7 @@ use crate::objective::Objective;
 use crate::report::{FitReport, TerminationReason};
 use crate::solver::{FitProblem, Solver};
 use crate::solvers::common::{
-    add_priors_to_normal_eqs, assemble_poisson_fisher, build_report, cash_deviance,
+    add_priors_to_normal_eqs, assemble_poisson_fisher_masked, build_report, cash_deviance_masked,
     is_step_converged, scaled_gradient_cos_norm,
 };
 use crate::tape::{CompiledModel, EvalScratch};
@@ -111,10 +111,11 @@ impl PoissonFisher {
             nfev += 1;
             njev += 1;
 
-            let mut cost = assemble_poisson_fisher(
+            let mut cost = assemble_poisson_fisher_masked(
                 &scratch.reg_vals[..m],
                 &scratch.reg_jacs[..m * p],
                 problem.y,
+                problem.sqrt_weights,
                 &mut f_mat,
                 &mut score,
             )?;
@@ -188,7 +189,9 @@ impl PoissonFisher {
                 nfev += 1;
 
                 // Reject steps that produce non-positive predicted counts f_i <= 0
-                let Ok(deviance_try) = cash_deviance(&scratch.reg_vals[..m], problem.y) else {
+                let Ok(deviance_try) =
+                    cash_deviance_masked(&scratch.reg_vals[..m], problem.y, problem.sqrt_weights)
+                else {
                     lambda *= nu;
                     nu *= 2.0;
                     continue;

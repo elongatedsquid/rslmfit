@@ -70,11 +70,12 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NelderMead {
         }
 
         let pf = p as f64;
-        // Gao & Han (2012) adaptive simplex coefficients
+        // Gao & Han (2012) adaptive simplex coefficients (clamped to p >= 2 so 1D shrink sigma != 0)
+        let pf_adapt = (p.max(2)) as f64;
         let alpha = 1.0_f64;
-        let gamma = 1.0 + 2.0 / pf;
-        let rho = 0.75 - 1.0 / (2.0 * pf);
-        let sigma = 1.0 - 1.0 / pf;
+        let gamma = 1.0 + 2.0 / pf_adapt;
+        let rho = 0.75 - 1.0 / (2.0 * pf_adapt);
+        let sigma = 1.0 - 1.0 / pf_adapt;
 
         let mut nfev = 0_usize;
         let eval_cost_fn = |phi_v: &[f64], scratch: &mut EvalScratch, nfev: &mut usize| -> f64 {

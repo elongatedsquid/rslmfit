@@ -6,13 +6,16 @@
 //! WLS, Triggs robust losses, and Poisson Cash $C$-stat), respecting all
 //! parameter bounds and linear/nonlinear ties via [`ParamMapping`](crate::params::ParamMapping).
 
+use nalgebra::DMatrix;
+
 use crate::error::{FitError, Result};
 use crate::objective::Objective;
+use crate::prior::add_priors_normal_equations;
 use crate::report::{FitReport, TerminationReason};
 use crate::solver::{FitProblem, Solver};
 use crate::solvers::common::{
     POISSON_MODEL_FLOOR, build_report, eval_problem_cost, eval_problem_cost_and_grad,
-    is_step_converged,
+    finalize_box_constrained_report, is_step_converged,
 };
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -155,46 +158,184 @@ impl LbfgsHistory {
     }
 }
 
-fn lbfgs_cosine_grad_and_diag(
+#[allow(clippy::too_many_arguments)]
+fn lbfgs_cosine_grad_and_diag<X: Copy + Send + Sync + 'static>(
     grad: &[f64],
     vals: &[f64],
     jac: &[f64],
-    sqrt_weights: Option<&[f64]>,
-    objective: &Objective,
+    problem: &FitProblem<'_, X>,
+    compiled: &CompiledModel<X>,
+    scratch: &EvalScratch,
     cost: f64,
     diag_h_out: &mut [f64],
 ) -> f64 {
     let m = vals.len();
+    let p = grad.len();
     let r_norm = if cost > 1e-300 {
         (2.0 * cost).sqrt()
     } else {
         0.0
     };
+
+    // Precompute GLS-whitened Jacobian if Weights::Covariance is active
+    let gls_jw: Option<DMatrix<f64>> = problem.cov_cholesky.and_then(|l| {
+        let j_mat = DMatrix::from_column_slice(m, p, jac);
+        l.solve_lower_triangular(&j_mat)
+    });
+    let gls_z: Option<nalgebra::DVector<f64>> = problem.cov_cholesky.and_then(|l| {
+        let diff = nalgebra::DVector::from_iterator(
+            m,
+            problem.y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi),
+        );
+        l.solve_lower_triangular(&diff)
+    });
+
+    // Optional prior diagonal curvature
+    let prior_diag: Option<Vec<f64>> = if problem.priors.is_empty() {
+        None
+    } else {
+        let mut h_p = DMatrix::<f64>::zeros(p, p);
+        let mut g_p = nalgebra::DVector::<f64>::zeros(p);
+        if add_priors_normal_equations(
+            problem.priors,
+            compiled.mapping(),
+            scratch,
+            &mut h_p,
+            &mut g_p,
+        )
+        .is_ok()
+        {
+            Some((0..p).map(|j| h_p[(j, j)].max(0.0)).collect())
+        } else {
+            None
+        }
+    };
+
     let mut max_cos = 0.0_f64;
     for (j, &gj) in grad.iter().enumerate() {
         let col = &jac[j * m..(j + 1) * m];
-        let col_sq: f64 = match (objective, sqrt_weights) {
-            (Objective::PoissonCash | Objective::NegativeBinomial { .. } | Objective::PoissonGaussianBg { .. }, _) => col
-                .iter()
-                .zip(vals.iter())
-                .map(|(&jci, &fi)| (jci * jci) / fi.max(POISSON_MODEL_FLOOR))
-                .sum(),
-            (_, None) => col.iter().map(|&jci| jci * jci).sum(),
-            (_, Some(sw)) => col
-                .iter()
-                .zip(sw.iter())
-                .map(|(&jci, &swi)| {
-                    let wj = swi * jci;
-                    wj * wj
-                })
-                .sum(),
+        let mut col_sq: f64 = if let (Some(jw), Some(z)) = (&gls_jw, &gls_z) {
+            match &problem.objective {
+                Objective::StudentT { nu } => (0..m)
+                    .map(|i| {
+                        let z2 = z[i] * z[i];
+                        let w = (nu + 1.0) / (nu + z2);
+                        w * jw[(i, j)] * jw[(i, j)]
+                    })
+                    .sum(),
+                _ => (0..m)
+                    .map(|i| {
+                        let w = if problem.loss.is_linear() {
+                            1.0
+                        } else {
+                            problem.loss.eval_rho_and_deriv(z[i] * z[i]).1.max(0.0)
+                        };
+                        w * jw[(i, j)] * jw[(i, j)]
+                    })
+                    .sum(),
+            }
+        } else {
+            match &problem.objective {
+                Objective::LeastSquares => (0..m)
+                    .map(|i| {
+                        let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
+                        let w_loss = if problem.loss.is_linear() {
+                            1.0
+                        } else {
+                            let r = swi * (problem.y[i] - vals[i]);
+                            problem.loss.eval_rho_and_deriv(r * r).1.max(0.0)
+                        };
+                        let wj = swi * col[i];
+                        w_loss * wj * wj
+                    })
+                    .sum(),
+                Objective::PoissonCash => (0..m)
+                    .map(|i| {
+                        if let Some(sw) = problem.sqrt_weights
+                            && sw[i] <= 0.0
+                        {
+                            return 0.0;
+                        }
+                        let fi = vals[i].max(POISSON_MODEL_FLOOR);
+                        (col[i] * col[i]) / fi
+                    })
+                    .sum(),
+                Objective::NegativeBinomial { alpha } => (0..m)
+                    .map(|i| {
+                        if let Some(sw) = problem.sqrt_weights
+                            && sw[i] <= 0.0
+                        {
+                            return 0.0;
+                        }
+                        let fi = vals[i].max(POISSON_MODEL_FLOOR);
+                        (col[i] * col[i]) / (fi * alpha.mul_add(fi, 1.0))
+                    })
+                    .sum(),
+                Objective::Binomial => (0..m)
+                    .map(|i| {
+                        if let Some(sw) = problem.sqrt_weights
+                            && sw[i] <= 0.0
+                        {
+                            return 0.0;
+                        }
+                        let ni = problem.sqrt_weights.map_or(1.0, |s| s[i] * s[i]);
+                        let fi = vals[i].clamp(1e-12, 1.0 - 1e-12);
+                        ni * (col[i] * col[i]) / (fi * (1.0 - fi))
+                    })
+                    .sum(),
+                Objective::StudentT { nu } => (0..m)
+                    .map(|i| {
+                        let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
+                        let r = swi * (problem.y[i] - vals[i]);
+                        let w = (nu + 1.0) / (nu + r * r);
+                        let wj = swi * col[i];
+                        w * wj * wj
+                    })
+                    .sum(),
+                Objective::PoissonGaussianBg { bg, bg_sigma } => (0..m)
+                    .map(|i| {
+                        if let Some(sw) = problem.sqrt_weights
+                            && sw[i] <= 0.0
+                        {
+                            return 0.0;
+                        }
+                        let yi = problem.y[i];
+                        let fi = vals[i];
+                        let s2 = bg_sigma[i] * bg_sigma[i];
+                        let d = bg[i] - s2 - fi;
+                        let disc = d
+                            .mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2)))
+                            .max(0.0);
+                        let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
+                        let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
+                        let eff_var = if b_hat > 0.0 { mu + s2 } else { mu };
+                        (col[i] * col[i]) / eff_var
+                    })
+                    .sum(),
+                Objective::CensoredNormal { upper_limit } => (0..m)
+                    .map(|i| {
+                        let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
+                        if problem.sqrt_weights.is_some() && swi <= 0.0 {
+                            return 0.0;
+                        }
+                        let w = if upper_limit[i] { 0.5 } else { 1.0 };
+                        let wj = swi * col[i];
+                        w * wj * wj
+                    })
+                    .sum(),
+            }
         };
+        if let Some(ref pd) = prior_diag {
+            col_sq += pd[j];
+        }
         diag_h_out[j] = col_sq.max(0.0);
         if cost > 1e-300 {
             let col_norm = diag_h_out[j].sqrt();
             if col_norm > 1e-300 {
                 max_cos = max_cos.max(gj.abs() / (col_norm * r_norm));
             }
+        } else if gj.abs() > 0.0 {
+            max_cos = f64::INFINITY;
         }
     }
     max_cos
@@ -270,8 +411,9 @@ impl Lbfgs {
             &grad,
             &scratch.reg_vals[..m],
             &scratch.reg_jacs[..m * p],
-            problem.sqrt_weights,
-            &problem.objective,
+            problem,
+            compiled,
+            scratch,
             cost,
             &mut diag_h,
         );
@@ -343,8 +485,9 @@ impl Lbfgs {
                 &grad_next,
                 &scratch.reg_vals[..m],
                 &scratch.reg_jacs[..m * p],
-                problem.sqrt_weights,
-                &problem.objective,
+                problem,
+                compiled,
+                scratch,
                 cost_next,
                 &mut diag_h,
             );
@@ -535,8 +678,9 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for LbfgsB {
             &grad,
             &raw_scratch.reg_vals[..m],
             &raw_scratch.reg_jacs[..m * p],
-            problem.sqrt_weights,
-            &problem.objective,
+            problem,
+            &raw_compiled,
+            &raw_scratch,
             cost,
             &mut diag_h,
         );
@@ -651,8 +795,9 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for LbfgsB {
                 &grad_next,
                 &raw_scratch.reg_vals[..m],
                 &raw_scratch.reg_jacs[..m * p],
-                problem.sqrt_weights,
-                &problem.objective,
+                problem,
+                &raw_compiled,
+                &raw_scratch,
                 cost_next,
                 &mut diag_h,
             );
@@ -700,20 +845,23 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for LbfgsB {
             termination,
         )?;
 
-        // Restore original min/max bound metadata on report.params and populate exact boundary hits
-        let mut pinned = Vec::new();
-        for (j, name) in free_names.iter().enumerate() {
-            if let Ok(entry) = report.params.get_mut(name.as_str()) {
-                entry.min = lo[j];
-                entry.max = hi[j];
-            }
-            let hit_lo = lo[j].is_finite() && (x[j] - lo[j]).abs() <= 1e-12 * lo[j].abs().max(1.0);
-            let hit_hi = hi[j].is_finite() && (hi[j] - x[j]).abs() <= 1e-12 * hi[j].abs().max(1.0);
-            if hit_lo || hit_hi {
-                pinned.push(name.clone());
-            }
-        }
-        report.at_boundary = pinned;
+        drop(eval_problem_cost_and_grad(
+            &raw_scratch.reg_vals[..m],
+            &raw_scratch.reg_jacs[..m * p],
+            problem,
+            &raw_compiled,
+            &raw_scratch,
+            &mut grad,
+        ));
+        finalize_box_constrained_report(
+            &mut report,
+            &free_names,
+            &lo,
+            &hi,
+            &x,
+            &grad,
+            &raw_scratch,
+        );
 
         Ok(report)
     }
