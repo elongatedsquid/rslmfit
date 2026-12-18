@@ -14,8 +14,8 @@ use crate::objective::Objective;
 use crate::report::{FitReport, TerminationReason};
 use crate::solver::{FitProblem, Solver};
 use crate::solvers::common::{
-    assemble_poisson_fisher, build_report, cash_deviance, is_step_converged,
-    scaled_gradient_cos_norm,
+    add_priors_to_normal_eqs, assemble_poisson_fisher, build_report, cash_deviance,
+    is_step_converged, scaled_gradient_cos_norm,
 };
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -71,6 +71,12 @@ impl PoissonFisher {
         scratch: &mut EvalScratch,
         initial_phi: &[f64],
     ) -> Result<FitReport<X>> {
+        if problem.objective != Objective::PoissonCash {
+            return Err(FitError::IncompatibleObjective {
+                solver: "PoissonFisher",
+                objective: problem.objective.name(),
+            });
+        }
         let m = problem.x.len();
         let p = compiled.n_free();
         if p == 0 {
@@ -101,11 +107,26 @@ impl PoissonFisher {
         for iter in 0..self.max_iter {
             niter = iter + 1;
 
-            let (vals, jac) = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
+            let _ = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
             nfev += 1;
             njev += 1;
 
-            let cost = assemble_poisson_fisher(vals, jac, problem.y, &mut f_mat, &mut score)?;
+            let mut cost = assemble_poisson_fisher(
+                &scratch.reg_vals[..m],
+                &scratch.reg_jacs[..m * p],
+                problem.y,
+                &mut f_mat,
+                &mut score,
+            )?;
+            if !problem.priors.is_empty() {
+                cost += add_priors_to_normal_eqs(
+                    problem.priors,
+                    compiled,
+                    scratch,
+                    &mut f_mat,
+                    &mut score,
+                )?;
+            }
 
             for j in 0..p {
                 let col_norm = f_mat[(j, j)].max(0.0).sqrt();
@@ -159,7 +180,7 @@ impl PoissonFisher {
                     phi_try[j] = phi[j] + dphi[j];
                 }
 
-                let Ok(vals_try) = compiled.eval(scratch, problem.x, &phi_try) else {
+                let Ok(_) = compiled.eval(scratch, problem.x, &phi_try) else {
                     lambda *= nu;
                     nu *= 2.0;
                     continue;
@@ -167,12 +188,24 @@ impl PoissonFisher {
                 nfev += 1;
 
                 // Reject steps that produce non-positive predicted counts f_i <= 0
-                let Ok(deviance_try) = cash_deviance(vals_try, problem.y) else {
+                let Ok(deviance_try) = cash_deviance(&scratch.reg_vals[..m], problem.y) else {
                     lambda *= nu;
                     nu *= 2.0;
                     continue;
                 };
-                let cost_try = 0.5 * deviance_try;
+                let prior_try = if problem.priors.is_empty() {
+                    0.0
+                } else {
+                    let Ok(pc) =
+                        crate::prior::eval_priors_cost(problem.priors, compiled.mapping(), scratch)
+                    else {
+                        lambda *= nu;
+                        nu *= 2.0;
+                        continue;
+                    };
+                    pc
+                };
+                let cost_try = 0.5f64.mul_add(deviance_try, prior_try);
                 let actual_red = cost - cost_try;
 
                 let mut pred_red = 0.0_f64;

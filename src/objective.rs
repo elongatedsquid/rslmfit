@@ -241,7 +241,17 @@ impl Weights {
                 if cov.iter().any(|v| !v.is_finite()) {
                     return Err(FitError::NonFiniteInput("covariance"));
                 }
-                // Symmetrize slightly asymmetric input before Cholesky
+                let max_abs = cov.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
+                for i in 0..m {
+                    for j in (i + 1)..m {
+                        if (cov[(i, j)] - cov[(j, i)]).abs() > 1e-6 * max_abs {
+                            return Err(FitError::InvalidConfig(
+                                "Weights::Covariance matrix must be symmetric",
+                            ));
+                        }
+                    }
+                }
+                // Symmetrize floating-point rounding asymmetry before Cholesky
                 let sym = (cov + cov.transpose()) * 0.5;
                 let chol = sym.cholesky().ok_or(FitError::InvalidConfig(
                     "Weights::Covariance matrix must be symmetric positive definite",

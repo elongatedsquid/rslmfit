@@ -142,7 +142,8 @@ impl TrustRegionLm {
         let mut scaled_grad = DVector::<f64>::zeros(p);
         let mut rhs_a = DVector::<f64>::zeros(p);
 
-        // Direct QR augmented-Jacobian workspace (avoids squaring condition number)
+        // Direct QR augmented-Jacobian workspace (avoids squaring condition number).
+        // Only valid when all priors are quadratic (Gaussian / SmoothnessL2).
         let quad_priors = priors_are_quadratic(problem.priors);
         let n_prior_rows = if quad_priors {
             prior_row_count(problem.priors)
@@ -150,15 +151,19 @@ impl TrustRegionLm {
             0
         };
         let n_rows = m + n_prior_rows;
-        let use_qr = (self.qr_step && !self.large_residual && quad_priors)
+        let use_qr = quad_priors
+            && ((self.qr_step && !self.large_residual)
+                || problem.cov_cholesky.is_some()
+                || !matches!(problem.objective, Objective::LeastSquares));
+        let needs_jw = use_qr
             || problem.cov_cholesky.is_some()
             || !matches!(problem.objective, Objective::LeastSquares);
-        let mut jw_mat = if use_qr {
+        let mut jw_mat = if needs_jw {
             DMatrix::<f64>::zeros(n_rows, p)
         } else {
             DMatrix::<f64>::zeros(0, 0)
         };
-        let mut rw_vec = if use_qr {
+        let mut rw_vec = if needs_jw {
             DVector::<f64>::zeros(n_rows)
         } else {
             DVector::<f64>::zeros(0)
@@ -222,15 +227,41 @@ impl TrustRegionLm {
                 }
                 (c, max_cos)
             } else {
-                let mut c = assemble_normal_equations(
-                    vals,
-                    jac,
-                    problem.y,
-                    problem.sqrt_weights,
-                    problem.loss,
-                    &mut h_mat,
-                    &mut grad,
-                );
+                let mut c = if problem.cov_cholesky.is_some()
+                    || !matches!(problem.objective, Objective::LeastSquares)
+                {
+                    let no_prior_problem = FitProblem {
+                        priors: &[],
+                        ..problem.clone()
+                    };
+                    let c_data = assemble_problem_weighted_system(
+                        vals,
+                        jac,
+                        &no_prior_problem,
+                        compiled,
+                        scratch,
+                        &mut jw_mat,
+                        &mut rw_vec,
+                    )?;
+                    h_mat = jw_mat.transpose() * &jw_mat;
+                    grad = jw_mat.transpose() * &rw_vec;
+                    c_data
+                } else {
+                    assemble_normal_equations(
+                        vals,
+                        jac,
+                        problem.y,
+                        problem.sqrt_weights,
+                        problem.loss,
+                        &mut h_mat,
+                        &mut grad,
+                    )
+                };
+                let data_grad = if self.large_residual {
+                    Some(grad.clone())
+                } else {
+                    None
+                };
                 if !problem.priors.is_empty() {
                     c += add_priors_to_normal_eqs(
                         problem.priors,
@@ -247,7 +278,7 @@ impl TrustRegionLm {
                             p,
                             (0..p).map(|j| phi[j] - p_prev[j]),
                         );
-                        // y_sharp = (J_k - J_{k-1})^T W r_k = -grad_k - (-J_{k-1}^T W r_k)
+                        // y_sharp = (J_k - J_{k-1})^T W r_k = J_{k-1}^T W r_k - data_grad_k
                         let mut j_prev_tr = DVector::<f64>::zeros(p);
                         for i in 0..m {
                             let swi = problem.sqrt_weights.map_or(1.0, |sw| sw[i]);
@@ -259,8 +290,7 @@ impl TrustRegionLm {
                                     prev_jac[c_idx * m + i].mul_add(wr, j_prev_tr[c_idx]);
                             }
                         }
-                        // Note: grad = J^T W (y - f) = -nabla E; curvature of E = 0.5||y-f||^2 is H - sum r_i Hess(f_i)
-                        let y_sharp = &j_prev_tr - &grad;
+                        let y_sharp = &j_prev_tr - data_grad.as_ref().unwrap_or(&grad);
                         let y_full = &prev_grad - &grad; // nabla E_k - nabla E_{k-1}
                         let s_dot_y_sharp = s_vec.dot(&y_sharp);
                         let s_dot_s_s = s_vec.dot(&(&s_curv * &s_vec));
@@ -426,7 +456,11 @@ impl TrustRegionLm {
 
                     let mut a_s_opt = None;
                     if self.geodesic_acceleration
+                        && !self.large_residual
+                        && problem.objective == Objective::LeastSquares
                         && problem.loss.is_linear()
+                        && problem.cov_cholesky.is_none()
+                        && problem.priors.is_empty()
                         && let Ok(Some(_)) =
                             compiled.eval_directional_d2(scratch, problem.x, &phi, v_s.as_slice())
                     {

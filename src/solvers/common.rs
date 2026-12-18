@@ -925,7 +925,12 @@ pub fn assemble_poisson_fisher(
 #[inline]
 pub fn scaled_gradient_cos_norm(grad: &[f64], h_mat: &DMatrix<f64>, cost: f64) -> f64 {
     if cost <= 1e-300 {
-        return 0.0;
+        let mut max_g = 0.0_f64;
+        for (j, &gj) in grad.iter().enumerate() {
+            let col_norm = h_mat[(j, j)].max(0.0).sqrt().max(1.0);
+            max_g = max_g.max(gj.abs() / col_norm);
+        }
+        return max_g;
     }
     let r_norm = (2.0 * cost).sqrt();
     let mut max_cos = 0.0_f64;
@@ -1108,45 +1113,100 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
         None
     };
 
-    // Direct column-equilibrated thin SVD on J_w (avoids squaring condition number):
-    // J_hat = J_w * D^-1 = U * S * V^T => (J_w^T J_w)^+ = D^-1 * V * S^-2 * V^T * D^-1
-    let mut d_inv = vec![1.0_f64; p];
-    let n_rows = jw_mat.nrows();
-    for j in 0..p {
-        let col_norm = jw_mat.column(j).norm();
-        if col_norm > 1e-30 {
-            d_inv[j] = 1.0 / col_norm;
-            for i in 0..n_rows {
-                jw_mat[(i, j)] *= d_inv[j];
+    // Compute equilibrated covariance in latent space:
+    // - Quadratic-only priors: direct thin SVD on J_w (avoids squaring condition number).
+    // - Custom priors present: form H = J_data^T J_data + H_priors (includes ALL priors!)
+    //   and compute equilibrated symmetric eigendecomposition pseudoinverse.
+    let (condition_number, mut cov_phi) = if quad_priors {
+        let mut d_inv = vec![1.0_f64; p];
+        let n_rows = jw_mat.nrows();
+        for j in 0..p {
+            let col_norm = jw_mat.column(j).norm();
+            if col_norm > 1e-30 {
+                d_inv[j] = 1.0 / col_norm;
+                for i in 0..n_rows {
+                    jw_mat[(i, j)] *= d_inv[j];
+                }
             }
         }
-    }
-    let svd = jw_mat.svd(false, true);
-    let s = &svd.singular_values;
-    let s_max = s.iter().copied().fold(0.0_f64, f64::max);
-    let s_min = s.iter().copied().fold(f64::INFINITY, f64::min);
-    let condition_number = if s_min > 0.0 {
-        s_max / s_min
-    } else {
-        f64::INFINITY
-    };
+        let svd = jw_mat.svd(false, true);
+        let s = &svd.singular_values;
+        let s_max = s.iter().copied().fold(0.0_f64, f64::max);
+        let s_min = s.iter().copied().fold(f64::INFINITY, f64::min);
+        let cond = if s_min > 0.0 {
+            s_max / s_min
+        } else {
+            f64::INFINITY
+        };
 
-    let mut cov_phi = if let Some(vt) = &svd.v_t {
-        let tol = s_max * 1e-13;
-        let s_inv2 = DVector::from_iterator(
-            s.len(),
-            s.iter()
-                .map(|&sv| if sv > tol { 1.0 / (sv * sv) } else { 0.0 }),
+        let c_phi = if let Some(vt) = &svd.v_t {
+            let tol = s_max * 1e-13;
+            let s_inv2 = DVector::from_iterator(
+                s.len(),
+                s.iter()
+                    .map(|&sv| if sv > tol { 1.0 / (sv * sv) } else { 0.0 }),
+            );
+            let mut c_mat = vt.transpose() * DMatrix::from_diagonal(&s_inv2) * vt;
+            for r in 0..p {
+                for c in 0..p {
+                    c_mat[(r, c)] *= d_inv[r] * d_inv[c];
+                }
+            }
+            c_mat
+        } else {
+            return Err(FitError::SingularCovariance);
+        };
+        (cond, c_phi)
+    } else {
+        let mut h_full = jw_mat.transpose() * &jw_mat;
+        let mut dummy_rhs = DVector::<f64>::zeros(p);
+        let _ = add_priors_to_normal_eqs(
+            problem.priors,
+            compiled,
+            scratch,
+            &mut h_full,
+            &mut dummy_rhs,
+        )?;
+        let mut d_inv = vec![1.0_f64; p];
+        for j in 0..p {
+            let dj = h_full[(j, j)].max(0.0).sqrt();
+            if dj > 1e-30 {
+                d_inv[j] = 1.0 / dj;
+            }
+        }
+        let mut h_scaled = h_full;
+        for r in 0..p {
+            for c in 0..p {
+                h_scaled[(r, c)] *= d_inv[r] * d_inv[c];
+            }
+        }
+        let eig = h_scaled.symmetric_eigen();
+        let ev_max = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+        let ev_min = eig
+            .eigenvalues
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let cond = if ev_min > 0.0 {
+            (ev_max / ev_min).sqrt()
+        } else {
+            f64::INFINITY
+        };
+        let tol = ev_max * 1e-13;
+        let inv_ev = DVector::from_iterator(
+            p,
+            eig.eigenvalues
+                .iter()
+                .map(|&ev| if ev > tol { 1.0 / ev } else { 0.0 }),
         );
-        let mut c_mat = vt.transpose() * DMatrix::from_diagonal(&s_inv2) * vt;
+        let mut c_mat =
+            &eig.eigenvectors * DMatrix::from_diagonal(&inv_ev) * eig.eigenvectors.transpose();
         for r in 0..p {
             for c in 0..p {
                 c_mat[(r, c)] *= d_inv[r] * d_inv[c];
             }
         }
-        c_mat
-    } else {
-        return Err(FitError::SingularCovariance);
+        (cond, c_mat)
     };
 
     // For non-LeastSquares likelihood objectives, inverse Fisher information is already properly scaled.

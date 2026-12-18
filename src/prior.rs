@@ -153,7 +153,7 @@ impl Prior {
     }
 
     /// Validate numerical parameters and parameter names against `mapping`.
-    pub(crate) fn validate(&self, mapping: &ParamMapping) -> Result<()> {
+    pub fn validate(&self, mapping: &ParamMapping) -> Result<()> {
         match self {
             Self::Gaussian { param, mean, sigma } => {
                 if !mean.is_finite() || !sigma.is_finite() {
@@ -246,15 +246,23 @@ pub(crate) fn eval_priors_cost(
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let mut sum_sq = 0.0_f64;
-                if *order == 1 {
-                    for w in idxs.windows(2) {
-                        let d = theta[w[1]] - theta[w[0]];
-                        sum_sq = d.mul_add(d, sum_sq);
+                match *order {
+                    1 => {
+                        for w in idxs.windows(2) {
+                            let d = theta[w[1]] - theta[w[0]];
+                            sum_sq = d.mul_add(d, sum_sq);
+                        }
                     }
-                } else {
-                    for w in idxs.windows(3) {
-                        let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
-                        sum_sq = d.mul_add(d, sum_sq);
+                    2 => {
+                        for w in idxs.windows(3) {
+                            let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                            sum_sq = d.mul_add(d, sum_sq);
+                        }
+                    }
+                    _ => {
+                        return Err(FitError::InvalidConfig(
+                            "Prior::SmoothnessL2 order must be 1 or 2",
+                        ));
                     }
                 }
                 total = (0.5 * lambda).mul_add(sum_sq, total);
@@ -274,6 +282,9 @@ pub(crate) fn eval_priors_cost(
                 total += u;
             }
         }
+    }
+    if !total.is_finite() {
+        return Err(FitError::NonFiniteEvaluation);
     }
     Ok(total)
 }
@@ -326,28 +337,36 @@ pub(crate) fn add_priors_cost_and_grad(
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let mut sum_sq = 0.0_f64;
-                if *order == 1 {
-                    for w in idxs.windows(2) {
-                        let d = theta[w[1]] - theta[w[0]];
-                        sum_sq = d.mul_add(d, sum_sq);
-                        let ld = lambda * d;
-                        for (f, g) in grad_out.iter_mut().enumerate() {
-                            let dm = m_jac[f * n_total + w[1]] - m_jac[f * n_total + w[0]];
-                            *g = ld.mul_add(dm, *g);
+                match *order {
+                    1 => {
+                        for w in idxs.windows(2) {
+                            let d = theta[w[1]] - theta[w[0]];
+                            sum_sq = d.mul_add(d, sum_sq);
+                            let ld = lambda * d;
+                            for (f, g) in grad_out.iter_mut().enumerate() {
+                                let dm = m_jac[f * n_total + w[1]] - m_jac[f * n_total + w[0]];
+                                *g = ld.mul_add(dm, *g);
+                            }
                         }
                     }
-                } else {
-                    for w in idxs.windows(3) {
-                        let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
-                        sum_sq = d.mul_add(d, sum_sq);
-                        let ld = lambda * d;
-                        for (f, g) in grad_out.iter_mut().enumerate() {
-                            let dm = (-2.0_f64).mul_add(
-                                m_jac[f * n_total + w[1]],
-                                m_jac[f * n_total + w[2]] + m_jac[f * n_total + w[0]],
-                            );
-                            *g = ld.mul_add(dm, *g);
+                    2 => {
+                        for w in idxs.windows(3) {
+                            let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                            sum_sq = d.mul_add(d, sum_sq);
+                            let ld = lambda * d;
+                            for (f, g) in grad_out.iter_mut().enumerate() {
+                                let dm = (-2.0_f64).mul_add(
+                                    m_jac[f * n_total + w[1]],
+                                    m_jac[f * n_total + w[2]] + m_jac[f * n_total + w[0]],
+                                );
+                                *g = ld.mul_add(dm, *g);
+                            }
                         }
+                    }
+                    _ => {
+                        return Err(FitError::InvalidConfig(
+                            "Prior::SmoothnessL2 order must be 1 or 2",
+                        ));
                     }
                 }
                 total = (0.5 * lambda).mul_add(sum_sq, total);
@@ -441,48 +460,56 @@ pub(crate) fn add_priors_normal_equations(
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let mut row_j = vec![0.0_f64; p];
-                if *order == 1 {
-                    for w in idxs.windows(2) {
-                        let r = -sqrt_l * (theta[w[1]] - theta[w[0]]);
-                        total = 0.5f64.mul_add(r * r, total);
-                        for (c, slot) in row_j.iter_mut().enumerate() {
-                            *slot =
-                                sqrt_l * (m_jac[c * n_total + w[1]] - m_jac[c * n_total + w[0]]);
-                        }
-                        for c in 0..p {
-                            rhs[c] = row_j[c].mul_add(r, rhs[c]);
-                            for k in c..p {
-                                let v = row_j[c].mul_add(row_j[k], h_mat[(c, k)]);
-                                h_mat[(c, k)] = v;
-                                h_mat[(k, c)] = v;
+                match *order {
+                    1 => {
+                        for w in idxs.windows(2) {
+                            let r = -sqrt_l * (theta[w[1]] - theta[w[0]]);
+                            total = 0.5f64.mul_add(r * r, total);
+                            for (c, slot) in row_j.iter_mut().enumerate() {
+                                *slot = sqrt_l
+                                    * (m_jac[c * n_total + w[1]] - m_jac[c * n_total + w[0]]);
+                            }
+                            for c in 0..p {
+                                rhs[c] = row_j[c].mul_add(r, rhs[c]);
+                                for k in c..p {
+                                    let v = row_j[c].mul_add(row_j[k], h_mat[(c, k)]);
+                                    h_mat[(c, k)] = v;
+                                    h_mat[(k, c)] = v;
+                                }
                             }
                         }
                     }
-                } else {
-                    for w in idxs.windows(3) {
-                        let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
-                        let r = -sqrt_l * d;
-                        total = 0.5f64.mul_add(r * r, total);
-                        for (c, slot) in row_j.iter_mut().enumerate() {
-                            *slot = sqrt_l
-                                * (-2.0_f64).mul_add(
-                                    m_jac[c * n_total + w[1]],
-                                    m_jac[c * n_total + w[2]] + m_jac[c * n_total + w[0]],
-                                );
-                        }
-                        for c in 0..p {
-                            rhs[c] = row_j[c].mul_add(r, rhs[c]);
-                            for k in c..p {
-                                let v = row_j[c].mul_add(row_j[k], h_mat[(c, k)]);
-                                h_mat[(c, k)] = v;
-                                h_mat[(k, c)] = v;
+                    2 => {
+                        for w in idxs.windows(3) {
+                            let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                            let r = -sqrt_l * d;
+                            total = 0.5f64.mul_add(r * r, total);
+                            for (c, slot) in row_j.iter_mut().enumerate() {
+                                *slot = sqrt_l
+                                    * (-2.0_f64).mul_add(
+                                        m_jac[c * n_total + w[1]],
+                                        m_jac[c * n_total + w[2]] + m_jac[c * n_total + w[0]],
+                                    );
+                            }
+                            for c in 0..p {
+                                rhs[c] = row_j[c].mul_add(r, rhs[c]);
+                                for k in c..p {
+                                    let v = row_j[c].mul_add(row_j[k], h_mat[(c, k)]);
+                                    h_mat[(c, k)] = v;
+                                    h_mat[(k, c)] = v;
+                                }
                             }
                         }
+                    }
+                    _ => {
+                        return Err(FitError::InvalidConfig(
+                            "Prior::SmoothnessL2 order must be 1 or 2",
+                        ));
                     }
                 }
             }
             Prior::Custom(nl) => {
-                // Exact gradient + diagonal Jet2 curvature (PSD-clamped)
+                // Exact gradient + full p x p Jet2-polarized Hessian (PSD-projected)
                 let idxs: Vec<usize> = nl
                     .inputs
                     .iter()
@@ -494,6 +521,9 @@ pub(crate) fn add_priors_normal_equations(
                     .collect::<Result<Vec<_>>>()?;
                 let mut j_in = vec![Jet2::constant(0.0); idxs.len()];
                 let mut u_val = 0.0_f64;
+                let mut diag_d2 = vec![0.0_f64; p];
+                let mut h_prior = DMatrix::<f64>::zeros(p, p);
+
                 for c in 0..p {
                     let col_off = c * n_total;
                     for (slot, &ti) in idxs.iter().enumerate() {
@@ -507,10 +537,44 @@ pub(crate) fn add_priors_normal_equations(
                         u_val = res.val;
                     }
                     rhs[c] -= res.d1;
-                    if res.d2.is_finite() && res.d2 > 0.0 {
-                        h_mat[(c, c)] += res.d2;
+                    let d2 = if res.d2.is_finite() { res.d2 } else { 0.0 };
+                    diag_d2[c] = d2;
+                    h_prior[(c, c)] = d2;
+                }
+                for c in 0..p {
+                    let off_c = c * n_total;
+                    for k in (c + 1)..p {
+                        let off_k = k * n_total;
+                        let mut any_both = false;
+                        for (slot, &ti) in idxs.iter().enumerate() {
+                            let dc = m_jac[off_c + ti];
+                            let dk = m_jac[off_k + ti];
+                            if dc != 0.0 || dk != 0.0 {
+                                any_both = true;
+                            }
+                            j_in[slot] = Jet2::new(theta[ti], dc + dk, 0.0);
+                        }
+                        if !any_both {
+                            continue;
+                        }
+                        let res = nl.kernel.eval_jet2(&j_in);
+                        if res.d2.is_finite() {
+                            let h_ck = 0.5 * (res.d2 - diag_d2[c] - diag_d2[k]);
+                            h_prior[(c, k)] = h_ck;
+                            h_prior[(k, c)] = h_ck;
+                        }
                     }
                 }
+                // Project symmetric custom prior Hessian onto PSD cone so Gauss-Newton stays descent
+                let eig = h_prior.symmetric_eigen();
+                let pos_ev = DVector::from_iterator(
+                    p,
+                    eig.eigenvalues.iter().map(|&ev| ev.max(0.0)),
+                );
+                let h_psd = &eig.eigenvectors
+                    * DMatrix::from_diagonal(&pos_ev)
+                    * eig.eigenvectors.transpose();
+                *h_mat += h_psd;
                 total += u_val;
             }
         }
@@ -586,31 +650,39 @@ pub(crate) fn append_quadratic_prior_rows(
                             .ok_or_else(|| FitError::UnknownParameter(n.clone()))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                if *order == 1 {
-                    for w in idxs.windows(2) {
-                        let r = -sqrt_l * (theta[w[1]] - theta[w[0]]);
-                        rw_vec[row] = r;
-                        for c in 0..p {
-                            jw_mat[(row, c)] =
-                                sqrt_l * (m_jac[c * n_total + w[1]] - m_jac[c * n_total + w[0]]);
+                match *order {
+                    1 => {
+                        for w in idxs.windows(2) {
+                            let r = -sqrt_l * (theta[w[1]] - theta[w[0]]);
+                            rw_vec[row] = r;
+                            for c in 0..p {
+                                jw_mat[(row, c)] = sqrt_l
+                                    * (m_jac[c * n_total + w[1]] - m_jac[c * n_total + w[0]]);
+                            }
+                            total = 0.5f64.mul_add(r * r, total);
+                            row += 1;
                         }
-                        total = 0.5f64.mul_add(r * r, total);
-                        row += 1;
                     }
-                } else {
-                    for w in idxs.windows(3) {
-                        let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
-                        let r = -sqrt_l * d;
-                        rw_vec[row] = r;
-                        for c in 0..p {
-                            jw_mat[(row, c)] = sqrt_l
-                                * (-2.0_f64).mul_add(
-                                    m_jac[c * n_total + w[1]],
-                                    m_jac[c * n_total + w[2]] + m_jac[c * n_total + w[0]],
-                                );
+                    2 => {
+                        for w in idxs.windows(3) {
+                            let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                            let r = -sqrt_l * d;
+                            rw_vec[row] = r;
+                            for c in 0..p {
+                                jw_mat[(row, c)] = sqrt_l
+                                    * (-2.0_f64).mul_add(
+                                        m_jac[c * n_total + w[1]],
+                                        m_jac[c * n_total + w[2]] + m_jac[c * n_total + w[0]],
+                                    );
+                            }
+                            total = 0.5f64.mul_add(r * r, total);
+                            row += 1;
                         }
-                        total = 0.5f64.mul_add(r * r, total);
-                        row += 1;
+                    }
+                    _ => {
+                        return Err(FitError::InvalidConfig(
+                            "Prior::SmoothnessL2 order must be 1 or 2",
+                        ));
                     }
                 }
             }

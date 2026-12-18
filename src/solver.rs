@@ -133,7 +133,22 @@ impl<'a, X: Copy + Send + Sync + 'static> FitBuilder<'a, X> {
             return Err(FitError::NonFiniteInput("y"));
         }
         self.loss.validate()?;
+        if !self.loss.is_linear() && self.objective != Objective::LeastSquares {
+            return Err(FitError::InvalidConfig(
+                "non-linear robust Loss is only supported with Objective::LeastSquares",
+            ));
+        }
         self.objective.validate(self.y.len())?;
+        if matches!(self.weights, Weights::Covariance(_))
+            && !matches!(
+                self.objective,
+                Objective::LeastSquares | Objective::StudentT { .. }
+            )
+        {
+            return Err(FitError::InvalidConfig(
+                "Weights::Covariance is only supported with Objective::LeastSquares or Objective::StudentT",
+            ));
+        }
 
         let compiled = self.model.compile(self.params)?;
         for prior in &self.priors {
@@ -143,14 +158,19 @@ impl<'a, X: Copy + Send + Sync + 'static> FitBuilder<'a, X> {
         if n_free == 0 {
             return Err(FitError::NoFreeParameters);
         }
-        if self.y.len() < n_free {
+
+        let resolved_w = self.weights.resolve_whitening(self.y)?;
+        let n_active = match &resolved_w {
+            ResolvedWeights::Diag(sw) => sw.iter().filter(|&&s| s > 0.0).count(),
+            _ => self.y.len(),
+        };
+        let n_prior_rows = crate::prior::count_quadratic_prior_rows(&self.priors);
+        if n_active + n_prior_rows < n_free {
             return Err(FitError::NotEnoughData {
-                data_points: self.y.len(),
+                data_points: n_active,
                 free_params: n_free,
             });
         }
-
-        let resolved_w = self.weights.resolve_whitening(self.y)?;
         let (sqrt_weights, cov_cholesky) = match &resolved_w {
             ResolvedWeights::Unweighted => (None, None),
             ResolvedWeights::Diag(sw) => (Some(sw.as_slice()), None),

@@ -4,12 +4,15 @@
 
 use std::sync::Arc;
 
+use nalgebra::{DMatrix, DVector};
+
 use crate::autodiff::{Dual, Jet2};
 use crate::error::{FitError, Result};
 use crate::params::{NonlinearTie, ParamKey, ScalarTieKernel};
 use crate::prior::Prior;
-use crate::report::FitReport;
+use crate::report::{DerivedValue, FitReport, TerminationReason};
 use crate::solver::{FitProblem, Solver};
+use crate::solvers::common::build_report;
 use crate::tape::{CompiledModel, EvalScratch};
 
 /// General differentiable parameter constraint.
@@ -136,9 +139,9 @@ impl ScalarTieKernel for AlPenaltyKernel {
         } else {
             let shifted = self.rho.mul_add(c, self.mult);
             if shifted > 0.0 {
-                self.mult.mul_add(-self.mult, shifted * shifted) / (2.0 * self.rho)
+                0.5 * (shifted * shifted) / self.rho
             } else {
-                -(self.mult * self.mult) / (2.0 * self.rho)
+                0.0
             }
         }
     }
@@ -149,12 +152,10 @@ impl ScalarTieKernel for AlPenaltyKernel {
             Dual::constant(self.mult) * c + Dual::constant(0.5 * self.rho) * c * c
         } else {
             let shifted = Dual::constant(self.mult) + Dual::constant(self.rho) * c;
-            let inv_2rho = Dual::constant(1.0 / (2.0 * self.rho));
-            let m2 = Dual::constant(self.mult * self.mult);
             if shifted.re > 0.0 {
-                (shifted * shifted - m2) * inv_2rho
+                Dual::constant(0.5 / self.rho) * shifted * shifted
             } else {
-                -m2 * inv_2rho
+                Dual::constant(0.0)
             }
         }
     }
@@ -165,12 +166,10 @@ impl ScalarTieKernel for AlPenaltyKernel {
             Jet2::constant(self.mult) * c + Jet2::constant(0.5 * self.rho) * c * c
         } else {
             let shifted = Jet2::constant(self.mult) + Jet2::constant(self.rho) * c;
-            let inv_2rho = Jet2::constant(1.0 / (2.0 * self.rho));
-            let m2 = Jet2::constant(self.mult * self.mult);
             if shifted.val > 0.0 {
-                (shifted * shifted - m2) * inv_2rho
+                Jet2::constant(0.5 / self.rho) * shifted * shifted
             } else {
-                -m2 * inv_2rho
+                Jet2::constant(0.0)
             }
         }
     }
@@ -237,6 +236,20 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
         if self.constraints.is_empty() {
             return self.inner.solve(compiled, problem, scratch);
         }
+        if self.max_outer_iter == 0
+            || !self.initial_rho.is_finite()
+            || self.initial_rho <= 0.0
+            || !self.rho_scale.is_finite()
+            || self.rho_scale <= 1.0
+            || !self.max_rho.is_finite()
+            || self.max_rho < self.initial_rho
+            || !self.tol.is_finite()
+            || self.tol < 0.0
+        {
+            return Err(FitError::InvalidConfig(
+                "AugmentedLagrangian requires max_outer_iter > 0, initial_rho > 0, rho_scale > 1, max_rho >= initial_rho, tol >= 0",
+            ));
+        }
         // Validate all constraint parameter references
         for c in &self.constraints {
             for name in &c.inner().inputs {
@@ -250,11 +263,14 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
         let mut rho = self.initial_rho.max(1e-6);
         let mut current_compiled = compiled.clone();
         let mut prev_viol = f64::INFINITY;
+        let mut last_max_viol = f64::INFINITY;
+        let mut last_cv = vec![0.0_f64; self.constraints.len()];
         let mut total_niter = 0_usize;
         let mut total_nfev = 0_usize;
         let mut total_njev = 0_usize;
 
         let mut last_report: Option<FitReport<X>> = None;
+        let mut final_phi = compiled.initial_phi().to_vec();
 
         for _outer in 0..self.max_outer_iter {
             let mut priors = problem.priors.to_vec();
@@ -289,6 +305,10 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
                     vals.push(rep.value(name.as_str())?);
                 }
                 let cv = nl.kernel.eval_f64(&vals);
+                if !cv.is_finite() {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                last_cv[idx] = cv;
                 match c {
                     Constraint::Eq(_) => {
                         max_viol = max_viol.max(cv.abs());
@@ -300,6 +320,7 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
                     }
                 }
             }
+            last_max_viol = max_viol;
 
             // Warm-start next outer iteration from current solution
             let mut next_phi = Vec::with_capacity(compiled.n_free());
@@ -313,6 +334,7 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
                 }
             }
             if next_phi.len() == compiled.n_free() {
+                final_phi.clone_from(&next_phi);
                 current_compiled = compiled.with_initial_phi(&next_phi)?;
             }
 
@@ -326,10 +348,160 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
             prev_viol = max_viol;
         }
 
-        let mut final_rep = last_report.ok_or(FitError::NonFiniteEvaluation)?;
-        final_rep.niter = total_niter;
-        final_rep.nfev = total_nfev;
-        final_rep.njev = total_njev;
+        let inner_rep = last_report.ok_or(FitError::NonFiniteEvaluation)?;
+        let term = if last_max_viol <= self.tol {
+            inner_rep.termination
+        } else {
+            TerminationReason::MaxIterations
+        };
+
+        // Rebuild report against the original `problem` (without artificial AL penalty terms).
+        let mut final_rep = build_report(
+            compiled,
+            problem,
+            scratch,
+            final_phi,
+            total_niter,
+            total_nfev,
+            total_njev,
+            term,
+        )?;
+
+        // Project covariance onto the tangent nullspace of active constraints:
+        // Sigma_con = Sigma - Sigma * A^T * (A * Sigma * A^T)^+ * A * Sigma
+        let p = compiled.n_free();
+        let n_total = compiled.n_total_params();
+        let mut active_rows: Vec<Vec<f64>> = Vec::new();
+        for (idx, c) in self.constraints.iter().enumerate() {
+            let is_active = match c {
+                Constraint::Eq(_) => true,
+                Constraint::Leq(_) => mults[idx] > 0.0 || last_cv[idx] >= -1e-6,
+            };
+            if !is_active {
+                continue;
+            }
+            let nl = c.inner();
+            let idxs: Vec<usize> = nl
+                .inputs
+                .iter()
+                .map(|n| {
+                    compiled
+                        .mapping()
+                        .index_of(n)
+                        .ok_or_else(|| FitError::UnknownParameter(n.clone()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut d_in = vec![Dual::constant(0.0); idxs.len()];
+            let mut row = vec![0.0_f64; p];
+            for (f, slot_f) in row.iter_mut().enumerate().take(p) {
+                let col_off = f * n_total;
+                for (slot, &ti) in idxs.iter().enumerate() {
+                    d_in[slot] = Dual::new(scratch.theta[ti], scratch.m_jac[col_off + ti]);
+                }
+                let res = nl.kernel.eval_dual(&d_in);
+                if res.eps.is_finite() {
+                    *slot_f = res.eps;
+                }
+            }
+            if row.iter().any(|&v| v.abs() > 0.0) {
+                active_rows.push(row);
+            }
+        }
+
+        if !active_rows.is_empty() && p > 0 {
+            let q = active_rows.len();
+            let mut a_mat = DMatrix::<f64>::zeros(q, p);
+            for (r, row) in active_rows.iter().enumerate() {
+                for (c_idx, &v) in row.iter().enumerate() {
+                    a_mat[(r, c_idx)] = v;
+                }
+            }
+            let s_a = &final_rep.cov_phi * a_mat.transpose();
+            let asa = &a_mat * &s_a;
+            let eig = asa.symmetric_eigen();
+            let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+            let tol = max_ev * 1e-13;
+            let inv_ev = DVector::from_iterator(
+                q,
+                eig.eigenvalues
+                    .iter()
+                    .map(|&ev| if ev > tol { 1.0 / ev } else { 0.0 }),
+            );
+            let asa_inv =
+                &eig.eigenvectors * DMatrix::from_diagonal(&inv_ev) * eig.eigenvectors.transpose();
+            let mut cov_con = &final_rep.cov_phi - &s_a * asa_inv * s_a.transpose();
+            // Symmetrize
+            for r in 0..p {
+                for c_idx in 0..r {
+                    let avg = 0.5 * (cov_con[(r, c_idx)] + cov_con[(c_idx, r)]);
+                    cov_con[(r, c_idx)] = avg;
+                    cov_con[(c_idx, r)] = avg;
+                }
+            }
+            final_rep.cov_phi = cov_con;
+
+            let mut m_mat = DMatrix::<f64>::zeros(n_total, p);
+            for c_idx in 0..p {
+                for r in 0..n_total {
+                    m_mat[(r, c_idx)] = scratch.m_jac[c_idx * n_total + r];
+                }
+            }
+            final_rep.covariance = &m_mat * &final_rep.cov_phi * m_mat.transpose();
+            for i in 0..n_total {
+                let si = final_rep.covariance[(i, i)].max(0.0).sqrt();
+                final_rep
+                    .uncertainties
+                    .insert(final_rep.param_names[i].clone(), si);
+                for j in 0..n_total {
+                    let sj = final_rep.covariance[(j, j)].max(0.0).sqrt();
+                    final_rep.correlation[(i, j)] = if si > 0.0 && sj > 0.0 {
+                        (final_rep.covariance[(i, j)] / (si * sj)).clamp(-1.0, 1.0)
+                    } else if i == j {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            // Recompute leaf derived standard errors against constrained covariance
+            let mut local_vals = Vec::new();
+            let mut local_grad = Vec::new();
+            for leaf in &compiled.leaves {
+                let specs = leaf.component.derived_specs();
+                if specs.is_empty() {
+                    continue;
+                }
+                let k = leaf.param_indices.len();
+                local_vals.resize(k, 0.0);
+                local_grad.resize(k, 0.0);
+                for (slot, &pi) in leaf.param_indices.iter().enumerate() {
+                    local_vals[slot] = scratch.theta[pi];
+                }
+                let prefix = leaf.component.prefix();
+                for dspec in specs {
+                    let val = (dspec.eval)(&local_vals);
+                    local_grad.fill(0.0);
+                    (dspec.grad)(&local_vals, &mut local_grad);
+                    let mut var_g = 0.0_f64;
+                    for a in 0..k {
+                        let pa = leaf.param_indices[a];
+                        for b in 0..k {
+                            let pb = leaf.param_indices[b];
+                            var_g = (local_grad[a] * local_grad[b])
+                                .mul_add(final_rep.covariance[(pa, pb)], var_g);
+                        }
+                    }
+                    final_rep.derived.insert(
+                        format!("{prefix}{}", dspec.name),
+                        DerivedValue {
+                            value: val,
+                            stderr: var_g.max(0.0).sqrt(),
+                        },
+                    );
+                }
+            }
+        }
+
         Ok(final_rep)
     }
 }

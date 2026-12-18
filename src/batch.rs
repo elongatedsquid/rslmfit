@@ -40,6 +40,46 @@ impl Default for BatchConfig {
     }
 }
 
+fn validate_batch_item<X: Copy + Send + Sync + 'static>(
+    compiled: &CompiledModel<X>,
+    x_len: usize,
+    y: &[f64],
+    weights: &Weights,
+    config: &BatchConfig,
+) -> Result<()> {
+    if x_len != y.len() {
+        return Err(FitError::LengthMismatch {
+            field: "y",
+            expected: x_len,
+            got: y.len(),
+        });
+    }
+    if y.iter().any(|v| !v.is_finite()) {
+        return Err(FitError::NonFiniteInput("y"));
+    }
+    config.loss.validate()?;
+    if !config.loss.is_linear() && config.objective != Objective::LeastSquares {
+        return Err(FitError::InvalidConfig(
+            "non-linear robust Loss is only supported with Objective::LeastSquares",
+        ));
+    }
+    config.objective.validate(y.len())?;
+    if matches!(weights, Weights::Covariance(_))
+        && !matches!(
+            config.objective,
+            Objective::LeastSquares | Objective::StudentT { .. }
+        )
+    {
+        return Err(FitError::InvalidConfig(
+            "Weights::Covariance is only supported with Objective::LeastSquares or Objective::StudentT",
+        ));
+    }
+    for prior in &config.priors {
+        prior.validate(compiled.mapping())?;
+    }
+    Ok(())
+}
+
 impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
     /// Fit this compiled model to a slice of independent datasets `(y_k, weights_k)`
     /// sharing the same domain `x`.
@@ -76,18 +116,7 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
         config: &BatchConfig,
     ) -> Vec<Result<FitReport<X>>> {
         let solve_one = |scratch: &mut EvalScratch, (y, weights): &(&[f64], Weights)| -> Result<FitReport<X>> {
-            if x.len() != y.len() {
-                return Err(FitError::LengthMismatch {
-                    field: "y",
-                    expected: x.len(),
-                    got: y.len(),
-                });
-            }
-            if y.iter().any(|v| !v.is_finite()) {
-                return Err(FitError::NonFiniteInput("y"));
-            }
-            config.loss.validate()?;
-            config.objective.validate(y.len())?;
+            validate_batch_item(self, x.len(), y, weights, config)?;
             let resolved_w = weights.resolve_whitening(y)?;
             let (sqrt_weights, cov_cholesky) = match &resolved_w {
                 ResolvedWeights::Unweighted => (None, None),
@@ -141,18 +170,7 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
         let solve_one = |scratch: &mut EvalScratch,
                          (xk, yk, weights): &(&[X], &[f64], Weights)|
          -> Result<FitReport<X>> {
-            if xk.len() != yk.len() {
-                return Err(FitError::LengthMismatch {
-                    field: "y",
-                    expected: xk.len(),
-                    got: yk.len(),
-                });
-            }
-            if yk.iter().any(|v| !v.is_finite()) {
-                return Err(FitError::NonFiniteInput("y"));
-            }
-            config.loss.validate()?;
-            config.objective.validate(yk.len())?;
+            validate_batch_item(self, xk.len(), yk, weights, config)?;
             let resolved_w = weights.resolve_whitening(yk)?;
             let (sqrt_weights, cov_cholesky) = match &resolved_w {
                 ResolvedWeights::Unweighted => (None, None),
@@ -205,19 +223,8 @@ impl<X: Copy + Send + Sync + 'static> Model<X> {
         config: &BatchConfig,
     ) -> Vec<Result<FitReport<X>>> {
         let solve_one = |(xk, yk, weights, params): &(&[X], &[f64], Weights, &Parameters)| -> Result<FitReport<X>> {
-            if xk.len() != yk.len() {
-                return Err(FitError::LengthMismatch {
-                    field: "y",
-                    expected: xk.len(),
-                    got: yk.len(),
-                });
-            }
-            if yk.iter().any(|v| !v.is_finite()) {
-                return Err(FitError::NonFiniteInput("y"));
-            }
-            config.loss.validate()?;
-            config.objective.validate(yk.len())?;
             let compiled = self.compile(params)?;
+            validate_batch_item(&compiled, xk.len(), yk, weights, config)?;
             let mut scratch = EvalScratch::new(&compiled, xk.len());
             let resolved_w = weights.resolve_whitening(yk)?;
             let (sqrt_weights, cov_cholesky) = match &resolved_w {
