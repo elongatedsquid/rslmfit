@@ -12,7 +12,9 @@ use crate::autodiff::Jet2;
 use crate::component::{Component, DerivedSpec, ParamSpec};
 use crate::error::{FitError, Result};
 use crate::expr::Model;
+use crate::objective::Weights;
 use crate::params::Parameters;
+use crate::report::FitReport;
 use crate::solver::FitBuilder;
 
 /// Domain point tagged with an output channel index `0..D`.
@@ -32,8 +34,72 @@ impl<X: Copy + Send + Sync + 'static> ChannelPoint<X> {
     }
 }
 
+/// Zero-parameter indicator component returning `0.0` on `target_channel` and `1.0` on all
+/// other channels. Added to denominators of lifted `BinaryOp::Div` expressions so off-channel
+/// points evaluate `0.0 / (0.0 + 1.0) = 0.0` instead of `0.0 / 0.0 = NaN`.
+#[derive(Debug)]
+struct NotChannelOne {
+    prefix: String,
+    target_channel: usize,
+}
+
+impl<X: Copy + Send + Sync + 'static> Component<ChannelPoint<X>> for NotChannelOne {
+    fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    fn kind_name(&self) -> &'static str {
+        "NotChannelOne"
+    }
+
+    fn param_specs(&self) -> &[ParamSpec] {
+        &[]
+    }
+
+    fn eval_into(&self, x: &[ChannelPoint<X>], _local_params: &[f64], out: &mut [f64]) {
+        for (cp, dst) in x.iter().zip(out.iter_mut()) {
+            *dst = if cp.channel == self.target_channel {
+                0.0
+            } else {
+                1.0
+            };
+        }
+    }
+
+    fn eval_and_jacobian_into(
+        &self,
+        x: &[ChannelPoint<X>],
+        _local_params: &[f64],
+        out: &mut [f64],
+        _jac_col_major: &mut [f64],
+    ) -> bool {
+        self.eval_into(x, &[], out);
+        true
+    }
+
+    fn eval_jet2_into(
+        &self,
+        x: &[ChannelPoint<X>],
+        _local_jets: &[Jet2],
+        out: &mut [Jet2],
+    ) -> bool {
+        for (cp, dst) in x.iter().zip(out.iter_mut()) {
+            *dst = if cp.channel == self.target_channel {
+                Jet2::constant(0.0)
+            } else {
+                Jet2::constant(1.0)
+            };
+        }
+        true
+    }
+}
+
+/// Stack-chunk size for zero-allocation channel gathering in [`ChannelLeaf`].
+const CHUNK: usize = 64;
+
 /// Internal `Component<ChannelPoint<X>>` adapter that evaluates an inner `Component<X>`
-/// only on points belonging to `target_channel` (returning `0.0` on other channels).
+/// only on points belonging to `target_channel` (returning `0.0` on other channels)
+/// with zero heap allocations in the hot loop (for up to 32 local parameters).
 struct ChannelLeaf<X: Copy + Send + Sync + 'static> {
     inner: Arc<dyn Component<X>>,
     target_channel: usize,
@@ -67,21 +133,34 @@ impl<X: Copy + Send + Sync + 'static> Component<ChannelPoint<X>> for ChannelLeaf
 
     fn eval_into(&self, x: &[ChannelPoint<X>], local_params: &[f64], out: &mut [f64]) {
         out.fill(0.0);
-        let mut pts = Vec::new();
-        let mut idxs = Vec::new();
-        for (i, cp) in x.iter().enumerate() {
-            if cp.channel == self.target_channel {
-                pts.push(cp.point);
-                idxs.push(i);
-            }
-        }
-        if pts.is_empty() {
+        if x.is_empty() {
             return;
         }
-        let mut tmp = vec![0.0_f64; pts.len()];
-        self.inner.eval_into(&pts, local_params, &mut tmp);
-        for (&idx, &val) in idxs.iter().zip(tmp.iter()) {
-            out[idx] = val;
+        let mut pts = [x[0].point; CHUNK];
+        let mut idxs = [0_usize; CHUNK];
+        let mut tmp = [0.0_f64; CHUNK];
+        let mut n = 0_usize;
+
+        for (i, cp) in x.iter().enumerate() {
+            if cp.channel == self.target_channel {
+                pts[n] = cp.point;
+                idxs[n] = i;
+                n += 1;
+                if n == CHUNK {
+                    self.inner.eval_into(&pts, local_params, &mut tmp);
+                    for j in 0..CHUNK {
+                        out[idxs[j]] = tmp[j];
+                    }
+                    n = 0;
+                }
+            }
+        }
+        if n > 0 {
+            self.inner
+                .eval_into(&pts[..n], local_params, &mut tmp[..n]);
+            for j in 0..n {
+                out[idxs[j]] = tmp[j];
+            }
         }
     }
 
@@ -96,30 +175,71 @@ impl<X: Copy + Send + Sync + 'static> Component<ChannelPoint<X>> for ChannelLeaf
         let k = local_params.len();
         out.fill(0.0);
         jac_col_major.fill(0.0);
-        let mut pts = Vec::new();
-        let mut idxs = Vec::new();
-        for (i, cp) in x.iter().enumerate() {
-            if cp.channel == self.target_channel {
-                pts.push(cp.point);
-                idxs.push(i);
-            }
-        }
-        if pts.is_empty() {
+        if m == 0 {
             return true;
         }
-        let sub_m = pts.len();
-        let mut sub_out = vec![0.0_f64; sub_m];
-        let mut sub_jac = vec![0.0_f64; k * sub_m];
-        if !self
-            .inner
-            .eval_and_jacobian_into(&pts, local_params, &mut sub_out, &mut sub_jac)
-        {
-            return false;
+        let mut pts = [x[0].point; CHUNK];
+        let mut idxs = [0_usize; CHUNK];
+        let mut sub_out = [0.0_f64; CHUNK];
+        // Stack buffer for common components (k <= 32), heap fallback for very large splines.
+        let mut stack_jac = [0.0_f64; 32 * CHUNK];
+        let mut heap_jac: Vec<f64> = if k > 32 {
+            vec![0.0_f64; k * CHUNK]
+        } else {
+            Vec::new()
+        };
+        let mut n = 0_usize;
+
+        for (i, cp) in x.iter().enumerate() {
+            if cp.channel == self.target_channel {
+                pts[n] = cp.point;
+                idxs[n] = i;
+                n += 1;
+                if n == CHUNK {
+                    let sub_jac: &mut [f64] = if k <= 32 {
+                        &mut stack_jac[..k * CHUNK]
+                    } else {
+                        &mut heap_jac[..k * CHUNK]
+                    };
+                    if !self.inner.eval_and_jacobian_into(
+                        &pts,
+                        local_params,
+                        &mut sub_out,
+                        sub_jac,
+                    ) {
+                        return false;
+                    }
+                    for pos in 0..CHUNK {
+                        let idx = idxs[pos];
+                        out[idx] = sub_out[pos];
+                        for col in 0..k {
+                            jac_col_major[col * m + idx] = sub_jac[col * CHUNK + pos];
+                        }
+                    }
+                    n = 0;
+                }
+            }
         }
-        for (pos, &idx) in idxs.iter().enumerate() {
-            out[idx] = sub_out[pos];
-            for col in 0..k {
-                jac_col_major[col * m + idx] = sub_jac[col * sub_m + pos];
+        if n > 0 {
+            let sub_jac: &mut [f64] = if k <= 32 {
+                &mut stack_jac[..k * n]
+            } else {
+                &mut heap_jac[..k * n]
+            };
+            if !self.inner.eval_and_jacobian_into(
+                &pts[..n],
+                local_params,
+                &mut sub_out[..n],
+                sub_jac,
+            ) {
+                return false;
+            }
+            for pos in 0..n {
+                let idx = idxs[pos];
+                out[idx] = sub_out[pos];
+                for col in 0..k {
+                    jac_col_major[col * m + idx] = sub_jac[col * n + pos];
+                }
             }
         }
         true
@@ -132,23 +252,40 @@ impl<X: Copy + Send + Sync + 'static> Component<ChannelPoint<X>> for ChannelLeaf
         out: &mut [Jet2],
     ) -> bool {
         out.fill(Jet2::constant(0.0));
-        let mut pts = Vec::new();
-        let mut idxs = Vec::new();
-        for (i, cp) in x.iter().enumerate() {
-            if cp.channel == self.target_channel {
-                pts.push(cp.point);
-                idxs.push(i);
-            }
-        }
-        if pts.is_empty() {
+        if x.is_empty() {
             return true;
         }
-        let mut sub_out = vec![Jet2::constant(0.0); pts.len()];
-        if !self.inner.eval_jet2_into(&pts, local_jets, &mut sub_out) {
-            return false;
+        let mut pts = [x[0].point; CHUNK];
+        let mut idxs = [0_usize; CHUNK];
+        let mut sub_out = [Jet2::constant(0.0); CHUNK];
+        let mut n = 0_usize;
+
+        for (i, cp) in x.iter().enumerate() {
+            if cp.channel == self.target_channel {
+                pts[n] = cp.point;
+                idxs[n] = i;
+                n += 1;
+                if n == CHUNK {
+                    if !self.inner.eval_jet2_into(&pts, local_jets, &mut sub_out) {
+                        return false;
+                    }
+                    for j in 0..CHUNK {
+                        out[idxs[j]] = sub_out[j];
+                    }
+                    n = 0;
+                }
+            }
         }
-        for (&idx, &val) in idxs.iter().zip(sub_out.iter()) {
-            out[idx] = val;
+        if n > 0 {
+            if !self
+                .inner
+                .eval_jet2_into(&pts[..n], local_jets, &mut sub_out[..n])
+            {
+                return false;
+            }
+            for j in 0..n {
+                out[idxs[j]] = sub_out[j];
+            }
         }
         true
     }
@@ -157,21 +294,30 @@ impl<X: Copy + Send + Sync + 'static> Component<ChannelPoint<X>> for ChannelLeaf
 fn lift_node<X: Copy + Send + Sync + 'static>(
     node: &crate::expr::ExprNode<X>,
     channel: usize,
+    div_counter: &mut usize,
 ) -> Model<ChannelPoint<X>> {
     match node {
         crate::expr::ExprNode::Leaf(comp) => Model::leaf(ChannelLeaf {
             inner: Arc::clone(comp),
             target_channel: channel,
         }),
-        crate::expr::ExprNode::Neg(inner) => -lift_node(inner, channel),
+        crate::expr::ExprNode::Neg(inner) => -lift_node(inner, channel, div_counter),
         crate::expr::ExprNode::Binary { op, lhs, rhs } => {
-            let l = lift_node(lhs, channel);
-            let r = lift_node(rhs, channel);
+            let l = lift_node(lhs, channel, div_counter);
+            let r = lift_node(rhs, channel, div_counter);
             match op {
                 crate::expr::BinaryOp::Add => l + r,
                 crate::expr::BinaryOp::Sub => l - r,
                 crate::expr::BinaryOp::Mul => l * r,
-                crate::expr::BinaryOp::Div => l / r,
+                crate::expr::BinaryOp::Div => {
+                    let id = *div_counter;
+                    *div_counter += 1;
+                    let guard = Model::leaf(NotChannelOne {
+                        prefix: format!("__ch{channel}_div{id}_"),
+                        target_channel: channel,
+                    });
+                    l / (r + guard)
+                }
             }
         }
     }
@@ -198,7 +344,10 @@ impl<X: Copy + Send + Sync + 'static, const D: usize> MultiOutputModel<X, D> {
         let combined: Model<ChannelPoint<X>> = channels
             .iter()
             .enumerate()
-            .map(|(ch, m)| lift_node(&m.root, ch))
+            .map(|(ch, m)| {
+                let mut div_counter = 0_usize;
+                lift_node(&m.root, ch, &mut div_counter)
+            })
             .sum();
         Self { channels, combined }
     }
@@ -237,6 +386,89 @@ impl<X: Copy + Send + Sync + 'static, const D: usize> MultiOutputModel<X, D> {
             }
         }
         Ok((xs, ys))
+    }
+
+    /// Stack per-channel standard deviations `sigmas: &[[f64; D]]` into [`Weights::Sigma`]
+    /// matching the point-major ordering of [`MultiOutputModel::stack_data`].
+    pub fn stack_sigmas(sigmas: &[[f64; D]]) -> Weights {
+        let mut out = Vec::with_capacity(sigmas.len() * D);
+        for row in sigmas {
+            out.extend_from_slice(row);
+        }
+        Weights::Sigma(out)
+    }
+
+    /// Stack per-channel direct weights `weights: &[[f64; D]]` into [`Weights::Direct`]
+    /// matching the point-major ordering of [`MultiOutputModel::stack_data`].
+    pub fn stack_weights(weights: &[[f64; D]]) -> Weights {
+        let mut out = Vec::with_capacity(weights.len() * D);
+        for row in weights {
+            out.extend_from_slice(row);
+        }
+        Weights::Direct(out)
+    }
+
+    /// Partition raw residuals $r_i = y_i - \hat{y}_i$ by channel `0..D`.
+    pub fn channel_residuals(
+        &self,
+        report: &FitReport<ChannelPoint<X>>,
+        x_stacked: &[ChannelPoint<X>],
+        y_stacked: &[f64],
+    ) -> Result<[Vec<f64>; D]> {
+        if x_stacked.len() != y_stacked.len() {
+            return Err(FitError::LengthMismatch {
+                field: "y_stacked",
+                expected: x_stacked.len(),
+                got: y_stacked.len(),
+            });
+        }
+        let preds = report.eval(x_stacked)?;
+        let mut res: [Vec<f64>; D] = std::array::from_fn(|_| Vec::new());
+        for (i, cp) in x_stacked.iter().enumerate() {
+            if cp.channel < D {
+                res[cp.channel].push(y_stacked[i] - preds[i]);
+            }
+        }
+        Ok(res)
+    }
+
+    /// Compute the per-channel coefficient of determination $R^2_d$ for each channel `0..D`.
+    pub fn channel_r_squared(
+        &self,
+        report: &FitReport<ChannelPoint<X>>,
+        x_stacked: &[ChannelPoint<X>],
+        y_stacked: &[f64],
+    ) -> Result<[f64; D]> {
+        if x_stacked.len() != y_stacked.len() {
+            return Err(FitError::LengthMismatch {
+                field: "y_stacked",
+                expected: x_stacked.len(),
+                got: y_stacked.len(),
+            });
+        }
+        let preds = report.eval(x_stacked)?;
+        let mut y_ch: [Vec<f64>; D] = std::array::from_fn(|_| Vec::new());
+        let mut rss = [0.0_f64; D];
+        for (i, cp) in x_stacked.iter().enumerate() {
+            if cp.channel < D {
+                y_ch[cp.channel].push(y_stacked[i]);
+                let r = y_stacked[i] - preds[i];
+                rss[cp.channel] = r.mul_add(r, rss[cp.channel]);
+            }
+        }
+        let mut r2 = [1.0_f64; D];
+        for d in 0..D {
+            if !y_ch[d].is_empty() {
+                let mean = y_ch[d].iter().sum::<f64>() / (y_ch[d].len() as f64);
+                let ss_tot: f64 = y_ch[d].iter().map(|&v| (v - mean) * (v - mean)).sum();
+                r2[d] = if ss_tot > 0.0 {
+                    1.0 - rss[d] / ss_tot
+                } else {
+                    1.0
+                };
+            }
+        }
+        Ok(r2)
     }
 
     /// Evaluate all $D$ channels at `x`, returning a `Vec<[f64; D]>`.

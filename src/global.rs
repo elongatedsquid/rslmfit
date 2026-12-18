@@ -6,7 +6,8 @@
 //! nuisance parameters $\theta_{l,k}$. Eliminating each dataset's local block
 //! independently reduces per-iteration linear-algebra cost from
 //! $O((p_g + K p_l)^3)$ to $O(K p_l^3 + p_g^3)$ and yields the exact
-//! block-inverted global covariance matrix $\Sigma_g$.
+//! block-inverted global covariance $\Sigma_g$ and marginal local uncertainties
+//! $\Sigma_{l,k} = V_k^{-1} + V_k^{-1} W_k^T \Sigma_g W_k V_k^{-1}$.
 
 use std::collections::BTreeMap;
 
@@ -14,10 +15,12 @@ use nalgebra::{DMatrix, DVector};
 
 use crate::error::{FitError, Result};
 use crate::expr::Model;
-use crate::objective::{Loss, Objective, Weights};
-use crate::params::{ParamKey, Parameters};
+use crate::objective::{Loss, Objective, ResolvedWeights, Weights};
+use crate::params::{ParamKey, Parameter, Parameters};
+use crate::prior::{Prior, add_priors_normal_equations, eval_priors_cost};
 use crate::report::TerminationReason;
-use crate::solvers::common::{assemble_normal_equations, eval_scalar_cost};
+use crate::solver::FitProblem;
+use crate::solvers::common::{assemble_problem_weighted_system, eval_scalar_cost_gls};
 use crate::tape::{CompiledModel, EvalScratch};
 
 /// Configuration for a single dataset inside a [`GlobalFit`].
@@ -31,7 +34,7 @@ pub struct GlobalDataset<'a, X: Copy + Send + Sync + 'static = f64> {
     pub x: &'a [X],
     /// Observed response values.
     pub y: &'a [f64],
-    /// Observation weighting scheme.
+    /// Observation weighting scheme (including correlated [`Weights::Covariance`]).
     pub weights: Weights,
 }
 
@@ -49,7 +52,10 @@ pub struct GlobalFitReport {
     pub global_param_names: Vec<String>,
     /// Converged local [`Parameters`] for each dataset `0..K`.
     pub local_params: Vec<Parameters>,
-    /// Total weighted $\chi^2 = \sum_k \chi^2_k$ across all datasets.
+    /// Marginal $1\sigma$ standard errors of local parameters for each dataset `0..K`
+    /// computed via the exact block-inverse $\Sigma_{l,k} = V_k^{-1} + V_k^{-1} W_k^T \Sigma_g W_k V_k^{-1}$.
+    pub local_uncertainties: Vec<BTreeMap<String, f64>>,
+    /// Total weighted $\chi^2$ or deviance across all datasets.
     pub chisq: f64,
     /// Total degrees of freedom $\sum_k N_k - (p_g + \sum_k p_{l,k})$.
     pub dof: usize,
@@ -81,14 +87,102 @@ impl GlobalFitReport {
             .copied()
             .ok_or_else(|| FitError::UnknownParameter(name.to_owned()))
     }
+
+    /// Look up the best-fit value of a local parameter in dataset `dataset_idx`.
+    pub fn local_value(&self, dataset_idx: usize, key: impl ParamKey) -> Result<f64> {
+        let lp = self
+            .local_params
+            .get(dataset_idx)
+            .ok_or(FitError::InvalidConfig("dataset_idx out of bounds"))?;
+        lp.value(key)
+    }
+
+    /// Look up the marginal $1\sigma$ standard error of a local parameter in dataset `dataset_idx`.
+    pub fn local_stderr(&self, dataset_idx: usize, key: impl ParamKey) -> Result<f64> {
+        let name = key.as_param_name();
+        let lu = self
+            .local_uncertainties
+            .get(dataset_idx)
+            .ok_or(FitError::InvalidConfig("dataset_idx out of bounds"))?;
+        lu.get(name)
+            .copied()
+            .ok_or_else(|| FitError::UnknownParameter(name.to_owned()))
+    }
 }
 
-/// Global multi-dataset nonlinear least-squares builder & Schur-complement solver.
+/// Column-equilibrated symmetric pseudoinverse $M^+$ via SVD.
+fn equilibrated_pinv(m: &DMatrix<f64>, rel_tol: f64) -> Option<DMatrix<f64>> {
+    let n = m.nrows();
+    if n == 0 {
+        return Some(DMatrix::zeros(0, 0));
+    }
+    let d: Vec<f64> = (0..n)
+        .map(|i| {
+            let s = m[(i, i)].abs().sqrt();
+            if s > 1e-30 { s } else { 1.0 }
+        })
+        .collect();
+    let mut scaled = DMatrix::<f64>::zeros(n, n);
+    for r in 0..n {
+        for c in 0..n {
+            scaled[(r, c)] = m[(r, c)] / (d[r] * d[c]);
+        }
+    }
+    let svd = scaled.svd(true, true);
+    let s_max = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
+    let (u, vt) = (svd.u?, svd.v_t?);
+    let tol = s_max * rel_tol;
+    let s_inv = DVector::from_iterator(
+        n,
+        svd.singular_values
+            .iter()
+            .map(|&sv| if sv > tol { 1.0 / sv } else { 0.0 }),
+    );
+    let mut inv = vt.transpose() * DMatrix::from_diagonal(&s_inv) * u.transpose();
+    for r in 0..n {
+        for c in 0..n {
+            inv[(r, c)] /= d[r] * d[c];
+        }
+    }
+    Some(inv)
+}
+
+/// Column-equilibrated linear solve $M x = b$ via SVD.
+fn equilibrated_solve_vec(m: &DMatrix<f64>, b: &DVector<f64>, rel_tol: f64) -> Option<DVector<f64>> {
+    let n = m.nrows();
+    if n == 0 {
+        return Some(DVector::zeros(0));
+    }
+    let d: Vec<f64> = (0..n)
+        .map(|i| {
+            let s = m[(i, i)].abs().sqrt();
+            if s > 1e-30 { s } else { 1.0 }
+        })
+        .collect();
+    let mut scaled = DMatrix::<f64>::zeros(n, n);
+    let mut b_scaled = DVector::<f64>::zeros(n);
+    for r in 0..n {
+        b_scaled[r] = b[r] / d[r];
+        for c in 0..n {
+            scaled[(r, c)] = m[(r, c)] / (d[r] * d[c]);
+        }
+    }
+    let svd = scaled.svd(true, true);
+    let mut x = svd.solve(&b_scaled, rel_tol).ok()?;
+    for r in 0..n {
+        x[r] /= d[r];
+    }
+    Some(x)
+}
+
+/// Global multi-dataset nonlinear solver with block-angular Schur-complement elimination.
 #[derive(Debug)]
 pub struct GlobalFit<'a, X: Copy + Send + Sync + 'static = f64> {
     global_params: Parameters,
     datasets: Vec<GlobalDataset<'a, X>>,
     loss: Loss,
+    objective: Objective,
+    priors: Vec<Prior>,
     max_iter: usize,
     ftol: f64,
     xtol: f64,
@@ -103,6 +197,8 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
             global_params,
             datasets: Vec::new(),
             loss: Loss::Linear,
+            objective: Objective::LeastSquares,
+            priors: Vec::new(),
             max_iter: 300,
             ftol: 1e-10,
             xtol: 1e-10,
@@ -136,6 +232,24 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
         self
     }
 
+    /// Set the statistical [`Objective`] (default [`Objective::LeastSquares`]).
+    pub fn objective(mut self, objective: Objective) -> Self {
+        self.objective = objective;
+        self
+    }
+
+    /// Attach a Bayesian log-prior / regularization penalty on global parameters.
+    pub fn prior(mut self, prior: Prior) -> Self {
+        self.priors.push(prior);
+        self
+    }
+
+    /// Attach multiple Bayesian log-priors / regularization penalties on global parameters.
+    pub fn priors(mut self, priors: impl IntoIterator<Item = Prior>) -> Self {
+        self.priors.extend(priors);
+        self
+    }
+
     /// Set maximum outer Schur-complement LM iterations (default `300`).
     pub const fn max_iter(mut self, max_iter: usize) -> Self {
         self.max_iter = max_iter;
@@ -156,10 +270,18 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
             ));
         }
         self.loss.validate()?;
+        if !self.loss.is_linear() && self.objective != Objective::LeastSquares {
+            return Err(FitError::InvalidConfig(
+                "non-linear robust Loss is only supported with Objective::LeastSquares",
+            ));
+        }
 
         let global_names = self.global_params.names();
         let global_mapping =
             crate::params::ParamMapping::compile(&global_names, &self.global_params)?;
+        for prior in &self.priors {
+            prior.validate(&global_mapping)?;
+        }
         let p_g = global_mapping.n_free();
         if p_g == 0 {
             return Err(FitError::NoFreeParameters);
@@ -176,9 +298,11 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
             x: &'a [X],
             y: &'a [f64],
             sqrt_weights: Option<Vec<f64>>,
-            /// Map from dataset free index -> Some(global_free_idx) or None (local)
-            global_col_map: Vec<(usize, usize)>, // (dataset_free_idx, global_free_idx)
-            local_col_map: Vec<usize>,           // dataset_free_idx for local free params
+            cov_cholesky: Option<DMatrix<f64>>,
+            /// Map from dataset free index -> Some(global_free_idx)
+            global_col_map: Vec<(usize, usize)>,
+            /// Dataset free indices belonging to local free params
+            local_col_map: Vec<usize>,
         }
 
         let mut c_datasets: Vec<CompiledDataset<'a, X>> = Vec::with_capacity(self.datasets.len());
@@ -197,20 +321,41 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
             if ds.y.iter().any(|v| !v.is_finite()) {
                 return Err(FitError::NonFiniteInput("y"));
             }
-            let sw = ds.weights.resolve_sqrt_weights(ds.y)?;
-            if sw.is_some() {
-                all_unweighted = false;
+            self.objective.validate(ds.y.len())?;
+            if matches!(ds.weights, Weights::Covariance(_))
+                && !matches!(
+                    self.objective,
+                    Objective::LeastSquares | Objective::StudentT { .. }
+                )
+            {
+                return Err(FitError::InvalidConfig(
+                    "Weights::Covariance is only supported with Objective::LeastSquares or Objective::StudentT",
+                ));
             }
-            let n_act = sw
-                .as_ref()
-                .map_or(ds.y.len(), |s| s.iter().filter(|&&v| v > 0.0).count());
+            let resolved_w = ds.weights.resolve_whitening(ds.y)?;
+            let (sw, cov_cholesky, n_act) = match resolved_w {
+                ResolvedWeights::Unweighted => (None, None, ds.y.len()),
+                ResolvedWeights::Diag(v) => {
+                    all_unweighted = false;
+                    let cnt = v.iter().filter(|&&s| s > 0.0).count();
+                    (Some(v), None, cnt)
+                }
+                ResolvedWeights::Cholesky(l) => {
+                    all_unweighted = false;
+                    (None, Some(l), ds.y.len())
+                }
+            };
             total_points += n_act;
 
-            let mut merged = self.global_params.clone();
+            let mut merged = ds.model.make_params()?;
+            for (_, gp) in self.global_params.iter() {
+                merged.upsert(gp.clone());
+            }
             for (_, lp) in ds.local_params.iter() {
-                if merged.get(lp.name.as_str()).is_none() {
-                    merged.upsert(lp.clone());
+                if self.global_params.get(lp.name.as_str()).is_some() {
+                    return Err(FitError::DuplicateParameter(lp.name.clone()));
                 }
+                merged.upsert(lp.clone());
             }
             let compiled = ds.model.compile(&merged)?;
             let mut global_col_map = Vec::new();
@@ -229,13 +374,15 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                 x: ds.x,
                 y: ds.y,
                 sqrt_weights: sw,
+                cov_cholesky,
                 global_col_map,
                 local_col_map,
             });
         }
 
         let total_free = p_g + total_local_free;
-        if total_points < total_free {
+        let n_prior_rows = crate::prior::count_quadratic_prior_rows(&self.priors);
+        if total_points + n_prior_rows < total_free {
             return Err(FitError::NotEnoughData {
                 data_points: total_points,
                 free_params: total_free,
@@ -256,6 +403,29 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
             .iter()
             .map(|cd| EvalScratch::new(&cd.compiled, cd.x.len()))
             .collect();
+
+        // Scratch for decoding global_mapping when evaluating global priors
+        let n_g_total = global_mapping.n_total();
+        let mut g_scratch = EvalScratch::new(&c_datasets[0].compiled, 1);
+        let decode_global_to_scratch = |pg: &[f64], sc: &mut EvalScratch| {
+            if sc.theta.len() < n_g_total {
+                sc.theta.resize(n_g_total, 0.0);
+            }
+            if sc.m_jac.len() < n_g_total * p_g {
+                sc.m_jac.resize(n_g_total * p_g, 0.0);
+            }
+            let arity = global_mapping.max_tie_arity.max(1);
+            if sc.tie_dual.len() < arity {
+                sc.tie_dual
+                    .resize(arity, crate::autodiff::Dual::constant(0.0));
+            }
+            global_mapping.decode_values_and_jacobian(
+                pg,
+                &mut sc.theta[..n_g_total],
+                &mut sc.m_jac[..n_g_total * p_g],
+                &mut sc.tie_dual[..arity],
+            );
+        };
 
         let pack_ds_phi = |cd: &CompiledDataset<'a, X>, pg: &[f64], pl: &[f64]| -> Vec<f64> {
             let mut v = vec![0.0_f64; cd.compiled.n_free()];
@@ -278,7 +448,6 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
         for iter in 0..self.max_iter {
             niter = iter + 1;
 
-            // Assemble block normal equations per dataset: (U_k, W_k, V_k, g_gk, g_lk, cost_k)
             let mut u_sum = DMatrix::<f64>::zeros(p_g, p_g);
             let mut g_g_sum = DVector::<f64>::zeros(p_g);
             let mut w_blocks: Vec<DMatrix<f64>> = Vec::with_capacity(k_count);
@@ -288,22 +457,35 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
 
             for k in 0..k_count {
                 let cd = &c_datasets[k];
+                let m_k = cd.x.len();
                 let phi_k = pack_ds_phi(cd, &phi_g, &phi_l[k]);
                 let p_k = cd.compiled.n_free();
-                let (vals, jac) = cd
+                let _ = cd
                     .compiled
                     .eval_and_jacobian(&mut scratches[k], cd.x, &phi_k)?;
-                let mut h_k = DMatrix::<f64>::zeros(p_k, p_k);
-                let mut g_k = DVector::<f64>::zeros(p_k);
-                total_cost += assemble_normal_equations(
-                    vals,
-                    jac,
-                    cd.y,
-                    cd.sqrt_weights.as_deref(),
-                    self.loss,
-                    &mut h_k,
-                    &mut g_k,
-                );
+                let mut jw_k = DMatrix::<f64>::zeros(m_k, p_k);
+                let mut rw_k = DVector::<f64>::zeros(m_k);
+                let ds_prob = FitProblem {
+                    x: cd.x,
+                    y: cd.y,
+                    sqrt_weights: cd.sqrt_weights.as_deref(),
+                    cov_cholesky: cd.cov_cholesky.as_ref(),
+                    loss: self.loss,
+                    objective: self.objective.clone(),
+                    priors: &[],
+                    scale_covar: false,
+                };
+                total_cost += assemble_problem_weighted_system(
+                    &scratches[k].reg_vals[..m_k],
+                    &scratches[k].reg_jacs[..m_k * p_k],
+                    &ds_prob,
+                    &cd.compiled,
+                    &scratches[k],
+                    &mut jw_k,
+                    &mut rw_k,
+                )?;
+                let h_k = jw_k.transpose() * &jw_k;
+                let g_k = jw_k.transpose() * &rw_k;
 
                 let p_lk = cd.local_col_map.len();
                 let mut w_k = DMatrix::<f64>::zeros(p_g, p_lk);
@@ -330,6 +512,18 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                 g_l_blocks.push(g_lk);
             }
 
+            // Add global priors to (u_sum, g_g_sum, total_cost)
+            if !self.priors.is_empty() {
+                decode_global_to_scratch(&phi_g, &mut g_scratch);
+                total_cost += add_priors_normal_equations(
+                    &self.priors,
+                    &global_mapping,
+                    &g_scratch,
+                    &mut u_sum,
+                    &mut g_g_sum,
+                )?;
+            }
+
             // Update adaptive diagonal column scaling and check gradient optimality
             let r_norm = if total_cost > 1e-300 {
                 (2.0 * total_cost).sqrt()
@@ -346,6 +540,8 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                 };
                 if total_cost > 1e-300 && cn > 1e-300 {
                     max_cos = max_cos.max(g_g_sum[j].abs() / (cn * r_norm));
+                } else if g_g_sum[j].abs() > 0.0 && total_cost <= 1e-300 {
+                    max_cos = f64::INFINITY;
                 }
             }
             for k in 0..k_count {
@@ -358,6 +554,8 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                     };
                     if total_cost > 1e-300 && cn > 1e-300 {
                         max_cos = max_cos.max(g_l_blocks[k][j].abs() / (cn * r_norm));
+                    } else if g_l_blocks[k][j].abs() > 0.0 && total_cost <= 1e-300 {
+                        max_cos = f64::INFINITY;
                     }
                 }
             }
@@ -372,7 +570,6 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                     break;
                 }
 
-                // Build Schur complement S = U_damped - sum_k W_k * V_k_damped^-1 * W_k^T
                 let mut s_mat = u_sum.clone();
                 for j in 0..p_g {
                     s_mat[(j, j)] = (lambda * diag_g[j]).mul_add(diag_g[j], s_mat[(j, j)]);
@@ -412,14 +609,12 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                     continue;
                 }
 
-                let svd_s = s_mat.svd(true, true);
-                let Ok(d_g) = svd_s.solve(&g_schur, 1e-14) else {
+                let Some(d_g) = equilibrated_solve_vec(&s_mat, &g_schur, 1e-14) else {
                     lambda *= nu;
                     nu *= 2.0;
                     continue;
                 };
 
-                // Back-substitute local steps: d_l_k = V_k^-1 (g_l_k - W_k^T d_g)
                 let mut d_l: Vec<DVector<f64>> = Vec::with_capacity(k_count);
                 for k in 0..k_count {
                     if v_blocks[k].nrows() == 0 {
@@ -469,17 +664,25 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                         eval_ok = false;
                         break;
                     };
-                    let Ok(ck) = eval_scalar_cost(
+                    let Ok(ck) = eval_scalar_cost_gls(
                         vals_k,
                         cd.y,
                         cd.sqrt_weights.as_deref(),
+                        cd.cov_cholesky.as_ref(),
                         self.loss,
-                        &Objective::LeastSquares,
+                        &self.objective,
                     ) else {
                         eval_ok = false;
                         break;
                     };
                     cost_try += ck;
+                }
+                if eval_ok && !self.priors.is_empty() {
+                    decode_global_to_scratch(&phi_g_try, &mut g_scratch);
+                    match eval_priors_cost(&self.priors, &global_mapping, &g_scratch) {
+                        Ok(pc) => cost_try += pc,
+                        Err(_) => eval_ok = false,
+                    }
                 }
                 if !eval_ok {
                     lambda *= nu;
@@ -534,36 +737,76 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
             }
         }
 
-        // Compute exact undamped Schur complement for global covariance Sigma_g = S_0^-1
+        // Compute exact undamped Schur complement for global & local covariances
         let mut s_cov_inv = DMatrix::<f64>::zeros(p_g, p_g);
         let mut chisq = 0.0_f64;
+        let mut robust_abs_resids: Vec<f64> = Vec::new();
         let mut local_params_out = Vec::with_capacity(k_count);
+        let mut v_inv_blocks: Vec<DMatrix<f64>> = Vec::with_capacity(k_count);
+        let mut w_final_blocks: Vec<DMatrix<f64>> = Vec::with_capacity(k_count);
 
         for k in 0..k_count {
             let cd = &c_datasets[k];
+            let m_k = cd.x.len();
             let phi_k = pack_ds_phi(cd, &phi_g, &phi_l[k]);
             let p_k = cd.compiled.n_free();
-            let (vals, jac) = cd
+            let _ = cd
                 .compiled
                 .eval_and_jacobian(&mut scratches[k], cd.x, &phi_k)?;
-            let mut h_k = DMatrix::<f64>::zeros(p_k, p_k);
-            let mut g_k = DVector::<f64>::zeros(p_k);
-            let _ = assemble_normal_equations(
-                vals,
-                jac,
-                cd.y,
-                cd.sqrt_weights.as_deref(),
-                self.loss,
-                &mut h_k,
-                &mut g_k,
-            );
-            for i in 0..cd.y.len() {
-                let swi = cd.sqrt_weights.as_deref().map_or(1.0, |s| s[i]);
-                if cd.sqrt_weights.is_some() && swi <= 0.0 {
-                    continue;
+            let mut jw_k = DMatrix::<f64>::zeros(m_k, p_k);
+            let mut rw_k = DVector::<f64>::zeros(m_k);
+            let ds_prob = FitProblem {
+                x: cd.x,
+                y: cd.y,
+                sqrt_weights: cd.sqrt_weights.as_deref(),
+                cov_cholesky: cd.cov_cholesky.as_ref(),
+                loss: self.loss,
+                objective: self.objective.clone(),
+                priors: &[],
+                scale_covar: false,
+            };
+            let ds_cost = assemble_problem_weighted_system(
+                &scratches[k].reg_vals[..m_k],
+                &scratches[k].reg_jacs[..m_k * p_k],
+                &ds_prob,
+                &cd.compiled,
+                &scratches[k],
+                &mut jw_k,
+                &mut rw_k,
+            )?;
+            let h_k = jw_k.transpose() * &jw_k;
+
+            if self.objective == Objective::LeastSquares {
+                if let Some(ref l) = cd.cov_cholesky {
+                    let diff = DVector::from_iterator(
+                        m_k,
+                        cd.y.iter()
+                            .zip(scratches[k].reg_vals[..m_k].iter())
+                            .map(|(&yi, &fi)| yi - fi),
+                    );
+                    if let Some(z) = l.solve_lower_triangular(&diff) {
+                        for &zi in z.iter() {
+                            chisq = zi.mul_add(zi, chisq);
+                            if !self.loss.is_linear() {
+                                robust_abs_resids.push(zi.abs());
+                            }
+                        }
+                    }
+                } else {
+                    for i in 0..m_k {
+                        let swi = cd.sqrt_weights.as_deref().map_or(1.0, |s| s[i]);
+                        if cd.sqrt_weights.is_some() && swi <= 0.0 {
+                            continue;
+                        }
+                        let r = swi * (cd.y[i] - scratches[k].reg_vals[i]);
+                        chisq = r.mul_add(r, chisq);
+                        if !self.loss.is_linear() {
+                            robust_abs_resids.push(r.abs());
+                        }
+                    }
                 }
-                let r = swi * (cd.y[i] - vals[i]);
-                chisq = r.mul_add(r, chisq);
+            } else {
+                chisq = 2.0_f64.mul_add(ds_cost, chisq);
             }
 
             let p_lk = cd.local_col_map.len();
@@ -584,47 +827,126 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                 }
             }
             s_cov_inv += &u_k;
-            if p_lk > 0 {
-                let svd_v = v_k.svd(true, true);
-                if let Ok(vi_wt) = svd_v.solve(&w_k.transpose(), 1e-13) {
-                    s_cov_inv -= &w_k * vi_wt;
-                }
-            }
+            let v_inv = if p_lk > 0 {
+                let vi = equilibrated_pinv(&v_k, 1e-13).unwrap_or_else(|| DMatrix::zeros(p_lk, p_lk));
+                s_cov_inv -= &w_k * &vi * w_k.transpose();
+                vi
+            } else {
+                DMatrix::zeros(0, 0)
+            };
+            v_inv_blocks.push(v_inv);
+            w_final_blocks.push(w_k);
 
             let mut lp_out = self.datasets[k].local_params.clone();
             for (idx, name) in cd.compiled.mapping.names.iter().enumerate() {
+                if self.global_params.get(name.as_str()).is_some() {
+                    continue;
+                }
+                let val = scratches[k].theta[idx];
                 if let Ok(entry) = lp_out.get_mut(name.as_str()) {
-                    entry.value = scratches[k].theta[idx];
+                    entry.value = val;
+                } else {
+                    lp_out.upsert(Parameter::new(name.clone(), val));
                 }
             }
             local_params_out.push(lp_out);
         }
 
-        let dof = total_points.saturating_sub(total_free);
-        let reduced_chisq = (dof > 0).then(|| chisq / (dof as f64));
-        let scale_covar = self.scale_covar.unwrap_or(all_unweighted);
-
-        let svd_g = s_cov_inv.svd(true, true);
-        let s_vals = &svd_g.singular_values;
-        let s_max = s_vals.iter().copied().fold(0.0_f64, f64::max);
-        let mut cov_phi_g = if let (Some(u), Some(vt)) = (&svd_g.u, &svd_g.v_t) {
-            let tol = s_max * 1e-13;
-            let s_inv = DVector::from_iterator(
-                s_vals.len(),
-                s_vals.iter().map(|&sv| if sv > tol { 1.0 / sv } else { 0.0 }),
-            );
-            vt.transpose() * DMatrix::from_diagonal(&s_inv) * u.transpose()
-        } else {
-            return Err(FitError::SingularCovariance);
-        };
-        if scale_covar && dof > 0 {
-            cov_phi_g *= reduced_chisq.unwrap_or(1.0);
+        if !self.priors.is_empty() {
+            decode_global_to_scratch(&phi_g, &mut g_scratch);
+            let mut dummy_g = DVector::<f64>::zeros(p_g);
+            let _ = add_priors_normal_equations(
+                &self.priors,
+                &global_mapping,
+                &g_scratch,
+                &mut s_cov_inv,
+                &mut dummy_g,
+            )?;
         }
 
-        let n_g_total = global_mapping.n_total();
+        let dof = total_points.saturating_sub(total_free);
+        let reduced_chisq = (dof > 0).then(|| chisq / (dof as f64));
+        let scale_covar = self
+            .scale_covar
+            .unwrap_or(self.objective == Objective::LeastSquares && all_unweighted);
+
+        let mut cov_phi_g =
+            equilibrated_pinv(&s_cov_inv, 1e-13).ok_or(FitError::SingularCovariance)?;
+        let var_scale = if self.objective == Objective::LeastSquares && scale_covar && dof > 0 {
+            if self.loss.is_linear() {
+                reduced_chisq.unwrap_or(1.0)
+            } else if !robust_abs_resids.is_empty() {
+                robust_abs_resids.sort_by(f64::total_cmp);
+                let mid = robust_abs_resids.len() / 2;
+                let mad = if robust_abs_resids.len().is_multiple_of(2) {
+                    0.5 * (robust_abs_resids[mid - 1] + robust_abs_resids[mid])
+                } else {
+                    robust_abs_resids[mid]
+                };
+                let sigma_mad = mad / 0.674_489_750_196_081_7;
+                if sigma_mad > 0.0 {
+                    sigma_mad * sigma_mad
+                } else {
+                    reduced_chisq.unwrap_or(1.0)
+                }
+            } else {
+                reduced_chisq.unwrap_or(1.0)
+            }
+        } else {
+            1.0
+        };
+        cov_phi_g *= var_scale;
+
+        // Compute marginal local uncertainties for every dataset via block inverse:
+        //   Sigma_{l,k} = var_scale * V_k^{-1} + (V_k^{-1} W_k^T) * cov_phi_g * (W_k V_k^{-1})
+        let mut local_uncertainties = Vec::with_capacity(k_count);
+        for k in 0..k_count {
+            let cd = &c_datasets[k];
+            let p_lk = cd.local_col_map.len();
+            let p_k = cd.compiled.n_free();
+            let n_k_total = cd.compiled.n_total_params();
+
+            // Build full latent covariance for dataset k's free parameters (global + local)
+            let mut cov_phi_k = DMatrix::<f64>::zeros(p_k, p_k);
+            for &(di, gi) in &cd.global_col_map {
+                for &(dj, gj) in &cd.global_col_map {
+                    cov_phi_k[(di, dj)] = cov_phi_g[(gi, gj)];
+                }
+            }
+            if p_lk > 0 {
+                let vi_wt = &v_inv_blocks[k] * w_final_blocks[k].transpose();
+                let cov_gl = -&cov_phi_g * vi_wt.transpose(); // p_g x p_lk
+                let cov_ll = (&v_inv_blocks[k] * var_scale) + (&vi_wt * &cov_phi_g * vi_wt.transpose());
+                for &(di, gi) in &cd.global_col_map {
+                    for (lj, &dj) in cd.local_col_map.iter().enumerate() {
+                        cov_phi_k[(di, dj)] = cov_gl[(gi, lj)];
+                        cov_phi_k[(dj, di)] = cov_gl[(gi, lj)];
+                    }
+                }
+                for (li, &di) in cd.local_col_map.iter().enumerate() {
+                    for (lj, &dj) in cd.local_col_map.iter().enumerate() {
+                        cov_phi_k[(di, dj)] = cov_ll[(li, lj)];
+                    }
+                }
+            }
+
+            let m_k_mat =
+                DMatrix::from_column_slice(n_k_total, p_k, &scratches[k].m_jac[..n_k_total * p_k]);
+            let cov_theta_k = &m_k_mat * &cov_phi_k * m_k_mat.transpose();
+            let mut lu_map = BTreeMap::new();
+            for (idx, name) in cd.compiled.mapping.names.iter().enumerate() {
+                if self.global_params.get(name.as_str()).is_some() {
+                    continue;
+                }
+                lu_map.insert(name.clone(), cov_theta_k[(idx, idx)].max(0.0).sqrt());
+            }
+            local_uncertainties.push(lu_map);
+        }
+
         let mut theta_g = vec![0.0_f64; n_g_total];
         let mut m_g_flat = vec![0.0_f64; n_g_total * p_g];
-        let mut dual_s = vec![crate::autodiff::Dual::constant(0.0); global_mapping.max_tie_arity.max(1)];
+        let mut dual_s =
+            vec![crate::autodiff::Dual::constant(0.0); global_mapping.max_tie_arity.max(1)];
         global_mapping.decode_values_and_jacobian(&phi_g, &mut theta_g, &mut m_g_flat, &mut dual_s);
         let m_g = DMatrix::from_column_slice(n_g_total, p_g, &m_g_flat);
         let global_covariance = &m_g * &cov_phi_g * m_g.transpose();
@@ -647,6 +969,7 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
             global_covariance,
             global_param_names: global_mapping.names,
             local_params: local_params_out,
+            local_uncertainties,
             chisq,
             dof,
             reduced_chisq,
