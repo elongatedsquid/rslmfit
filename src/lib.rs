@@ -2,26 +2,35 @@
 //!
 //! Composable nonlinear model-fitting and optimization library in pure Rust
 //! (`lmfit`-inspired), featuring a zero-allocation compiled bytecode tape
-//! evaluator, built-in forward-mode autodiff (`Dual` & `Jet2`), exact Poisson
-//! Cash maximum-likelihood fitting, and seven pluggable optimization backends.
+//! evaluator with DAG common subexpression elimination, built-in forward-mode
+//! autodiff (`Dual` & `Jet2`), exact Poisson Cash and generalized likelihood
+//! fitting, and eleven pluggable optimization backends.
 //!
 //! ## Architecture
 //!
-//! 1. **Compose**: Build a [`Model`] from built-in [`models`] or custom
-//!    [`Component`] / [`DualComponent`] / [`FdComponent`] leaves using standard
-//!    Rust operators (`+`, `-`, `*`, `/`, `+=`, `Iterator::sum`).
+//! 1. **Compose**: Build a [`Model`] from 11 built-in [`models`] families or custom
+//!    [`Component`] / [`DualComponent`] / [`FdComponent`] / [`FixedCurve`] leaves
+//!    using standard Rust operators (`+`, `-`, `*`, `/`, `+=`, `Iterator::sum`,
+//!    scalar ops, and 1D numerical convolution [`Model::convolve`]).
 //! 2. **Parameterize**: Configure initial values, box bounds, fixed parameters,
-//!    and linear or differentiable nonlinear [`Tie`] constraints in [`Parameters`].
-//! 3. **Compile**: [`Model::compile`] flattens the expression DAG and tie graph
-//!    into a `Send + Sync` [`CompiledModel`] bytecode tape paired with a reusable
-//!    [`EvalScratch`] slab for zero-allocation hot-loop evaluation.
+//!    linear or differentiable nonlinear [`Tie`] constraints (`tie_expr!`), MAP
+//!    [`Prior`]s (`prior_expr!`), and general nonlinear [`Constraint`]s
+//!    (`constraint_expr!`) in [`Parameters`].
+//! 3. **Compile**: [`Model::compile`] flattens the expression DAG (with CSE) and
+//!    tie graph into a `Send + Sync` [`CompiledModel`] bytecode tape paired with a
+//!    reusable [`EvalScratch`] slab for zero-allocation hot-loop evaluation.
 //! 4. **Optimize**: Solve via any [`Solver`] backend — [`TrustRegionLm`] (with
-//!    geodesic acceleration), [`VarPro`], [`PoissonFisher`], [`Lbfgs`],
-//!    [`LbfgsB`], [`NelderMead`], or [`DifferentialEvolution`].
+//!    geodesic acceleration, optional `NL2SOL` curvature, callbacks, and cost history),
+//!    [`Trf`], [`VarPro`] (with GLS, quadratic priors, and BVLS bounds),
+//!    [`PoissonFisher`], [`SparseLm`] (with CSR column graph coloring), [`Lbfgs`],
+//!    [`LbfgsB`], [`NelderMead`], [`DifferentialEvolution`], [`MultiStart`],
+//!    [`BasinHopping`], or [`AugmentedLagrangian`].
 //! 5. **Infer**: Inspect the returned [`FitReport`] for parameter values,
-//!    covariance/correlation matrices, delta-method [`DerivedValue`]s, goodness-of-fit
-//!    statistics, nested-model $F$-tests, prediction bands, and asymmetric 1D/2D
-//!    profile-likelihood confidence regions ([`ProfileOptions`]).
+//!    equilibrated SVD and HC0–HC3 [`SandwichKind`] covariances, effective degrees
+//!    of freedom (`effective_dof`), delta-method [`DerivedValue`]s, goodness-of-fit
+//!    statistics, nested-model $F$-tests & LRT, prediction bands, bootstrap (including
+//!    Wild & BCa), 1D/2D profile-likelihood regions ([`ProfileOptions`]), and
+//!    Goodman–Weare [`EnsembleSampler`] MCMC.
 //!
 //! ## Cargo Features
 //!
@@ -101,8 +110,8 @@ pub use autodiff::{Dual, Jet2, Scalar};
 pub use batch::BatchConfig;
 pub use bootstrap::{BootstrapConfig, BootstrapMethod, BootstrapParamSummary, BootstrapResult};
 pub use component::{
-    AnalyticKernel, Component, DerivedSpec, DualComponent, FdComponent, FdMode, MapDomain,
-    ParamLinearity, ParamSpec,
+    AnalyticKernel, Component, DerivedSpec, DualComponent, FdComponent, FdMode, FixedCurve,
+    MapDomain, ParamLinearity, ParamSpec,
 };
 pub use confidence::{
     ConfidenceContour2D, ProfileContourGrid2D, ProfileInterval, ProfileOptions,
@@ -122,7 +131,7 @@ pub use params::{DerivedId, ParamId, ParamKey, ParamMapping, Parameter, Paramete
 pub use prior::Prior;
 pub use report::{
     DerivedValue, FTestResult, FitDiagnostics, FitReport, FitSummary, KaastraGof, LrtResult,
-    TerminationReason,
+    SandwichKind, TerminationReason,
 };
 pub use solver::{CallbackAction, FitBuilder, FitProblem, IterationInfo, Solver};
 pub use solvers::{

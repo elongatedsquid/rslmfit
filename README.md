@@ -19,16 +19,16 @@ Copyright (c) 2026 Malte Axner
   - [Acknowledgements \& Affiliation](#acknowledgements--affiliation)
 
 ## Features
-- Composable algebraic `Model<X>` DAG over arbitrary domains (`f64`, `[f64; 2]`, or custom coordinate types via `MapDomain`), plus coupled vector/complex responses (`MultiOutputModel<X, D>`, `ComplexModel<X>`)
-- Zero-allocation compiled post-order bytecode tape (`CompiledModel`) with reusable `EvalScratch` memory slab
-- Typed (`ParamId`, `DerivedId`) and string (`&str`) parameter addressing with smooth box bounds, fixed parameters, linear ties, and autodiff nonlinear ties (`tie_expr!`), plus general nonlinear equality/inequality constraints (`Constraint`, `AugmentedLagrangian`)
-- Forward-mode automatic differentiation (`Dual` for exact Jacobians, `Jet2` for exact second-order geodesic acceleration) plus `DualComponent` (`dual_component!`) and finite-difference `FdComponent` (Forward, Central, Ridders)
+- Composable algebraic `Model<X>` DAG over arbitrary domains (`f64`, `[f64; 2]`, or custom coordinate types via `MapDomain`), scalar arithmetic (`f64 op Model`), `FixedCurve<X>` templates, 1D numerical convolution (`Model::convolve` with exact analytical Jacobian), and coupled vector/complex responses (`MultiOutputModel<X, D>`, `ComplexModel<X>`)
+- Zero-allocation compiled post-order bytecode tape (`CompiledModel`) with DAG common subexpression elimination (CSE) and reusable `EvalScratch` memory slab
+- Typed (`ParamId`, `DerivedId`) and string (`&str`) parameter addressing with smooth box bounds, fixed parameters, linear ties, and autodiff nonlinear ties (`tie_expr!`), plus general nonlinear equality/inequality constraints (`Constraint`, `constraint_expr!`, `AugmentedLagrangian`)
+- Forward-mode automatic differentiation (`Dual` for exact Jacobians, `Jet2` for exact second-order geodesic acceleration, extended `Scalar` math including `ln_gamma`/`digamma`/`atan2`/`hypot` and mixed `f64` arithmetic) plus `DualComponent` (`dual_component!`) and finite-difference `FdComponent` (Forward, Central, Ridders)
 - Unweighted OLS fast path, weighted least squares, full-covariance Generalized Least Squares (`Weights::Covariance` Cholesky whitening), Triggs robust M-estimator losses (`SoftL1`, `Huber`, `Cauchy`, `Arctan`), and generalized likelihoods (`PoissonCash`, `StudentT`, `NegativeBinomial`, `Binomial`, `PoissonGaussianBg`, `CensoredNormal`)
-- Composable Bayesian MAP `Prior`s (`Gaussian`, `SmoothnessL2` for penalized P-splines, and `Custom`) integrated across all solvers
-- Exact Boggs–Byrd–Schnabel Orthogonal Distance Regression (`OdrBuilder`, `OdrMethod::ExactOdr`) and iterative effective-variance errors-in-variables fitting (`OdrMethod::EffectiveVariance`)
-- Global multi-dataset fitting (`GlobalFit`) with block-angular Schur-complement elimination and parallel batch fitting (`fit_batch`, `fit_batch_heterogeneous`, `fit_batch_with_params`)
-- Pluggable optimization backends: QR/SVD `TrustRegionLm` (with geodesic acceleration & optional `NL2SOL` large-residual curvature), native Coleman–Li `Trf`, `VarPro`, `PoissonFisher`, matrix-free `SparseLm`, `Lbfgs`, `LbfgsB`, `NelderMead`, `DifferentialEvolution`, `MultiStart` (Sobol / Latin Hypercube), and `BasinHopping`
-- Full post-fit inference: `Display` reports, serializable `FitSummary`, equilibrated SVD and Huber–White sandwich covariances, cross-component autodiff `eval_derived`, Kaastra (2017) low-count Poisson GoF, leverage / Cook's distance / Durbin–Watson / runs / Anderson–Darling `diagnostics`, `compare_models` (Akaike/BIC weights) & `cross_validate` ($k$-fold / LOO-CV), parallel `bootstrap`, 1D/2D profile-likelihood scans, and Goodman–Weare affine-invariant `EnsembleSampler` MCMC
+- Composable Bayesian MAP `Prior`s (`Gaussian`, `SmoothnessL2` for penalized P-splines, `log_normal`, `half_normal`, `student_t`, `laplace`, `uniform`, and `Custom` / `prior_expr!`) integrated across all solvers with exact penalized `effective_dof`
+- Exact Boggs–Byrd–Schnabel Orthogonal Distance Regression (`OdrBuilder`, `OdrMethod::ExactOdr` with full $2\times 2$ `cov_xy` error correlation and MAP priors) and iterative effective-variance errors-in-variables fitting (`OdrMethod::EffectiveVariance`)
+- Global multi-dataset fitting (`GlobalFit`) with block-angular Schur-complement elimination, exact local parameter uncertainties, generalized objectives/priors/GLS, and parallel batch fitting (`fit_batch`, `fit_batch_heterogeneous`, `fit_batch_with_params`)
+- Pluggable optimization backends: QR/SVD `TrustRegionLm` (with geodesic acceleration, optional `NL2SOL` large-residual curvature, iteration callbacks, early stopping, and `cost_history`), native Coleman–Li `Trf` (with active-bound covariance projection), `VarPro` (with GLS, quadratic priors, and BVLS bounds), `PoissonFisher`, matrix-free `SparseLm` (with CSR distance-2 column graph coloring), `Lbfgs`, `LbfgsB`, `NelderMead`, `DifferentialEvolution`, `MultiStart` (Sobol / Latin Hypercube), and `BasinHopping`
+- Full post-fit inference: `Display` reports, serializable `FitSummary`, equilibrated SVD and HC0–HC3 Huber–White sandwich covariances (`SandwichKind`), cross-component autodiff `eval_derived`, Kaastra (2017) low-count Poisson GoF, leverage / Cook's distance / Durbin–Watson / runs / Anderson–Darling `diagnostics`, `compare_models` (Akaike/BIC weights) & `cross_validate` ($k$-fold / LOO-CV), parallel `bootstrap` (Pairs, Residual, Wild, ParametricNormal, ParametricPoisson + BCa intervals), 1D/2D profile-likelihood scans, and Goodman–Weare affine-invariant `EnsembleSampler` MCMC (with Jeffreys $\sigma$-marginalization and `McmcChain::eval_derived`)
 
 ### Composable Models & Compiled Tape
 Leaf components implement `Component<X>` and combine directly with standard Rust operators (`p1 + p2 + bkg`, `env * (p1 + p2)`), dynamic mutation (`model += peak`), or `Iterator::sum()`. Calling `Model::compile` flattens the expression DAG and resolves parameter bounds and tie dependencies in topological order into a `Send + Sync` `CompiledModel<X>` tape so solver inner loops perform zero heap allocations.
@@ -45,15 +45,17 @@ Leaf components implement `Component<X>` and combine directly with standard Rust
 | `models::spline` | `BSpline` (arbitrary-degree Cox–de Boor B-splines & penalized P-splines) |
 | `models::periodic` | `Sine`, `DampedSine` |
 | `models::physics` | `Exponential`, `BiExponential`, `PowerLaw`, `LogPolynomial`, `ResolutionCurve` |
+| `models::spectroscopy` | `DoniachSunjic`, `Fano`, `PearsonVII`, `StudentsTPeak`, `Moffat`, `CrystalBall` |
+| `models::kinetics` | `Hill`, `MichaelisMenten`, `StretchedExponential`, `Planck`, `FermiDirac`, `BoseEinstein` |
 
 ### Optimization Backends
 | Solver | Objectives | Bounds / Ties | Derivatives | Best Use Case |
 |---|---|---|---|---|
-| `TrustRegionLm` | All objectives + MAP priors | Smooth bijection + ties | Direct QR/SVD + `Jet2` accel. + optional `NL2SOL` | General-purpose default nonlinear least squares & MLE |
-| `Trf` | All objectives + MAP priors | Native Coleman–Li reflective box bounds + ties | Exact Jacobian | Exact active-set boundary solutions (e.g. $\theta_j = 0$) |
-| `VarPro` | Least Squares (linear loss) + quadratic priors | Smooth bijection + ties | Exact + thin-SVD projection | Multi-peak + polynomial/`BSpline` baseline models |
+| `TrustRegionLm` | All objectives + MAP priors | Smooth bijection + ties | Direct QR/SVD + `Jet2` accel. + optional `NL2SOL` + callbacks/history | General-purpose default nonlinear least squares & MLE |
+| `Trf` | All objectives + MAP priors | Native Coleman–Li reflective box bounds + ties | Exact Jacobian + active-bound covar projection | Exact active-set boundary solutions (e.g. $\theta_j = 0$) |
+| `VarPro` | Least Squares (OLS/WLS/GLS) + quadratic priors | Smooth bijection + ties + BVLS linear bounds | Exact + thin-SVD projection | Multi-peak + polynomial/`BSpline` baseline models |
 | `PoissonFisher` | Poisson Cash ($C$-stat) + priors | Smooth bijection + ties | Expected Fisher information | Low-count spectra (eliminates Neyman $\chi^2$ bias) |
-| `SparseLm` | Least Squares + quadratic priors | Smooth bijection + ties | Matrix-free CSR Jacobi-PCG | Large sparse / banded Jacobians ($p \gtrsim 200$) |
+| `SparseLm` | Least Squares + quadratic priors | Smooth bijection + ties | Matrix-free CSR Jacobi-PCG + column graph coloring | Large sparse / banded Jacobians ($p \gtrsim 200$) |
 | `Lbfgs` | All objectives + MAP priors | Smooth bijection + ties | Exact gradient | High-dimensional smooth objectives ($O(m \cdot p)$) |
 | `LbfgsB` | All objectives + MAP priors | Native projected box bounds + ties | Exact gradient | High-dimensional active-set bounded problems |
 | `NelderMead` | All objectives + MAP priors | Smooth bijection + ties | Derivative-free | Non-smooth or noisy objectives |

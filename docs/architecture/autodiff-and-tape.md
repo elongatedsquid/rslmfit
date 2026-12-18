@@ -6,7 +6,7 @@ Covers `special.rs`, `autodiff.rs`, `component.rs`, `expr.rs`, and `tape.rs`: ho
 flowchart TD
     subgraph MATH["Special Math & Forward Autodiff"]
         SP["special.rs (erf · erfc · erfcx · erf_deriv · erfcx_deriv · erfcx_deriv2 · faddeeva_w)"]
-        SC["autodiff.rs :: Scalar trait (f64 · Dual · Jet2)"]
+        SC["autodiff.rs :: Scalar trait (f64 · Dual · Jet2 · ln_gamma · digamma · atan2 · hypot · mixed f64 ops)"]
         DUAL["Dual (1st-order forward AD for exact Jacobians)"]
         JET2["Jet2 (2nd-order directional jet for geodesic acceleration)"]
     end
@@ -15,19 +15,19 @@ flowchart TD
         SPEC["ParamSpec · DerivedSpec · ParamLinearity (Linear vs Nonlinear for VarPro)"]
         CT["Component trait (eval_f64 · eval_dual · eval_jet2 · param_specs · derived_specs)"]
         AK["AnalyticKernel trait + DualComponent adapter (auto-generates Dual & Jet2)"]
-        FD["FdComponent + FdMode (finite-difference wrapper for black-box f64 functions)"]
+        FD["FdComponent + FdMode (Forward / Central / Ridders FD) + FixedCurve (zero-param template)"]
         MD["MapDomain (domain coordinate adapter X -> U)"]
     end
 
     subgraph DAG["Algebraic Expression DAG (expr.rs)"]
-        NODE["ExprNode (Leaf Component · Neg · BinaryOp + - * /)"]
-        MODEL["Model (operator overloading + - * / += Iterator::sum · make_params · compile · fit)"]
+        NODE["ExprNode (Leaf Component · Neg · BinaryOp + - * / · Convolve1D)"]
+        MODEL["Model (operator overloading + - * / f64 ops · convolve · sum · make_params · compile · fit)"]
     end
 
     subgraph TAPE["Compiled Bytecode Tape (tape.rs)"]
         LEAF["CompiledLeaf (bound component + parameter slot indices)"]
-        OP["TapeOp (flat post-order bytecode instructions)"]
-        CMOD["CompiledModel (Send + Sync · ParamMapping · CompiledLeaves · TapeOps · zero-alloc eval_value / eval_jacobian / eval_jet2)"]
+        OP["TapeOp (flat post-order bytecode + Copy for Arc::as_ptr DAG CSE)"]
+        CMOD["CompiledModel (Send + Sync · ParamMapping · CompiledLeaves · TapeOps · is_jointly_linear · zero-alloc eval)"]
         SCR["EvalScratch (reusable per-thread heap slab: value · derivative · leaf buffers)"]
     end
 

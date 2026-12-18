@@ -692,7 +692,7 @@ fn phase7_audit_gls_bootstrap_mismatched_weights_extreme_scales_and_rank_deficie
         .unwrap();
     assert_eq!(boot_gls.n_converged, 25);
 
-    // 3. Extreme-scale invariance (1e-10 and 1e10) for QR-LM, Trf, and ODR.
+    // 3. Extreme-scale invariance (1e-10 and 1e10) for QR-LM and Trf.
     for &scale in &[1e-10_f64, 1e10_f64] {
         let ys: Vec<f64> = x.iter().map(|&xi| scale * (2.0 * xi + 3.0)).collect();
         let mut ps = model.make_params().unwrap();

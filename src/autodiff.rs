@@ -82,7 +82,7 @@ pub trait Scalar:
     fn erfc(self) -> Self;
     /// Scaled complementary error function $\operatorname{erfcx}(x) = e^{x^2}\operatorname{erfc}(x)$.
     fn erfcx(self) -> Self;
-    /// Cube root $\sqrt[3]{x}$.
+    /// Cube root $x^{1/3}$.
     fn cbrt(self) -> Self;
     /// Euclidean norm $\sqrt{x^2 + y^2}$ without overflow/underflow.
     fn hypot(self, other: Self) -> Self;

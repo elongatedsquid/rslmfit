@@ -4,7 +4,7 @@
 //! [`MultiOutputModel`] lifts $D$ coupled `Model<X>` channels into a single
 //! `Model<ChannelPoint<X>>` so all channels share parameters and ties freely and
 //! work natively with every solver, exact `Dual`/`Jet2` autodiff, `Weights::Covariance`,
-//! and full [`FitReport`](crate::report::FitReport) inference.
+//! and full [`FitReport`] inference.
 
 use std::sync::Arc;
 

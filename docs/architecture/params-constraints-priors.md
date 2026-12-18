@@ -13,14 +13,14 @@ flowchart TD
     end
 
     subgraph PRIORS["Priors & Regularization (prior.rs)"]
-        PR["Prior (Gaussian · SmoothnessL2 · Custom NonlinearTie)"]
+        PR["Prior (Gaussian · SmoothnessL2 · log_normal · half_normal · student_t · laplace · uniform · Custom / prior_expr!)"]
         PREVAL["eval_priors_cost · add_priors_cost_and_grad · add_priors_normal_equations · append_quadratic_prior_rows"]
     end
 
     subgraph CONST["Constrained Optimization (constraints.rs)"]
-        CENUM["Constraint (Leq NonlinearTie · Eq NonlinearTie)"]
+        CENUM["Constraint (Leq / Eq NonlinearTie · constraint_expr!)"]
         KERN["LinearConstraintKernel · AlPenaltyKernel (implement ScalarTieKernel)"]
-        AL["AugmentedLagrangian (implements Solver · outer multiplier & penalty updates)"]
+        AL["AugmentedLagrangian (add_constraint · outer multiplier/penalty updates · constrained covariance)"]
     end
 
     subgraph ERR["Errors & AD"]

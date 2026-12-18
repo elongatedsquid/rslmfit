@@ -5,9 +5,9 @@ Covers `report.rs`, `confidence.rs`, `bootstrap.rs`, `mcmc.rs`, and `model_selec
 ```mermaid
 flowchart TD
     subgraph REPORT["Fit Report & Diagnostics (report.rs)"]
-        REP["FitReport (compiled · phi · cov_phi · params · covariance · derived · GOF stats · TerminationReason)"]
-        STATS["FitSummary · DerivedValue (delta method) · FTestResult · LrtResult · KaastraGof · FitDiagnostics"]
-        BANDS["prediction / confidence bands · sandwich_covariance · f_test · likelihood_ratio_test · kaastra_gof"]
+        REP["FitReport (compiled · phi · cov_phi · params · covariance · effective_dof · cost_history · derived · GOF · TerminationReason)"]
+        STATS["FitSummary · DerivedValue · SandwichKind (HC0-HC3) · FTestResult · LrtResult · KaastraGof · FitDiagnostics"]
+        BANDS["prediction / confidence bands (with_sigma) · sandwich_covariance_hc · f_test · likelihood_ratio_test · kaastra_gof"]
     end
 
     subgraph CONF["Profile Likelihood & Contours (confidence.rs)"]
@@ -16,13 +16,13 @@ flowchart TD
     end
 
     subgraph BOOT["Bootstrap Resampling (bootstrap.rs)"]
-        BM["BootstrapMethod (Pairs · Residual · ParametricNormal · ParametricPoisson)"]
-        BR["FitReport::bootstrap (BootstrapConfig -> BootstrapResult · BootstrapParamSummary · rayon parallel)"]
+        BM["BootstrapMethod (Pairs · Residual · Wild · ParametricNormal · ParametricPoisson)"]
+        BR["FitReport::bootstrap (BootstrapConfig -> BootstrapResult · percentile + BCa intervals · rayon parallel)"]
     end
 
     subgraph MCMC_SUB["Bayesian MCMC Sampling (mcmc.rs)"]
-        ES["EnsembleSampler (McmcConfig · Goodman-Weare red-black stretch moves · rayon parallel)"]
-        CH["McmcChain · McmcParamSummary (scores eval_scalar_cost_gls + eval_priors_cost + log_jacobian_det)"]
+        ES["EnsembleSampler (McmcConfig · marginalize_sigma · Goodman-Weare stretch moves · rayon parallel)"]
+        CH["McmcChain (eval_derived · split R-hat / ESS) · McmcParamSummary"]
     end
 
     subgraph MSEL["Model Selection & Cross-Validation (model_selection.rs)"]

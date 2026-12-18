@@ -8,10 +8,10 @@ Every module, compiler layer, solver backend, statistical inference engine, and 
 |---|---|
 | Parameters, Ties, Constraints & Priors | [params-constraints-priors.md](architecture/params-constraints-priors.md) — `params`, `constraints`, `prior`, `error` |
 | Autodiff, Special Math & Bytecode Tape | [autodiff-and-tape.md](architecture/autodiff-and-tape.md) — `special`, `autodiff`, `component`, `expr`, `tape` |
-| Models, Multi-Output, Global & ODR | [models-multioutput-global.md](architecture/models-multioutput-global.md) — 9 `models/*`, `multi_output`, `global`, `odr` |
+| Models, Multi-Output, Global & ODR | [models-multioutput-global.md](architecture/models-multioutput-global.md) — 11 `models/*`, `multi_output`, `global`, `odr` |
 | Objectives & 11 Solver Backends | [objectives-and-solvers.md](architecture/objectives-and-solvers.md) — `objective`, `solver`, `solvers/common`, 11 solvers |
 | Inference, Sampling & Model Selection | [inference-sampling-selection.md](architecture/inference-sampling-selection.md) — `report`, `confidence`, `bootstrap`, `mcmc`, `model_selection` |
-| Batch Execution & Test Suites | [batch-and-tests.md](architecture/batch-and-tests.md) — `batch` (`rayon` thread-local `EvalScratch`) & 12 integration suites |
+| Batch Execution & Test Suites | [batch-and-tests.md](architecture/batch-and-tests.md) — `batch` (`rayon` thread-local `EvalScratch`) & 20 integration suites |
 
 ## End-to-End Runtime Execution Flows
 
@@ -29,16 +29,16 @@ Every module, compiler layer, solver backend, statistical inference engine, and 
 ```mermaid
 flowchart TD
     subgraph API["1. Modeling & Parameterization"]
-        MOD["models/* (9 built-in families) + custom Component / DualComponent / FdComponent"]
-        EXPR["expr.rs (Model algebraic DAG: + - * / sum)"]
-        PAR["params.rs (Parameters · Tie · BoundTransform · ParamMapping)"]
-        CON["prior.rs (Prior) + constraints.rs (Constraint · AugmentedLagrangian)"]
+        MOD["models/* (11 built-in families) + Component / DualComponent / FdComponent / FixedCurve"]
+        EXPR["expr.rs (Model algebraic DAG: + - * / scalar ops · convolve · sum)"]
+        PAR["params.rs (Parameters · Tie / tie_expr! · BoundTransform · ParamMapping)"]
+        CON["prior.rs (Prior / prior_expr!) + constraints.rs (Constraint / constraint_expr! · AugmentedLagrangian)"]
     end
 
     subgraph COMP["2. Zero-Allocation Compilation & Differentiation"]
         SPEC["special.rs (erf · erfc · erfcx · faddeeva_w)"]
-        AD["autodiff.rs (Scalar · Dual 1st-order · Jet2 2nd-order)"]
-        TAPE["tape.rs (CompiledModel bytecode tape + reusable EvalScratch slab)"]
+        AD["autodiff.rs (Scalar extended math · Dual 1st-order · Jet2 2nd-order · mixed f64 ops)"]
+        TAPE["tape.rs (CompiledModel bytecode tape with DAG CSE + reusable EvalScratch slab)"]
     end
 
     subgraph SOLVE["3. Objectives & Optimization Engine"]
@@ -56,10 +56,10 @@ flowchart TD
     end
 
     subgraph INFER["5. Reports, Uncertainty, Sampling & Model Selection"]
-        REP["report.rs (FitReport · covariance · delta-method DerivedValue · F-test · LRT · Kaastra GOF)"]
+        REP["report.rs (FitReport · effective_dof · SandwichKind HC0-HC3 · DerivedValue · F-test · LRT · Kaastra GOF)"]
         CONF["confidence.rs (1D ProfileInterval · 2D ConfidenceContour2D / ProfileContourGrid2D)"]
-        BOOT["bootstrap.rs (Pairs · Residual · ParametricNormal · ParametricPoisson)"]
-        MCMC["mcmc.rs (EnsembleSampler · Goodman-Weare red-black stretch moves)"]
+        BOOT["bootstrap.rs (Pairs · Residual · Wild · ParametricNormal · ParametricPoisson · BCa)"]
+        MCMC["mcmc.rs (EnsembleSampler · Goodman-Weare stretch · marginalize_sigma · eval_derived)"]
         MSEL["model_selection.rs (compare_models AIC/AICc/BIC · cross_validate KFold/LOO)"]
     end
 
