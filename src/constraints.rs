@@ -15,6 +15,129 @@ use crate::solver::{FitProblem, Solver};
 use crate::solvers::common::build_report;
 use crate::tape::{CompiledModel, EvalScratch};
 
+/// Construct a differentiable [`Constraint`] (`eq` for $c(\theta) = 0$ or `leq` for $c(\theta) \le 0$)
+/// from an inline expression generic over [`Scalar`](crate::autodiff::Scalar).
+///
+/// Supports either slice syntax `constraint_expr!(eq [p1, p2], |v| ...)` or named-argument
+/// syntax `constraint_expr!(eq [p1, p2] => |a, b| ...)` (and identically with `leq`).
+#[macro_export]
+macro_rules! constraint_expr {
+    (eq [$($dep:expr),+ $(,)?], |$v:ident| $body:expr) => {{
+        let tie = $crate::tie_expr!([$($dep),+], |$v| $body);
+        match tie {
+            $crate::params::Tie::Expr(nl) => $crate::constraints::Constraint {
+                kind: $crate::constraints::ConstraintKind::Equality,
+                expr: nl,
+            },
+            _ => unreachable!(),
+        }
+    }};
+    (leq [$($dep:expr),+ $(,)?], |$v:ident| $body:expr) => {{
+        let tie = $crate::tie_expr!([$($dep),+], |$v| $body);
+        match tie {
+            $crate::params::Tie::Expr(nl) => $crate::constraints::Constraint {
+                kind: $crate::constraints::ConstraintKind::InequalityLeq,
+                expr: nl,
+            },
+            _ => unreachable!(),
+        }
+    }};
+    (eq [$($dep:expr),+ $(,)?] => |$($arg:ident),+ $(,)?| $body:expr) => {{
+        #[derive(Debug)]
+        struct InlineConstraintKernel;
+        impl $crate::params::ScalarTieKernel for InlineConstraintKernel {
+            fn eval_f64(&self, __args: &[f64]) -> f64 {
+                #[allow(dead_code)]
+                type S = f64;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                let mut __idx = 0_usize;
+                $(
+                    let $arg = __args[__idx];
+                    #[allow(unused_assignments)]
+                    { __idx += 1; }
+                )+
+                $body
+            }
+            fn eval_dual(&self, __args: &[$crate::autodiff::Dual]) -> $crate::autodiff::Dual {
+                #[allow(dead_code)]
+                type S = $crate::autodiff::Dual;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                let mut __idx = 0_usize;
+                $(
+                    let $arg = __args[__idx];
+                    #[allow(unused_assignments)]
+                    { __idx += 1; }
+                )+
+                $body
+            }
+            fn eval_jet2(&self, __args: &[$crate::autodiff::Jet2]) -> $crate::autodiff::Jet2 {
+                #[allow(dead_code)]
+                type S = $crate::autodiff::Jet2;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                let mut __idx = 0_usize;
+                $(
+                    let $arg = __args[__idx];
+                    #[allow(unused_assignments)]
+                    { __idx += 1; }
+                )+
+                $body
+            }
+        }
+        let deps: Vec<String> = vec![$($crate::params::ParamKey::as_param_name(&$dep).to_owned()),+];
+        $crate::constraints::Constraint::eq(deps, InlineConstraintKernel)
+    }};
+    (leq [$($dep:expr),+ $(,)?] => |$($arg:ident),+ $(,)?| $body:expr) => {{
+        #[derive(Debug)]
+        struct InlineConstraintKernel;
+        impl $crate::params::ScalarTieKernel for InlineConstraintKernel {
+            fn eval_f64(&self, __args: &[f64]) -> f64 {
+                #[allow(dead_code)]
+                type S = f64;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                let mut __idx = 0_usize;
+                $(
+                    let $arg = __args[__idx];
+                    #[allow(unused_assignments)]
+                    { __idx += 1; }
+                )+
+                $body
+            }
+            fn eval_dual(&self, __args: &[$crate::autodiff::Dual]) -> $crate::autodiff::Dual {
+                #[allow(dead_code)]
+                type S = $crate::autodiff::Dual;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                let mut __idx = 0_usize;
+                $(
+                    let $arg = __args[__idx];
+                    #[allow(unused_assignments)]
+                    { __idx += 1; }
+                )+
+                $body
+            }
+            fn eval_jet2(&self, __args: &[$crate::autodiff::Jet2]) -> $crate::autodiff::Jet2 {
+                #[allow(dead_code)]
+                type S = $crate::autodiff::Jet2;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                let mut __idx = 0_usize;
+                $(
+                    let $arg = __args[__idx];
+                    #[allow(unused_assignments)]
+                    { __idx += 1; }
+                )+
+                $body
+            }
+        }
+        let deps: Vec<String> = vec![$($crate::params::ParamKey::as_param_name(&$dep).to_owned()),+];
+        $crate::constraints::Constraint::leq(deps, InlineConstraintKernel)
+    }};
+}
+
 /// General differentiable parameter constraint.
 #[derive(Debug, Clone)]
 pub enum Constraint {
@@ -211,6 +334,12 @@ impl<S> AugmentedLagrangian<S> {
             max_rho: 1e10,
             tol: 1e-7,
         }
+    }
+
+    /// Append an additional [`Constraint`] to this solver.
+    pub fn add_constraint(mut self, constraint: Constraint) -> Self {
+        self.constraints.push(constraint);
+        self
     }
 
     /// Set the primal feasibility tolerance.

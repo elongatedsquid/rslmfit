@@ -82,12 +82,94 @@ pub trait Scalar:
     fn erfc(self) -> Self;
     /// Scaled complementary error function $\operatorname{erfcx}(x) = e^{x^2}\operatorname{erfc}(x)$.
     fn erfcx(self) -> Self;
+    /// Cube root $\sqrt[3]{x}$.
+    fn cbrt(self) -> Self;
+    /// Euclidean norm $\sqrt{x^2 + y^2}$ without overflow/underflow.
+    fn hypot(self, other: Self) -> Self;
+    /// Four-quadrant inverse tangent $\operatorname{atan2}(y, x)$ (`self.atan2(x)`).
+    fn atan2(self, x: Self) -> Self;
+    /// Elementwise minimum $\min(x, y)$.
+    fn min(self, other: Self) -> Self;
+    /// Elementwise maximum $\max(x, y)$.
+    fn max(self, other: Self) -> Self;
+    /// Clamp `self` to `[lo, hi]`.
+    fn clamp(self, lo: Self, hi: Self) -> Self;
+    /// Reciprocal $1 / x$.
+    fn recip(self) -> Self;
+    /// Base-2 exponential $2^x$.
+    fn exp2(self) -> Self;
+    /// Base-2 logarithm $\log_2(x)$.
+    fn log2(self) -> Self;
+    /// Base-10 logarithm $\log_{10}(x)$.
+    fn log10(self) -> Self;
+    /// Inverse hyperbolic sine $\operatorname{asinh}(x)$.
+    fn asinh(self) -> Self;
+    /// Inverse hyperbolic cosine $\operatorname{acosh}(x)$.
+    fn acosh(self) -> Self;
+    /// Inverse hyperbolic tangent $\operatorname{atanh}(x)$.
+    fn atanh(self) -> Self;
+    /// Log-gamma function $\ln\Gamma(x)$ for $x > 0$.
+    fn ln_gamma(self) -> Self;
+    /// Digamma function $\psi(x) = \frac{d}{dx}\ln\Gamma(x)$ for $x > 0$.
+    fn digamma(self) -> Self;
 
     /// Fused multiply-add `self * a + b`.
     #[inline]
     fn mul_add(self, a: Self, b: Self) -> Self {
         self * a + b
     }
+}
+
+/// Trigamma function $\psi_1(x) = \frac{d}{dx}\psi(x)$ for $x > 0$ (exact to ~1e-15).
+fn trigamma_f64(mut x: f64) -> f64 {
+    if !x.is_finite() || x <= 0.0 {
+        return f64::NAN;
+    }
+    let mut acc = 0.0_f64;
+    loop {
+        if x >= 8.0 {
+            break;
+        }
+        acc += 1.0 / (x * x);
+        x += 1.0;
+    }
+    let inv = 1.0 / x;
+    let inv2 = inv * inv;
+    let poly = inv2.mul_add(
+        inv2.mul_add(
+            inv2.mul_add(inv2.mul_add(5.0 / 66.0, -1.0 / 30.0), 1.0 / 42.0),
+            -1.0 / 30.0,
+        ),
+        1.0 / 6.0,
+    );
+    let asymp = (inv * inv2).mul_add(poly, 0.5_f64.mul_add(inv2, inv));
+    acc + asymp
+}
+
+/// Tetragamma function $\psi_2(x) = \frac{d^2}{dx^2}\psi(x)$ for $x > 0$ (exact to ~1e-15).
+fn tetragamma_f64(mut x: f64) -> f64 {
+    if !x.is_finite() || x <= 0.0 {
+        return f64::NAN;
+    }
+    let mut acc = 0.0_f64;
+    loop {
+        if x >= 8.0 {
+            break;
+        }
+        acc -= 2.0 / (x * x * x);
+        x += 1.0;
+    }
+    let inv = 1.0 / x;
+    let inv2 = inv * inv;
+    let poly = inv2.mul_add(
+        inv2.mul_add(
+            inv2.mul_add(inv2.mul_add(5.0 / 6.0, -3.0 / 10.0), 1.0 / 6.0),
+            -1.0 / 6.0,
+        ),
+        0.5,
+    );
+    let asymp = (inv2 * inv2).mul_add(-poly, inv.mul_add(-inv2, -inv2));
+    acc + asymp
 }
 
 impl Scalar for f64 {
@@ -182,6 +264,66 @@ impl Scalar for f64 {
     #[inline]
     fn erfcx(self) -> Self {
         special::erfcx(self)
+    }
+    #[inline]
+    fn cbrt(self) -> Self {
+        Self::cbrt(self)
+    }
+    #[inline]
+    fn hypot(self, other: Self) -> Self {
+        Self::hypot(self, other)
+    }
+    #[inline]
+    fn atan2(self, x: Self) -> Self {
+        Self::atan2(self, x)
+    }
+    #[inline]
+    fn min(self, other: Self) -> Self {
+        Self::min(self, other)
+    }
+    #[inline]
+    fn max(self, other: Self) -> Self {
+        Self::max(self, other)
+    }
+    #[inline]
+    fn clamp(self, lo: Self, hi: Self) -> Self {
+        Self::clamp(self, lo, hi)
+    }
+    #[inline]
+    fn recip(self) -> Self {
+        Self::recip(self)
+    }
+    #[inline]
+    fn exp2(self) -> Self {
+        Self::exp2(self)
+    }
+    #[inline]
+    fn log2(self) -> Self {
+        Self::log2(self)
+    }
+    #[inline]
+    fn log10(self) -> Self {
+        Self::log10(self)
+    }
+    #[inline]
+    fn asinh(self) -> Self {
+        Self::asinh(self)
+    }
+    #[inline]
+    fn acosh(self) -> Self {
+        Self::acosh(self)
+    }
+    #[inline]
+    fn atanh(self) -> Self {
+        Self::atanh(self)
+    }
+    #[inline]
+    fn ln_gamma(self) -> Self {
+        statrs::function::gamma::ln_gamma(self)
+    }
+    #[inline]
+    fn digamma(self) -> Self {
+        statrs::function::gamma::digamma(self)
     }
     #[inline]
     fn mul_add(self, a: Self, b: Self) -> Self {
@@ -446,6 +588,150 @@ impl Scalar for Dual {
     fn erfcx(self) -> Self {
         self.chain(special::erfcx(self.re), special::erfcx_deriv(self.re))
     }
+    #[inline]
+    fn cbrt(self) -> Self {
+        let c = self.re.cbrt();
+        self.chain(c, 1.0 / (3.0 * c * c))
+    }
+    #[inline]
+    fn hypot(self, other: Self) -> Self {
+        let h = self.re.hypot(other.re);
+        if h == 0.0 {
+            return Self::new(0.0, 0.0);
+        }
+        let eps = other.re.mul_add(other.eps, self.re * self.eps) / h;
+        Self::new(h, eps)
+    }
+    #[inline]
+    fn atan2(self, x: Self) -> Self {
+        let val = self.re.atan2(x.re);
+        let r2 = self.re.mul_add(self.re, x.re * x.re);
+        let eps = if r2 == 0.0 {
+            0.0
+        } else {
+            x.re.mul_add(self.eps, -(self.re * x.eps)) / r2
+        };
+        Self::new(val, eps)
+    }
+    #[inline]
+    fn min(self, other: Self) -> Self {
+        if self.re <= other.re { self } else { other }
+    }
+    #[inline]
+    fn max(self, other: Self) -> Self {
+        if self.re >= other.re { self } else { other }
+    }
+    #[inline]
+    fn clamp(self, lo: Self, hi: Self) -> Self {
+        if self.re < lo.re {
+            lo
+        } else if self.re > hi.re {
+            hi
+        } else {
+            self
+        }
+    }
+    #[inline]
+    fn recip(self) -> Self {
+        let inv = self.re.recip();
+        self.chain(inv, -(inv * inv))
+    }
+    #[inline]
+    fn exp2(self) -> Self {
+        let v = self.re.exp2();
+        self.chain(v, v * std::f64::consts::LN_2)
+    }
+    #[inline]
+    fn log2(self) -> Self {
+        self.chain(self.re.log2(), 1.0 / (self.re * std::f64::consts::LN_2))
+    }
+    #[inline]
+    fn log10(self) -> Self {
+        self.chain(self.re.log10(), 1.0 / (self.re * std::f64::consts::LN_10))
+    }
+    #[inline]
+    fn asinh(self) -> Self {
+        self.chain(self.re.asinh(), 1.0 / self.re.hypot(1.0))
+    }
+    #[inline]
+    fn acosh(self) -> Self {
+        self.chain(self.re.acosh(), 1.0 / self.re.mul_add(self.re, -1.0).sqrt())
+    }
+    #[inline]
+    fn atanh(self) -> Self {
+        self.chain(self.re.atanh(), 1.0 / self.re.mul_add(-self.re, 1.0))
+    }
+    #[inline]
+    fn ln_gamma(self) -> Self {
+        self.chain(
+            statrs::function::gamma::ln_gamma(self.re),
+            statrs::function::gamma::digamma(self.re),
+        )
+    }
+    #[inline]
+    fn digamma(self) -> Self {
+        self.chain(
+            statrs::function::gamma::digamma(self.re),
+            trigamma_f64(self.re),
+        )
+    }
+}
+
+impl Add<f64> for Dual {
+    type Output = Self;
+    #[inline]
+    fn add(self, rhs: f64) -> Self {
+        Self::new(self.re + rhs, self.eps)
+    }
+}
+impl Add<Dual> for f64 {
+    type Output = Dual;
+    #[inline]
+    fn add(self, rhs: Dual) -> Dual {
+        Dual::new(self + rhs.re, rhs.eps)
+    }
+}
+impl Sub<f64> for Dual {
+    type Output = Self;
+    #[inline]
+    fn sub(self, rhs: f64) -> Self {
+        Self::new(self.re - rhs, self.eps)
+    }
+}
+impl Sub<Dual> for f64 {
+    type Output = Dual;
+    #[inline]
+    fn sub(self, rhs: Dual) -> Dual {
+        Dual::new(self - rhs.re, -rhs.eps)
+    }
+}
+impl Mul<f64> for Dual {
+    type Output = Self;
+    #[inline]
+    fn mul(self, rhs: f64) -> Self {
+        Self::new(self.re * rhs, self.eps * rhs)
+    }
+}
+impl Mul<Dual> for f64 {
+    type Output = Dual;
+    #[inline]
+    fn mul(self, rhs: Dual) -> Dual {
+        Dual::new(self * rhs.re, self * rhs.eps)
+    }
+}
+impl Div<f64> for Dual {
+    type Output = Self;
+    #[inline]
+    fn div(self, rhs: f64) -> Self {
+        Self::new(self.re / rhs, self.eps / rhs)
+    }
+}
+impl Div<Dual> for f64 {
+    type Output = Dual;
+    #[inline]
+    fn div(self, rhs: Dual) -> Dual {
+        Dual::constant(self) / rhs
+    }
 }
 
 // ===========================================================================
@@ -476,6 +762,16 @@ impl Jet2 {
         Self {
             val,
             d1: 0.0,
+            d2: 0.0,
+        }
+    }
+
+    /// Construct an independent variable jet with unit first derivative and zero second derivative.
+    #[inline]
+    pub const fn variable(val: f64) -> Self {
+        Self {
+            val,
+            d1: 1.0,
             d2: 0.0,
         }
     }
@@ -746,6 +1042,173 @@ impl Scalar for Jet2 {
         let g1 = special::erfcx_deriv(self.val);
         let g2 = special::erfcx_deriv2(self.val);
         self.chain(g0, g1, g2)
+    }
+    #[inline]
+    fn cbrt(self) -> Self {
+        let c = self.val.cbrt();
+        let g1 = 1.0 / (3.0 * c * c);
+        let g2 = -2.0 / (9.0 * c * c * self.val);
+        self.chain(c, g1, g2)
+    }
+    #[inline]
+    fn hypot(self, other: Self) -> Self {
+        let h = self.val.hypot(other.val);
+        if h == 0.0 {
+            return Self::constant(0.0);
+        }
+        let d1 = self.val.mul_add(self.d1, other.val * other.d1) / h;
+        let num2 = self.d1.mul_add(
+            self.d1,
+            other.d1.mul_add(
+                other.d1,
+                d1.mul_add(-d1, self.val.mul_add(self.d2, other.val * other.d2)),
+            ),
+        );
+        Self::new(h, d1, num2 / h)
+    }
+    #[inline]
+    fn atan2(self, x: Self) -> Self {
+        let val = self.val.atan2(x.val);
+        let r2 = self.val.mul_add(self.val, x.val * x.val);
+        if r2 == 0.0 {
+            return Self::new(val, 0.0, 0.0);
+        }
+        let u = x.val.mul_add(self.d1, -(self.val * x.d1));
+        let u1 = x.val.mul_add(self.d2, -(self.val * x.d2));
+        let r2_1 = 2.0 * self.val.mul_add(self.d1, x.val * x.d1);
+        let d1 = u / r2;
+        let d2 = u1.mul_add(r2, -(u * r2_1)) / (r2 * r2);
+        Self::new(val, d1, d2)
+    }
+    #[inline]
+    fn min(self, other: Self) -> Self {
+        if self.val <= other.val { self } else { other }
+    }
+    #[inline]
+    fn max(self, other: Self) -> Self {
+        if self.val >= other.val { self } else { other }
+    }
+    #[inline]
+    fn clamp(self, lo: Self, hi: Self) -> Self {
+        if self.val < lo.val {
+            lo
+        } else if self.val > hi.val {
+            hi
+        } else {
+            self
+        }
+    }
+    #[inline]
+    fn recip(self) -> Self {
+        let inv = self.val.recip();
+        let inv2 = inv * inv;
+        self.chain(inv, -inv2, 2.0 * inv2 * inv)
+    }
+    #[inline]
+    fn exp2(self) -> Self {
+        let v = self.val.exp2();
+        let ln2 = std::f64::consts::LN_2;
+        self.chain(v, v * ln2, v * ln2 * ln2)
+    }
+    #[inline]
+    fn log2(self) -> Self {
+        let inv = 1.0 / (self.val * std::f64::consts::LN_2);
+        self.chain(self.val.log2(), inv, -inv / self.val)
+    }
+    #[inline]
+    fn log10(self) -> Self {
+        let inv = 1.0 / (self.val * std::f64::consts::LN_10);
+        self.chain(self.val.log10(), inv, -inv / self.val)
+    }
+    #[inline]
+    fn asinh(self) -> Self {
+        let r2 = self.val.mul_add(self.val, 1.0);
+        let r = r2.sqrt();
+        self.chain(self.val.asinh(), 1.0 / r, -self.val / (r * r2))
+    }
+    #[inline]
+    fn acosh(self) -> Self {
+        let r2 = self.val.mul_add(self.val, -1.0);
+        let r = r2.sqrt();
+        self.chain(self.val.acosh(), 1.0 / r, -self.val / (r * r2))
+    }
+    #[inline]
+    fn atanh(self) -> Self {
+        let d = self.val.mul_add(-self.val, 1.0);
+        self.chain(self.val.atanh(), 1.0 / d, (2.0 * self.val) / (d * d))
+    }
+    #[inline]
+    fn ln_gamma(self) -> Self {
+        self.chain(
+            statrs::function::gamma::ln_gamma(self.val),
+            statrs::function::gamma::digamma(self.val),
+            trigamma_f64(self.val),
+        )
+    }
+    #[inline]
+    fn digamma(self) -> Self {
+        self.chain(
+            statrs::function::gamma::digamma(self.val),
+            trigamma_f64(self.val),
+            tetragamma_f64(self.val),
+        )
+    }
+}
+
+impl Add<f64> for Jet2 {
+    type Output = Self;
+    #[inline]
+    fn add(self, rhs: f64) -> Self {
+        Self::new(self.val + rhs, self.d1, self.d2)
+    }
+}
+impl Add<Jet2> for f64 {
+    type Output = Jet2;
+    #[inline]
+    fn add(self, rhs: Jet2) -> Jet2 {
+        Jet2::new(self + rhs.val, rhs.d1, rhs.d2)
+    }
+}
+impl Sub<f64> for Jet2 {
+    type Output = Self;
+    #[inline]
+    fn sub(self, rhs: f64) -> Self {
+        Self::new(self.val - rhs, self.d1, self.d2)
+    }
+}
+impl Sub<Jet2> for f64 {
+    type Output = Jet2;
+    #[inline]
+    fn sub(self, rhs: Jet2) -> Jet2 {
+        Jet2::new(self - rhs.val, -rhs.d1, -rhs.d2)
+    }
+}
+impl Mul<f64> for Jet2 {
+    type Output = Self;
+    #[inline]
+    fn mul(self, rhs: f64) -> Self {
+        Self::new(self.val * rhs, self.d1 * rhs, self.d2 * rhs)
+    }
+}
+impl Mul<Jet2> for f64 {
+    type Output = Jet2;
+    #[inline]
+    fn mul(self, rhs: Jet2) -> Jet2 {
+        Jet2::new(self * rhs.val, self * rhs.d1, self * rhs.d2)
+    }
+}
+impl Div<f64> for Jet2 {
+    type Output = Self;
+    #[inline]
+    fn div(self, rhs: f64) -> Self {
+        Self::new(self.val / rhs, self.d1 / rhs, self.d2 / rhs)
+    }
+}
+impl Div<Jet2> for f64 {
+    type Output = Jet2;
+    #[inline]
+    fn div(self, rhs: Jet2) -> Jet2 {
+        Jet2::constant(self) / rhs
     }
 }
 

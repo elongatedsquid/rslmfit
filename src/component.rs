@@ -853,3 +853,77 @@ where
         true
     }
 }
+
+// ===========================================================================
+// FixedCurve: Zero-parameter fixed template / envelope component
+// ===========================================================================
+
+/// Zero-parameter [`Component<X>`] evaluating a fixed user function $g(x)$
+/// (e.g., an instrumental template, response curve, or fixed envelope).
+///
+/// Composes directly in model algebra (e.g. `amp * Model::leaf(FixedCurve::new(...)) + bkg`)
+/// with zero free parameters and exact `f64`/`Dual`/`Jet2` evaluation.
+#[derive(Clone)]
+pub struct FixedCurve<X: Copy + Send + Sync + 'static = f64> {
+    prefix: String,
+    eval_fn: Arc<dyn Fn(X) -> f64 + Send + Sync>,
+}
+
+impl<X: Copy + Send + Sync + 'static> std::fmt::Debug for FixedCurve<X> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FixedCurve")
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<X: Copy + Send + Sync + 'static> FixedCurve<X> {
+    /// Create a new zero-parameter [`FixedCurve`] component with the given `prefix` and `eval_fn`.
+    pub fn new(
+        prefix: impl Into<String>,
+        eval_fn: impl Fn(X) -> f64 + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            prefix: prefix.into(),
+            eval_fn: Arc::new(eval_fn),
+        }
+    }
+}
+
+impl<X: Copy + Send + Sync + 'static> Component<X> for FixedCurve<X> {
+    fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    fn kind_name(&self) -> &'static str {
+        "FixedCurve"
+    }
+
+    fn param_specs(&self) -> &[ParamSpec] {
+        &[]
+    }
+
+    fn eval_into(&self, x: &[X], _local_params: &[f64], out: &mut [f64]) {
+        for (&xi, oi) in x.iter().zip(out.iter_mut()) {
+            *oi = (self.eval_fn)(xi);
+        }
+    }
+
+    fn eval_and_jacobian_into(
+        &self,
+        x: &[X],
+        _local_params: &[f64],
+        out: &mut [f64],
+        _jac_col_major: &mut [f64],
+    ) -> bool {
+        self.eval_into(x, &[], out);
+        true
+    }
+
+    fn eval_jet2_into(&self, x: &[X], _local_jets: &[Jet2], out: &mut [Jet2]) -> bool {
+        for (&xi, oi) in x.iter().zip(out.iter_mut()) {
+            *oi = Jet2::constant((self.eval_fn)(xi));
+        }
+        true
+    }
+}

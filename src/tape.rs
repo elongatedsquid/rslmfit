@@ -5,7 +5,7 @@
 //! are resolved once at compile time so every solver iteration runs with
 //! **zero heap allocations**.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::autodiff::{Dual, Jet2};
@@ -31,6 +31,10 @@ pub(crate) enum TapeOp {
     },
     Neg {
         reg: usize,
+    },
+    Copy {
+        src_reg: usize,
+        dst_reg: usize,
     },
     Binary {
         op: BinaryOp,
@@ -73,24 +77,47 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
 
         let mapping = ParamMapping::compile(&required_names, params)?;
 
-        // 2. Flatten ExprNode DAG into post-order tape with stack register recycling
+        // 2. Detect shared Arc<ExprNode<X>> subexpressions for DAG CSE
+        let mut node_counts: HashMap<usize, usize> = HashMap::new();
+        count_expr_nodes(&model.root, &mut node_counts);
+        let mut cse_slots: HashMap<usize, usize> = HashMap::new();
+        let mut next_cache_reg = 1_usize;
+        for (&ptr, &cnt) in &node_counts {
+            if cnt > 1 {
+                cse_slots.insert(ptr, next_cache_reg);
+                next_cache_reg += 1;
+            }
+        }
+        let n_cse = cse_slots.len();
+
+        // 3. Flatten ExprNode DAG into post-order tape with stack register recycling + CSE cache
         let mut leaves: Vec<CompiledLeaf<X>> = Vec::with_capacity(raw_leaves.len());
         let mut ops: Vec<TapeOp> = Vec::new();
-        let mut stack_top = 0_usize;
-        let mut max_regs = 0_usize;
+        let stack_base = if n_cse > 0 { 1 + n_cse } else { 0 };
+        let mut stack_top = stack_base;
+        let mut max_regs = stack_base;
         let mut max_leaf_params = 0_usize;
         let mut is_additive = true;
+        let mut cse_computed: HashMap<usize, bool> = HashMap::new();
 
-        emit_node(
-            &model.root,
-            &mapping,
-            &mut leaves,
-            &mut ops,
-            &mut stack_top,
-            &mut max_regs,
-            &mut max_leaf_params,
-            &mut is_additive,
-        )?;
+        let mut emit_ctx = EmitCtx {
+            mapping: &mapping,
+            leaves: &mut leaves,
+            ops: &mut ops,
+            stack_top: &mut stack_top,
+            max_regs: &mut max_regs,
+            max_leaf_params: &mut max_leaf_params,
+            is_additive: &mut is_additive,
+            cse_slots: &cse_slots,
+            cse_computed: &mut cse_computed,
+        };
+        emit_node(&model.root, &mut emit_ctx)?;
+        if n_cse > 0 {
+            ops.push(TapeOp::Copy {
+                src_reg: stack_base,
+                dst_reg: 0,
+            });
+        }
 
         Ok(Self {
             source_model: model.clone(),
@@ -195,6 +222,10 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                     reg_lin[dst_reg] = lin;
                 }
                 TapeOp::Neg { .. } => {}
+                TapeOp::Copy { src_reg, dst_reg } => {
+                    reg_dep[dst_reg] = reg_dep[src_reg];
+                    reg_lin[dst_reg] = reg_lin[src_reg];
+                }
                 TapeOp::Binary {
                     op,
                     lhs_reg,
@@ -305,6 +336,13 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                     let dst = &mut scratch.reg_vals[reg * m..(reg + 1) * m];
                     for v in dst.iter_mut() {
                         *v = -*v;
+                    }
+                }
+                TapeOp::Copy { src_reg, dst_reg } => {
+                    if src_reg != dst_reg {
+                        scratch
+                            .reg_vals
+                            .copy_within(src_reg * m..(src_reg + 1) * m, dst_reg * m);
                     }
                 }
                 TapeOp::Binary {
@@ -446,6 +484,17 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                         *j = -*j;
                     }
                 }
+                TapeOp::Copy { src_reg, dst_reg } => {
+                    if src_reg != dst_reg {
+                        scratch
+                            .reg_vals
+                            .copy_within(src_reg * m..(src_reg + 1) * m, dst_reg * m);
+                        scratch.reg_jacs.copy_within(
+                            src_reg * reg_j_stride..(src_reg + 1) * reg_j_stride,
+                            dst_reg * reg_j_stride,
+                        );
+                    }
+                }
                 TapeOp::Binary {
                     op,
                     lhs_reg,
@@ -578,6 +627,13 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                         *v = -*v;
                     }
                 }
+                TapeOp::Copy { src_reg, dst_reg } => {
+                    if src_reg != dst_reg {
+                        scratch
+                            .reg_jets
+                            .copy_within(src_reg * m..(src_reg + 1) * m, dst_reg * m);
+                    }
+                }
                 TapeOp::Binary {
                     op,
                     lhs_reg,
@@ -669,18 +725,58 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn count_expr_nodes<X: Copy + Send + Sync + 'static>(
+    node: &Arc<ExprNode<X>>,
+    counts: &mut HashMap<usize, usize>,
+) {
+    let ptr = Arc::as_ptr(node) as usize;
+    let entry = counts.entry(ptr).or_insert(0);
+    *entry += 1;
+    if *entry > 1 {
+        // Already traversed this shared subtree once.
+        return;
+    }
+    match node.as_ref() {
+        ExprNode::Leaf(_) => {}
+        ExprNode::Neg(inner) => count_expr_nodes(inner, counts),
+        ExprNode::Binary { lhs, rhs, .. } => {
+            count_expr_nodes(lhs, counts);
+            count_expr_nodes(rhs, counts);
+        }
+    }
+}
+
+struct EmitCtx<'a, X: Copy + Send + Sync + 'static> {
+    mapping: &'a ParamMapping,
+    leaves: &'a mut Vec<CompiledLeaf<X>>,
+    ops: &'a mut Vec<TapeOp>,
+    stack_top: &'a mut usize,
+    max_regs: &'a mut usize,
+    max_leaf_params: &'a mut usize,
+    is_additive: &'a mut bool,
+    cse_slots: &'a HashMap<usize, usize>,
+    cse_computed: &'a mut HashMap<usize, bool>,
+}
+
 fn emit_node<X: Copy + Send + Sync + 'static>(
-    node: &ExprNode<X>,
-    mapping: &ParamMapping,
-    leaves: &mut Vec<CompiledLeaf<X>>,
-    ops: &mut Vec<TapeOp>,
-    stack_top: &mut usize,
-    max_regs: &mut usize,
-    max_leaf_params: &mut usize,
-    is_additive: &mut bool,
+    node: &Arc<ExprNode<X>>,
+    ctx: &mut EmitCtx<'_, X>,
 ) -> Result<()> {
-    match node {
+    let ptr = Arc::as_ptr(node) as usize;
+    if let Some(&cache_reg) = ctx.cse_slots.get(&ptr)
+        && ctx.cse_computed.get(&ptr).copied().unwrap_or(false)
+    {
+        let dst_reg = *ctx.stack_top;
+        *ctx.stack_top += 1;
+        *ctx.max_regs = (*ctx.max_regs).max(*ctx.stack_top);
+        ctx.ops.push(TapeOp::Copy {
+            src_reg: cache_reg,
+            dst_reg,
+        });
+        return Ok(());
+    }
+
+    match node.as_ref() {
         ExprNode::Leaf(comp) => {
             let prefix = comp.prefix();
             let specs = comp.param_specs();
@@ -688,72 +784,56 @@ fn emit_node<X: Copy + Send + Sync + 'static>(
             let mut param_linearity = Vec::with_capacity(specs.len());
             for spec in specs {
                 let full = format!("{prefix}{}", spec.name);
-                let idx = mapping
+                let idx = ctx
+                    .mapping
                     .index_of(&full)
                     .ok_or(FitError::UnknownParameter(full))?;
                 param_indices.push(idx);
                 param_linearity.push(spec.linearity);
             }
-            *max_leaf_params = (*max_leaf_params).max(param_indices.len());
-            let leaf_idx = leaves.len();
-            leaves.push(CompiledLeaf {
+            *ctx.max_leaf_params = (*ctx.max_leaf_params).max(param_indices.len());
+            let leaf_idx = ctx.leaves.len();
+            ctx.leaves.push(CompiledLeaf {
                 component: Arc::clone(comp),
                 param_indices,
                 param_linearity,
             });
-            let dst_reg = *stack_top;
-            *stack_top += 1;
-            *max_regs = (*max_regs).max(*stack_top);
-            ops.push(TapeOp::Leaf { leaf_idx, dst_reg });
+            let dst_reg = *ctx.stack_top;
+            *ctx.stack_top += 1;
+            *ctx.max_regs = (*ctx.max_regs).max(*ctx.stack_top);
+            ctx.ops.push(TapeOp::Leaf { leaf_idx, dst_reg });
         }
         ExprNode::Neg(inner) => {
-            emit_node(
-                inner,
-                mapping,
-                leaves,
-                ops,
-                stack_top,
-                max_regs,
-                max_leaf_params,
-                is_additive,
-            )?;
-            let reg = *stack_top - 1;
-            ops.push(TapeOp::Neg { reg });
+            emit_node(inner, ctx)?;
+            let reg = *ctx.stack_top - 1;
+            ctx.ops.push(TapeOp::Neg { reg });
         }
         ExprNode::Binary { op, lhs, rhs } => {
             if matches!(op, BinaryOp::Mul | BinaryOp::Div) {
-                *is_additive = false;
+                *ctx.is_additive = false;
             }
-            emit_node(
-                lhs,
-                mapping,
-                leaves,
-                ops,
-                stack_top,
-                max_regs,
-                max_leaf_params,
-                is_additive,
-            )?;
-            emit_node(
-                rhs,
-                mapping,
-                leaves,
-                ops,
-                stack_top,
-                max_regs,
-                max_leaf_params,
-                is_additive,
-            )?;
-            let rhs_reg = *stack_top - 1;
-            let lhs_reg = *stack_top - 2;
-            *stack_top -= 1;
-            ops.push(TapeOp::Binary {
+            emit_node(lhs, ctx)?;
+            emit_node(rhs, ctx)?;
+            let rhs_reg = *ctx.stack_top - 1;
+            let lhs_reg = *ctx.stack_top - 2;
+            *ctx.stack_top -= 1;
+            ctx.ops.push(TapeOp::Binary {
                 op: *op,
                 lhs_reg,
                 rhs_reg,
             });
         }
     }
+
+    if let Some(&cache_reg) = ctx.cse_slots.get(&ptr) {
+        let result_reg = *ctx.stack_top - 1;
+        ctx.ops.push(TapeOp::Copy {
+            src_reg: result_reg,
+            dst_reg: cache_reg,
+        });
+        ctx.cse_computed.insert(ptr, true);
+    }
+
     Ok(())
 }
 

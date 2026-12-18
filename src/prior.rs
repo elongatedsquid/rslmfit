@@ -14,6 +14,91 @@ use crate::error::{FitError, Result};
 use crate::params::{NonlinearTie, ParamKey, ParamMapping, ScalarTieKernel};
 use crate::tape::EvalScratch;
 
+/// Construct a custom differentiable [`Prior::Custom`] from an inline expression
+/// generic over [`Scalar`](crate::autodiff::Scalar).
+///
+/// Supports either slice syntax `prior_expr!([p1, p2], |v| ...)` or named-argument
+/// syntax `prior_expr!([p1, p2] => |a, b| ...)`.
+#[macro_export]
+macro_rules! prior_expr {
+    ([$($dep:expr),+ $(,)?], |$v:ident| $body:expr) => {{
+        #[derive(Debug)]
+        struct InlinePriorKernel;
+        impl $crate::params::ScalarTieKernel for InlinePriorKernel {
+            fn eval_f64(&self, $v: &[f64]) -> f64 {
+                #[allow(dead_code)]
+                type S = f64;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                $body
+            }
+            fn eval_dual(&self, $v: &[$crate::autodiff::Dual]) -> $crate::autodiff::Dual {
+                #[allow(dead_code)]
+                type S = $crate::autodiff::Dual;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                $body
+            }
+            fn eval_jet2(&self, $v: &[$crate::autodiff::Jet2]) -> $crate::autodiff::Jet2 {
+                #[allow(dead_code)]
+                type S = $crate::autodiff::Jet2;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                $body
+            }
+        }
+        let deps: Vec<String> = vec![$($crate::params::ParamKey::as_param_name(&$dep).to_owned()),+];
+        $crate::prior::Prior::custom(deps, InlinePriorKernel)
+    }};
+    ([$($dep:expr),+ $(,)?] => |$($arg:ident),+ $(,)?| $body:expr) => {{
+        #[derive(Debug)]
+        struct InlinePriorKernel;
+        impl $crate::params::ScalarTieKernel for InlinePriorKernel {
+            fn eval_f64(&self, __args: &[f64]) -> f64 {
+                #[allow(dead_code)]
+                type S = f64;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                let mut __idx = 0_usize;
+                $(
+                    let $arg = __args[__idx];
+                    #[allow(unused_assignments)]
+                    { __idx += 1; }
+                )+
+                $body
+            }
+            fn eval_dual(&self, __args: &[$crate::autodiff::Dual]) -> $crate::autodiff::Dual {
+                #[allow(dead_code)]
+                type S = $crate::autodiff::Dual;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                let mut __idx = 0_usize;
+                $(
+                    let $arg = __args[__idx];
+                    #[allow(unused_assignments)]
+                    { __idx += 1; }
+                )+
+                $body
+            }
+            fn eval_jet2(&self, __args: &[$crate::autodiff::Jet2]) -> $crate::autodiff::Jet2 {
+                #[allow(dead_code)]
+                type S = $crate::autodiff::Jet2;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                let mut __idx = 0_usize;
+                $(
+                    let $arg = __args[__idx];
+                    #[allow(unused_assignments)]
+                    { __idx += 1; }
+                )+
+                $body
+            }
+        }
+        let deps: Vec<String> = vec![$($crate::params::ParamKey::as_param_name(&$dep).to_owned()),+];
+        $crate::prior::Prior::custom(deps, InlinePriorKernel)
+    }};
+}
+
 /// Differentiable negative log-prior / regularization penalty $U(\theta)$ added to
 /// the scalar minimization objective ($\text{cost} \leftarrow \text{cost} + U(\theta)$).
 #[derive(Debug, Clone)]
@@ -150,6 +235,209 @@ impl Prior {
                 .collect(),
             kernel: std::sync::Arc::new(kernel),
         })
+    }
+
+    /// Construct a Log-Normal prior $\ln \theta_j \sim \mathcal{N}(\mu, \sigma^2)$ for $\theta_j > 0$:
+    /// $U(\theta_j) = \ln\theta_j + \frac{1}{2}\left(\frac{\ln\theta_j - \mu}{\sigma}\right)^2$.
+    pub fn log_normal(param: impl ParamKey, mu: f64, sigma: f64) -> Self {
+        #[derive(Debug)]
+        struct LogNormalKernel {
+            mu: f64,
+            inv_sigma: f64,
+        }
+        impl ScalarTieKernel for LogNormalKernel {
+            fn eval_f64(&self, args: &[f64]) -> f64 {
+                if !self.mu.is_finite() || !self.inv_sigma.is_finite() || self.inv_sigma <= 0.0 {
+                    return f64::NAN;
+                }
+                let x = args[0];
+                if x <= 0.0 {
+                    return f64::NAN;
+                }
+                let lx = x.ln();
+                let z = (lx - self.mu) * self.inv_sigma;
+                (0.5 * z).mul_add(z, lx)
+            }
+            fn eval_dual(&self, args: &[Dual]) -> Dual {
+                let x = args[0];
+                if x.re <= 0.0 {
+                    return Dual::constant(f64::NAN);
+                }
+                let lx = crate::autodiff::Scalar::ln(x);
+                let z = (lx - self.mu) * self.inv_sigma;
+                lx + 0.5 * z * z
+            }
+            fn eval_jet2(&self, args: &[Jet2]) -> Jet2 {
+                let x = args[0];
+                if x.val <= 0.0 {
+                    return Jet2::constant(f64::NAN);
+                }
+                let lx = crate::autodiff::Scalar::ln(x);
+                let z = (lx - self.mu) * self.inv_sigma;
+                lx + 0.5 * z * z
+            }
+        }
+        Self::custom(
+            [param],
+            LogNormalKernel {
+                mu,
+                inv_sigma: if sigma > 0.0 { 1.0 / sigma } else { f64::NAN },
+            },
+        )
+    }
+
+    /// Construct a Half-Normal prior $\theta_j \sim \mathcal{N}_+(0, \sigma^2)$ for $\theta_j \ge 0$:
+    /// $U(\theta_j) = \frac{1}{2}(\theta_j / \sigma)^2$ for $\theta_j \ge 0$.
+    pub fn half_normal(param: impl ParamKey, sigma: f64) -> Self {
+        #[derive(Debug)]
+        struct HalfNormalKernel {
+            inv_sigma: f64,
+        }
+        impl ScalarTieKernel for HalfNormalKernel {
+            fn eval_f64(&self, args: &[f64]) -> f64 {
+                if !self.inv_sigma.is_finite() || self.inv_sigma <= 0.0 || args[0] < 0.0 {
+                    return f64::NAN;
+                }
+                let z = args[0] * self.inv_sigma;
+                0.5 * z * z
+            }
+            fn eval_dual(&self, args: &[Dual]) -> Dual {
+                if args[0].re < 0.0 {
+                    return Dual::constant(f64::NAN);
+                }
+                let z = args[0] * self.inv_sigma;
+                0.5 * z * z
+            }
+            fn eval_jet2(&self, args: &[Jet2]) -> Jet2 {
+                if args[0].val < 0.0 {
+                    return Jet2::constant(f64::NAN);
+                }
+                let z = args[0] * self.inv_sigma;
+                0.5 * z * z
+            }
+        }
+        Self::custom(
+            [param],
+            HalfNormalKernel {
+                inv_sigma: if sigma > 0.0 { 1.0 / sigma } else { f64::NAN },
+            },
+        )
+    }
+
+    /// Construct a heavy-tailed Student-$t$ prior $\theta_j \sim t_\nu(\mu, s^2)$:
+    /// $U(\theta_j) = \frac{\nu + 1}{2}\ln\!\left(1 + \frac{(\theta_j - \mu)^2}{\nu s^2}\right)$.
+    pub fn student_t(param: impl ParamKey, mean: f64, scale: f64, nu: f64) -> Self {
+        #[derive(Debug)]
+        struct StudentTKernel {
+            mean: f64,
+            inv_scale: f64,
+            nu: f64,
+        }
+        impl ScalarTieKernel for StudentTKernel {
+            fn eval_f64(&self, args: &[f64]) -> f64 {
+                if !self.mean.is_finite()
+                    || !self.inv_scale.is_finite()
+                    || self.inv_scale <= 0.0
+                    || !self.nu.is_finite()
+                    || self.nu <= 0.0
+                {
+                    return f64::NAN;
+                }
+                let z = (args[0] - self.mean) * self.inv_scale;
+                0.5 * (self.nu + 1.0) * ((z * z) / self.nu).ln_1p()
+            }
+            fn eval_dual(&self, args: &[Dual]) -> Dual {
+                let z = (args[0] - self.mean) * self.inv_scale;
+                0.5 * (self.nu + 1.0) * crate::autodiff::Scalar::ln_1p((z * z) / self.nu)
+            }
+            fn eval_jet2(&self, args: &[Jet2]) -> Jet2 {
+                let z = (args[0] - self.mean) * self.inv_scale;
+                0.5 * (self.nu + 1.0) * crate::autodiff::Scalar::ln_1p((z * z) / self.nu)
+            }
+        }
+        Self::custom(
+            [param],
+            StudentTKernel {
+                mean,
+                inv_scale: if scale > 0.0 { 1.0 / scale } else { f64::NAN },
+                nu,
+            },
+        )
+    }
+
+    /// Construct a smooth Laplace ($L_1$ sparsity) prior $\theta_j \sim \text{Laplace}(\text{loc}, b)$:
+    /// $U(\theta_j) = \frac{\sqrt{(\theta_j - \text{loc})^2 + \epsilon^2}}{b}$ with $\epsilon = 10^{-12} b$.
+    pub fn laplace(param: impl ParamKey, loc: f64, scale: f64) -> Self {
+        #[derive(Debug)]
+        struct LaplaceKernel {
+            loc: f64,
+            inv_scale: f64,
+            eps2: f64,
+        }
+        impl ScalarTieKernel for LaplaceKernel {
+            fn eval_f64(&self, args: &[f64]) -> f64 {
+                if !self.loc.is_finite() || !self.inv_scale.is_finite() || self.inv_scale <= 0.0 {
+                    return f64::NAN;
+                }
+                let d = args[0] - self.loc;
+                d.mul_add(d, self.eps2).sqrt() * self.inv_scale
+            }
+            fn eval_dual(&self, args: &[Dual]) -> Dual {
+                let d = args[0] - self.loc;
+                crate::autodiff::Scalar::sqrt(d * d + self.eps2) * self.inv_scale
+            }
+            fn eval_jet2(&self, args: &[Jet2]) -> Jet2 {
+                let d = args[0] - self.loc;
+                crate::autodiff::Scalar::sqrt(d * d + self.eps2) * self.inv_scale
+            }
+        }
+        let eps = 1e-12 * scale.abs().max(1.0);
+        Self::custom(
+            [param],
+            LaplaceKernel {
+                loc,
+                inv_scale: if scale > 0.0 { 1.0 / scale } else { f64::NAN },
+                eps2: eps * eps,
+            },
+        )
+    }
+
+    /// Construct a flat Uniform box prior on `[min, max]` ($U = 0$ inside, non-finite outside).
+    pub fn uniform(param: impl ParamKey, min: f64, max: f64) -> Self {
+        #[derive(Debug)]
+        struct UniformKernel {
+            min: f64,
+            max: f64,
+        }
+        impl ScalarTieKernel for UniformKernel {
+            fn eval_f64(&self, args: &[f64]) -> f64 {
+                if self.min.is_finite()
+                    && self.max.is_finite()
+                    && self.min < self.max
+                    && args[0] >= self.min
+                    && args[0] <= self.max
+                {
+                    0.0
+                } else {
+                    f64::NAN
+                }
+            }
+            fn eval_dual(&self, args: &[Dual]) -> Dual {
+                if args[0].re >= self.min && args[0].re <= self.max {
+                    Dual::constant(0.0)
+                } else {
+                    Dual::constant(f64::NAN)
+                }
+            }
+            fn eval_jet2(&self, args: &[Jet2]) -> Jet2 {
+                if args[0].val >= self.min && args[0].val <= self.max {
+                    Jet2::constant(0.0)
+                } else {
+                    Jet2::constant(f64::NAN)
+                }
+            }
+        }
+        Self::custom([param], UniformKernel { min, max })
     }
 
     /// Validate numerical parameters and parameter names against `mapping`.
