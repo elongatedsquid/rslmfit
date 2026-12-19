@@ -109,6 +109,7 @@ pub mod deconv2d;
 pub mod error;
 pub mod expr;
 pub mod global;
+pub mod gp;
 pub mod mcmc;
 pub mod model_selection;
 pub mod models;
@@ -145,6 +146,10 @@ pub use deconv2d::{
 pub use error::{FitError, Result};
 pub use expr::{BinaryOp, GaussOrder, Model, bin_intervals, bin_intervals_2d};
 pub use global::{GlobalDataset, GlobalFit, GlobalFitReport};
+pub use gp::{
+    FittedGp, FixedGpComponent, GaussianProcess, GpApproximation, GpConfig, GpKernel, GpLooReport,
+    GpMean, GpPoint, GpPrediction, SemiparametricGpReport,
+};
 pub use mcmc::{EnsembleSampler, McmcChain, McmcConfig, McmcParamSummary};
 pub use model_selection::{
     CvConfig, CvReport, CvStrategy, ModelComparison, compare_models, cross_validate,
