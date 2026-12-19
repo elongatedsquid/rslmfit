@@ -5,7 +5,11 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
 use crate::autodiff::{Dual, Jet2};
+use crate::error::{FitError, Result};
 use crate::params::{DerivedId, ParamId, Parameters};
 
 /// Declares whether a model's output depends linearly or nonlinearly on a parameter.
@@ -135,6 +139,32 @@ where
     /// Optional exact second-order [`Jet2`] evaluation along a parameter tangent
     /// (used for Geodesic Acceleration). Returns `true` if implemented.
     fn eval_jet2_into(&self, _x: &[X], _local_jets: &[Jet2], _out: &mut [Jet2]) -> bool {
+        false
+    }
+
+    /// Return `true` when the component output is **jointly** affine/linear in the subset
+    /// of local parameter indices `local_slots` (holding all other local parameters fixed).
+    ///
+    /// Defaults to checking that every slot in `local_slots` carries [`ParamLinearity::Linear`];
+    /// composite components such as 1D convolution override this so [`VarPro`](crate::solvers::VarPro)
+    /// can project linear signal parameters even when nonlinear kernel parameters are also free.
+    fn are_local_params_jointly_linear(&self, local_slots: &[usize]) -> bool {
+        let specs = self.param_specs();
+        local_slots
+            .iter()
+            .all(|&s| s < specs.len() && specs[s].linearity == ParamLinearity::Linear)
+    }
+
+    /// Optional analytical derivative with respect to a 1D coordinate `x` (`df/dx`),
+    /// writing values into `out` and coordinate derivatives into `df_dx_out`.
+    /// Returns `true` if implemented (used by [`Model::warp_x`](crate::expr::Model::warp_x)).
+    fn eval_x_deriv_into(
+        &self,
+        _x: &[X],
+        _local_params: &[f64],
+        _out: &mut [f64],
+        _df_dx_out: &mut [f64],
+    ) -> bool {
         false
     }
 
@@ -855,24 +885,180 @@ where
 }
 
 // ===========================================================================
-// FixedCurve: Zero-parameter fixed template / envelope component
+// FixedCurve: Zero-parameter fixed template / PCHIP interpolated component
 // ===========================================================================
 
-/// Zero-parameter [`Component<X>`] evaluating a fixed user function $g(x)$
-/// (e.g., an instrumental template, response curve, or fixed envelope).
+/// Out-of-range behavior for [`FixedCurve::from_xy`] interpolated reference curves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum Extrapolation {
+    /// Clamp out-of-range coordinates to the nearest endpoint value (`y[0]` or `y[n - 1]`)
+    /// with zero derivative outside `[x[0], x[n - 1]]`.
+    #[default]
+    Clamp,
+    /// Return `0.0` strictly outside `[x[0], x[n - 1]]` (recommended for compactly-supported
+    /// empirical instrumental response kernels in [`Model::convolve`](crate::expr::Model::convolve)).
+    Zero,
+    /// Extrapolate linearly beyond the endpoints using the Fritsch–Carlson endpoint slopes.
+    Linear,
+}
+
+/// Precomputed Fritsch–Carlson (1980) monotone piecewise cubic Hermite interpolation table.
+#[derive(Debug, Clone)]
+struct PchipTable {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    /// Monotone nodal derivatives $d_k = f'(x_k)$.
+    d: Vec<f64>,
+    extrapolation: Extrapolation,
+}
+
+impl PchipTable {
+    /// Build a monotone Fritsch–Carlson cubic Hermite interpolant over strictly ascending `x_ref`.
+    ///
+    /// Reference: Fritsch, F. N., & Carlson, R. E. (1980), *"Monotone piecewise cubic
+    /// interpolation"*, *SIAM J. Numer. Anal.* 17(2), 238–246 (<https://doi.org/10.1137/0717021>).
+    fn new(x_ref: &[f64], y_ref: &[f64], extrapolation: Extrapolation) -> Result<Self> {
+        let n = x_ref.len();
+        if n != y_ref.len() {
+            return Err(FitError::LengthMismatch {
+                field: "y_ref",
+                expected: n,
+                got: y_ref.len(),
+            });
+        }
+        if n < 2 {
+            return Err(FitError::InvalidConfig(
+                "FixedCurve::from_xy requires at least 2 reference points",
+            ));
+        }
+        if x_ref.iter().any(|v| !v.is_finite()) || y_ref.iter().any(|v| !v.is_finite()) {
+            return Err(FitError::NonFiniteInput("x_ref or y_ref"));
+        }
+        for w in x_ref.windows(2) {
+            if w[1] <= w[0] {
+                return Err(FitError::InvalidConfig(
+                    "FixedCurve::from_xy requires strictly increasing x_ref coordinates",
+                ));
+            }
+        }
+
+        let mut h = Vec::with_capacity(n - 1);
+        let mut delta = Vec::with_capacity(n - 1);
+        for k in 0..(n - 1) {
+            let hk = x_ref[k + 1] - x_ref[k];
+            h.push(hk);
+            delta.push((y_ref[k + 1] - y_ref[k]) / hk);
+        }
+
+        let mut d = vec![0.0_f64; n];
+        if n == 2 {
+            d[0] = delta[0];
+            d[1] = delta[0];
+        } else {
+            // Interior Brodlie weighted harmonic mean (Fritsch & Carlson 1980)
+            for k in 1..(n - 1) {
+                let d_prev = delta[k - 1];
+                let d_curr = delta[k];
+                if d_prev * d_curr > 0.0 {
+                    let w1 = 2.0f64.mul_add(h[k], h[k - 1]);
+                    let w2 = 2.0f64.mul_add(h[k - 1], h[k]);
+                    d[k] = (w1 + w2) / ((w1 / d_prev) + (w2 / d_curr));
+                } else {
+                    d[k] = 0.0;
+                }
+            }
+            d[0] = pchip_endpoint_slope(h[0], h[1], delta[0], delta[1]);
+            d[n - 1] = pchip_endpoint_slope(h[n - 2], h[n - 3], delta[n - 2], delta[n - 3]);
+        }
+
+        Ok(Self {
+            x: x_ref.to_vec(),
+            y: y_ref.to_vec(),
+            d,
+            extrapolation,
+        })
+    }
+
+    /// Evaluate `(f(u), f'(u), f''(u))` at `u` in $O(\log N)$ via binary search.
+    #[inline]
+    fn eval_val_d1_d2(&self, u: f64) -> (f64, f64, f64) {
+        if !u.is_finite() {
+            return (f64::NAN, f64::NAN, f64::NAN);
+        }
+        let n = self.x.len();
+        let x0 = self.x[0];
+        let xn = self.x[n - 1];
+        if u < x0 {
+            return match self.extrapolation {
+                Extrapolation::Clamp => (self.y[0], 0.0, 0.0),
+                Extrapolation::Zero => (0.0, 0.0, 0.0),
+                Extrapolation::Linear => (self.d[0].mul_add(u - x0, self.y[0]), self.d[0], 0.0),
+            };
+        }
+        if u > xn {
+            return match self.extrapolation {
+                Extrapolation::Clamp => (self.y[n - 1], 0.0, 0.0),
+                Extrapolation::Zero => (0.0, 0.0, 0.0),
+                Extrapolation::Linear => {
+                    let dn = self.d[n - 1];
+                    (dn.mul_add(u - xn, self.y[n - 1]), dn, 0.0)
+                }
+            };
+        }
+        // Binary search for interval x[k] <= u <= x[k + 1]
+        let pos = self.x.partition_point(|&xk| xk <= u);
+        let k = pos.saturating_sub(1).min(n - 2);
+        let hk = self.x[k + 1] - self.x[k];
+        let s = u - self.x[k];
+        let t = s / hk;
+        // Cubic Hermite polynomial in local variable t = (u - x_k) / h_k in [0, 1]:
+        // p(t) = y_k + (h_k d_k) t + c2 t^2 + c3 t^3
+        let y0 = self.y[k];
+        let dy = self.y[k + 1] - y0;
+        let hd0 = hk * self.d[k];
+        let hd1 = hk * self.d[k + 1];
+        let c2 = 3.0f64.mul_add(dy, -(2.0f64.mul_add(hd0, hd1)));
+        let c3 = (-2.0f64).mul_add(dy, hd0 + hd1);
+
+        let val = t.mul_add(t.mul_add(t.mul_add(c3, c2), hd0), y0);
+        let d1 = t.mul_add((3.0 * c3).mul_add(t, 2.0 * c2), hd0) / hk;
+        let d2 = (6.0 * c3).mul_add(t, 2.0 * c2) / (hk * hk);
+        (val, d1, d2)
+    }
+}
+
+#[inline]
+fn pchip_endpoint_slope(h1: f64, h2: f64, del1: f64, del2: f64) -> f64 {
+    let d = h1.mul_add(-del2, 2.0f64.mul_add(h1, h2) * del1) / (h1 + h2);
+    if d * del1 <= 0.0 {
+        0.0
+    } else if (del1 * del2 <= 0.0) && (d.abs() > 3.0 * del1.abs()) {
+        3.0 * del1
+    } else {
+        d
+    }
+}
+
+/// Zero-parameter [`Component<X>`] evaluating a fixed user function $g(x)$ or
+/// monotone cubic Hermite interpolated reference table ([`FixedCurve::from_xy`]).
 ///
-/// Composes directly in model algebra (e.g. `amp * Model::leaf(FixedCurve::new(...)) + bkg`)
-/// with zero free parameters and exact `f64`/`Dual`/`Jet2` evaluation.
+/// Composes directly in model algebra (e.g. `amp * Model::leaf(FixedCurve::new(...)) + bkg`
+/// or as an empirical IRF kernel in [`Model::convolve`](crate::expr::Model::convolve) or
+/// reference spectrum in [`Model::warp_x`](crate::expr::Model::warp_x)) with zero free
+/// parameters and exact `f64`/`Dual`/`Jet2` evaluation.
 #[derive(Clone)]
 pub struct FixedCurve<X: Copy + Send + Sync + 'static = f64> {
     prefix: String,
     eval_fn: Arc<dyn Fn(X) -> f64 + Send + Sync>,
+    pchip: Option<Arc<PchipTable>>,
 }
 
 impl<X: Copy + Send + Sync + 'static> std::fmt::Debug for FixedCurve<X> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FixedCurve")
             .field("prefix", &self.prefix)
+            .field("is_interpolated", &self.pchip.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -886,7 +1072,41 @@ impl<X: Copy + Send + Sync + 'static> FixedCurve<X> {
         Self {
             prefix: prefix.into(),
             eval_fn: Arc::new(eval_fn),
+            pchip: None,
         }
+    }
+}
+
+impl FixedCurve<f64> {
+    /// Build a zero-parameter [`FixedCurve<f64>`] from sampled `(x_ref, y_ref)` reference data
+    /// using monotone Fritsch–Carlson piecewise cubic Hermite interpolation (PCHIP).
+    ///
+    /// Preserves positivity and monotonicity between knots without Runge/Gibbs overshoot,
+    /// and provides exact analytical 1st and 2nd coordinate derivatives for
+    /// [`Model::warp_x`](crate::expr::Model::warp_x) and [`OdrBuilder`](crate::odr::OdrBuilder).
+    ///
+    /// ## References
+    /// - Fritsch, F. N., & Carlson, R. E. (1980). *"Monotone piecewise cubic interpolation."*
+    ///   *SIAM J. Numer. Anal.* 17(2), 238–246 (<https://doi.org/10.1137/0717021>).
+    pub fn from_xy(
+        prefix: impl Into<String>,
+        x_ref: &[f64],
+        y_ref: &[f64],
+        extrapolation: Extrapolation,
+    ) -> Result<Self> {
+        let table = Arc::new(PchipTable::new(x_ref, y_ref, extrapolation)?);
+        let tbl_for_fn = Arc::clone(&table);
+        Ok(Self {
+            prefix: prefix.into(),
+            eval_fn: Arc::new(move |u: f64| tbl_for_fn.eval_val_d1_d2(u).0),
+            pchip: Some(table),
+        })
+    }
+
+    /// Evaluate `(value, df/dx, d2f/dx2)` when this [`FixedCurve<f64>`] was constructed via
+    /// [`FixedCurve::from_xy`], returning `None` for arbitrary closure-backed curves.
+    pub fn eval_pchip_derivatives(&self, x: f64) -> Option<(f64, f64, f64)> {
+        self.pchip.as_ref().map(|t| t.eval_val_d1_d2(x))
     }
 }
 
@@ -923,6 +1143,32 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for FixedCurve<X> {
     fn eval_jet2_into(&self, x: &[X], _local_jets: &[Jet2], out: &mut [Jet2]) -> bool {
         for (&xi, oi) in x.iter().zip(out.iter_mut()) {
             *oi = Jet2::constant((self.eval_fn)(xi));
+        }
+        true
+    }
+
+    fn eval_x_deriv_into(
+        &self,
+        x: &[X],
+        _local_params: &[f64],
+        out: &mut [f64],
+        df_dx_out: &mut [f64],
+    ) -> bool {
+        let Some(ref tbl) = self.pchip else {
+            return false;
+        };
+        // Safe static dispatch when X == f64 (the only type that can construct `pchip: Some(...)`).
+        if std::any::TypeId::of::<X>() != std::any::TypeId::of::<f64>() {
+            return false;
+        }
+        for ((xi_ref, oi), di) in x.iter().zip(out.iter_mut()).zip(df_dx_out.iter_mut()) {
+            let any_ref: &dyn std::any::Any = xi_ref;
+            let Some(&u) = any_ref.downcast_ref::<f64>() else {
+                return false;
+            };
+            let (v, d1, _) = tbl.eval_val_d1_d2(u);
+            *oi = v;
+            *di = d1;
         }
         true
     }

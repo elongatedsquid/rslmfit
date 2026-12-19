@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::autodiff::{Dual, Jet2};
-use crate::component::{Component, ParamLinearity};
+use crate::component::Component;
 use crate::error::{FitError, Result};
 use crate::expr::{BinaryOp, ExprNode, Model};
 use crate::params::{CompiledTie, ParamMapping, ParamRole, Parameters};
@@ -19,8 +19,6 @@ pub(crate) struct CompiledLeaf<X: Copy + Send + Sync + 'static> {
     pub(crate) component: Arc<dyn Component<X>>,
     /// Global parameter index for each local parameter `0..k`.
     pub(crate) param_indices: Vec<usize>,
-    /// Linearity of each local parameter (metadata for Phase 2 VarPro).
-    pub(crate) param_linearity: Vec<ParamLinearity>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -208,16 +206,17 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
             match op {
                 TapeOp::Leaf { leaf_idx, dst_reg } => {
                     let leaf = &self.leaves[leaf_idx];
-                    let mut dep = false;
-                    let mut lin = true;
-                    for (&pi, &pl) in leaf.param_indices.iter().zip(leaf.param_linearity.iter()) {
+                    let mut active_slots = Vec::new();
+                    for (slot, &pi) in leaf.param_indices.iter().enumerate() {
                         if reachable[pi] {
-                            dep = true;
-                            if pl != ParamLinearity::Linear {
-                                lin = false;
-                            }
+                            active_slots.push(slot);
                         }
                     }
+                    let dep = !active_slots.is_empty();
+                    let lin = !dep
+                        || leaf
+                            .component
+                            .are_local_params_jointly_linear(&active_slots);
                     reg_dep[dst_reg] = dep;
                     reg_lin[dst_reg] = lin;
                 }
@@ -606,6 +605,61 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
             &mut scratch.tie_jet,
         );
 
+        if !self.run_jet2_tape(scratch, x) {
+            return Ok(None);
+        }
+
+        for (slot, jet) in scratch.fd_plus[..m]
+            .iter_mut()
+            .zip(scratch.reg_jets[..m].iter())
+        {
+            if !jet.val.is_finite() || !jet.d1.is_finite() || !jet.d2.is_finite() {
+                return Err(FitError::NonFiniteEvaluation);
+            }
+            *slot = jet.d2;
+        }
+        Ok(Some(&scratch.fd_plus[..m]))
+    }
+
+    /// Evaluate full [`Jet2`] outputs across `x` when `self` was compiled with unconstrained,
+    /// untied free parameters (used by composite operators `Convolve1D`, `IntegrateBins`, `WarpX`).
+    pub(crate) fn eval_unconstrained_jets<'s>(
+        &self,
+        scratch: &'s mut EvalScratch,
+        x: &[X],
+        free_jets: &[Jet2],
+    ) -> Option<&'s [Jet2]> {
+        if free_jets.len() != self.n_free() {
+            return None;
+        }
+        let m = x.len();
+        scratch.ensure_len(self, m);
+        for (idx, role) in self.mapping.roles.iter().enumerate() {
+            match *role {
+                ParamRole::Free { free_idx, .. } => {
+                    scratch.param_jets[idx] = free_jets[free_idx];
+                }
+                ParamRole::Fixed(v) => {
+                    scratch.param_jets[idx] = Jet2::constant(v);
+                }
+                ParamRole::Tied(_) => return None,
+            }
+        }
+        if !self.run_jet2_tape(scratch, x) {
+            return None;
+        }
+        let out = &scratch.reg_jets[..m];
+        if out
+            .iter()
+            .any(|j| !j.val.is_finite() || !j.d1.is_finite() || !j.d2.is_finite())
+        {
+            return None;
+        }
+        Some(out)
+    }
+
+    fn run_jet2_tape(&self, scratch: &mut EvalScratch, x: &[X]) -> bool {
+        let m = x.len();
         for &op in &self.ops {
             match op {
                 TapeOp::Leaf { leaf_idx, dst_reg } => {
@@ -619,7 +673,7 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                         .component
                         .eval_jet2_into(x, &scratch.local_jets[..k], dst)
                     {
-                        return Ok(None);
+                        return false;
                     }
                 }
                 TapeOp::Neg { reg } => {
@@ -667,17 +721,7 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                 }
             }
         }
-
-        for (slot, jet) in scratch.fd_plus[..m]
-            .iter_mut()
-            .zip(scratch.reg_jets[..m].iter())
-        {
-            if !jet.val.is_finite() || !jet.d1.is_finite() || !jet.d2.is_finite() {
-                return Err(FitError::NonFiniteEvaluation);
-            }
-            *slot = jet.d2;
-        }
-        Ok(Some(&scratch.fd_plus[..m]))
+        true
     }
 
     /// Evaluate every leaf component individually at `x` for latent vector `phi`.
@@ -722,6 +766,179 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
             out.insert(key, buf);
         }
         Ok(out)
+    }
+}
+
+impl CompiledModel<f64> {
+    /// Evaluate `df/du` at `u` alongside `f(u)` into `df_du_out` (`len == u.len()`), using exact
+    /// analytical coordinate derivatives on PCHIP [`FixedCurve`](crate::component::FixedCurve)
+    /// leaves and 4th-order Richardson central differences on general smooth leaves.
+    pub(crate) fn eval_df_du(
+        &self,
+        scratch: &mut EvalScratch,
+        u: &[f64],
+        phi: &[f64],
+        df_du_out: &mut [f64],
+    ) -> Result<()> {
+        let m = u.len();
+        if m == 0 {
+            return Ok(());
+        }
+        // Single-leaf analytical fast path (e.g. FixedCurve::from_xy PCHIP where piecewise knots exist!)
+        if self.leaves.len() == 1
+            && self.ops.len() == 1
+            && matches!(self.ops[0], TapeOp::Leaf { leaf_idx: 0, dst_reg: 0 })
+        {
+            scratch.ensure_len(self, m);
+            self.mapping
+                .decode_values(phi, &mut scratch.theta, &mut scratch.tie_f64);
+            let leaf = &self.leaves[0];
+            let k = leaf.param_indices.len();
+            for (slot, &pi) in leaf.param_indices.iter().enumerate() {
+                scratch.local_params[slot] = scratch.theta[pi];
+            }
+            if leaf.component.eval_x_deriv_into(
+                u,
+                &scratch.local_params[..k],
+                &mut scratch.reg_vals[..m],
+                df_du_out,
+            ) {
+                if df_du_out.iter().any(|v| !v.is_finite()) {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                return Ok(());
+            }
+        }
+
+        // General tape: propagate (val, df/du) through all tape registers so mixed expressions
+        // combining PCHIP FixedCurve templates and smooth models remain knot-exact!
+        let mut reg_d = vec![0.0_f64; self.n_regs * m];
+        let mut u_p1 = vec![0.0_f64; m];
+        let mut u_m1 = vec![0.0_f64; m];
+        let mut u_p2 = vec![0.0_f64; m];
+        let mut u_m2 = vec![0.0_f64; m];
+        let mut hs = vec![0.0_f64; m];
+        let u_min = u.iter().copied().fold(f64::INFINITY, f64::min);
+        let u_max = u.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let span_scale = if u_min.is_finite() && u_max.is_finite() && u_max > u_min {
+            (u_max - u_min) / (m.max(1) as f64)
+        } else {
+            0.0
+        };
+        let eps4 = f64::EPSILON.powf(0.2); // ~7.4e-4 optimal 4-point O(h^4) step
+        for i in 0..m {
+            let h = eps4 * u[i].abs().max(span_scale).max(1.0);
+            hs[i] = h;
+            u_p1[i] = u[i] + h;
+            u_m1[i] = u[i] - h;
+            u_p2[i] = 2.0f64.mul_add(h, u[i]);
+            u_m2[i] = (-2.0f64).mul_add(h, u[i]);
+        }
+
+        scratch.ensure_len(self, m);
+        self.mapping
+            .decode_values(phi, &mut scratch.theta, &mut scratch.tie_f64);
+        let mut fp1 = vec![0.0_f64; m];
+        let mut fm1 = vec![0.0_f64; m];
+        let mut fp2 = vec![0.0_f64; m];
+        let mut fm2 = vec![0.0_f64; m];
+
+        for &op in &self.ops {
+            match op {
+                TapeOp::Leaf { leaf_idx, dst_reg } => {
+                    let leaf = &self.leaves[leaf_idx];
+                    let k = leaf.param_indices.len();
+                    for (slot, &pi) in leaf.param_indices.iter().enumerate() {
+                        scratch.local_params[slot] = scratch.theta[pi];
+                    }
+                    let dst_v = &mut scratch.reg_vals[dst_reg * m..(dst_reg + 1) * m];
+                    let dst_d = &mut reg_d[dst_reg * m..(dst_reg + 1) * m];
+                    if !leaf.component.eval_x_deriv_into(
+                        u,
+                        &scratch.local_params[..k],
+                        dst_v,
+                        dst_d,
+                    ) {
+                        let lp = &scratch.local_params[..k];
+                        leaf.component.eval_into(u, lp, dst_v);
+                        leaf.component.eval_into(&u_p1, lp, &mut fp1);
+                        leaf.component.eval_into(&u_m1, lp, &mut fm1);
+                        leaf.component.eval_into(&u_p2, lp, &mut fp2);
+                        leaf.component.eval_into(&u_m2, lp, &mut fm2);
+                        for i in 0..m {
+                            // 4th-order Richardson stencil: (-f(+2h) + 8 f(+h) - 8 f(-h) + f(-2h)) / (12 h)
+                            let d4 = (8.0f64.mul_add(fp1[i] - fm1[i], fm2[i] - fp2[i]))
+                                / (12.0 * hs[i]);
+                            dst_d[i] = if d4.is_finite() {
+                                d4
+                            } else {
+                                (fp1[i] - fm1[i]) / (2.0 * hs[i])
+                            };
+                        }
+                    }
+                }
+                TapeOp::Neg { reg } => {
+                    for v in &mut scratch.reg_vals[reg * m..(reg + 1) * m] {
+                        *v = -*v;
+                    }
+                    for d in &mut reg_d[reg * m..(reg + 1) * m] {
+                        *d = -*d;
+                    }
+                }
+                TapeOp::Copy { src_reg, dst_reg } => {
+                    if src_reg != dst_reg {
+                        scratch
+                            .reg_vals
+                            .copy_within(src_reg * m..(src_reg + 1) * m, dst_reg * m);
+                        reg_d.copy_within(src_reg * m..(src_reg + 1) * m, dst_reg * m);
+                    }
+                }
+                TapeOp::Binary {
+                    op,
+                    lhs_reg,
+                    rhs_reg,
+                } => {
+                    let (vl, vr) = scratch.reg_vals.split_at_mut(rhs_reg * m);
+                    let u_v = &mut vl[lhs_reg * m..(lhs_reg + 1) * m];
+                    let v_v = &vr[..m];
+                    let (dl, dr) = reg_d.split_at_mut(rhs_reg * m);
+                    let u_d = &mut dl[lhs_reg * m..(lhs_reg + 1) * m];
+                    let v_d = &dr[..m];
+                    match op {
+                        BinaryOp::Add => {
+                            for i in 0..m {
+                                u_v[i] += v_v[i];
+                                u_d[i] += v_d[i];
+                            }
+                        }
+                        BinaryOp::Sub => {
+                            for i in 0..m {
+                                u_v[i] -= v_v[i];
+                                u_d[i] -= v_d[i];
+                            }
+                        }
+                        BinaryOp::Mul => {
+                            for i in 0..m {
+                                u_d[i] = u_d[i].mul_add(v_v[i], u_v[i] * v_d[i]);
+                                u_v[i] *= v_v[i];
+                            }
+                        }
+                        BinaryOp::Div => {
+                            for i in 0..m {
+                                let q = u_v[i] / v_v[i];
+                                u_d[i] = q.mul_add(-v_d[i], u_d[i]) / v_v[i];
+                                u_v[i] = q;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        df_du_out.copy_from_slice(&reg_d[..m]);
+        if df_du_out.iter().any(|v| !v.is_finite()) {
+            return Err(FitError::NonFiniteEvaluation);
+        }
+        Ok(())
     }
 }
 
@@ -781,7 +998,6 @@ fn emit_node<X: Copy + Send + Sync + 'static>(
             let prefix = comp.prefix();
             let specs = comp.param_specs();
             let mut param_indices = Vec::with_capacity(specs.len());
-            let mut param_linearity = Vec::with_capacity(specs.len());
             for spec in specs {
                 let full = format!("{prefix}{}", spec.name);
                 let idx = ctx
@@ -789,14 +1005,12 @@ fn emit_node<X: Copy + Send + Sync + 'static>(
                     .index_of(&full)
                     .ok_or(FitError::UnknownParameter(full))?;
                 param_indices.push(idx);
-                param_linearity.push(spec.linearity);
             }
             *ctx.max_leaf_params = (*ctx.max_leaf_params).max(param_indices.len());
             let leaf_idx = ctx.leaves.len();
             ctx.leaves.push(CompiledLeaf {
                 component: Arc::clone(comp),
                 param_indices,
-                param_linearity,
             });
             let dst_reg = *ctx.stack_top;
             *ctx.stack_top += 1;

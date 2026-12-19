@@ -110,15 +110,15 @@ pub use autodiff::{Dual, Jet2, Scalar};
 pub use batch::BatchConfig;
 pub use bootstrap::{BootstrapConfig, BootstrapMethod, BootstrapParamSummary, BootstrapResult};
 pub use component::{
-    AnalyticKernel, Component, DerivedSpec, DualComponent, FdComponent, FdMode, FixedCurve,
-    MapDomain, ParamLinearity, ParamSpec,
+    AnalyticKernel, Component, DerivedSpec, DualComponent, Extrapolation, FdComponent, FdMode,
+    FixedCurve, MapDomain, ParamLinearity, ParamSpec,
 };
 pub use confidence::{
     ConfidenceContour2D, ProfileContourGrid2D, ProfileInterval, ProfileOptions,
 };
 pub use constraints::{AugmentedLagrangian, Constraint};
 pub use error::{FitError, Result};
-pub use expr::{BinaryOp, Model};
+pub use expr::{BinaryOp, GaussOrder, Model, bin_intervals};
 pub use global::{GlobalDataset, GlobalFit, GlobalFitReport};
 pub use mcmc::{EnsembleSampler, McmcChain, McmcConfig, McmcParamSummary};
 pub use model_selection::{
