@@ -1855,7 +1855,6 @@ pub fn finalize_box_constrained_report<X: Copy + Send + Sync + 'static>(
     g_min: &[f64],
     scratch: &EvalScratch,
 ) {
-    let p = free_names.len();
     let mut pinned = Vec::new();
     let mut active_cols = Vec::new();
 
@@ -1879,8 +1878,21 @@ pub fn finalize_box_constrained_report<X: Copy + Send + Sync + 'static>(
     if active_cols.is_empty() {
         return;
     }
+    project_active_free_columns_covariance(report, &active_cols, scratch);
+}
 
-    // Project cov_phi onto the nullspace of active coordinate constraints e_j^T delta = 0:
+/// Project `report.cov_phi` onto the nullspace of active coordinate constraints
+/// $e_j^T \delta = 0$ for `j in active_cols`, zeroing active rows/columns and recomputing
+/// physical `covariance`, `correlation`, `uncertainties`, and `derived` standard errors.
+pub fn project_active_free_columns_covariance<X: Copy + Send + Sync + 'static>(
+    report: &mut FitReport<X>,
+    active_cols: &[usize],
+    scratch: &EvalScratch,
+) {
+    if active_cols.is_empty() {
+        return;
+    }
+    let p = report.cov_phi.nrows();
     // Sigma_proj = Sigma - Sigma A^T (A Sigma A^T)^+ A Sigma
     let k_act = active_cols.len();
     let mut a_mat = DMatrix::<f64>::zeros(k_act, p);
@@ -1915,7 +1927,7 @@ pub fn finalize_box_constrained_report<X: Copy + Send + Sync + 'static>(
             cov_proj[(c, r)] = avg;
         }
     }
-    for &j in &active_cols {
+    for &j in active_cols {
         for r in 0..p {
             cov_proj[(r, j)] = 0.0;
             cov_proj[(j, r)] = 0.0;

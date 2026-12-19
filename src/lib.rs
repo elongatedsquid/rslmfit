@@ -98,6 +98,7 @@ pub mod model_selection;
 pub mod models;
 pub mod multi_output;
 pub mod objective;
+pub mod ode;
 pub mod odr;
 pub mod params;
 pub mod prior;
@@ -128,6 +129,7 @@ pub use model_selection::{
 };
 pub use multi_output::{ChannelPoint, ComplexModel, MultiOutputModel};
 pub use objective::{Loss, Objective, Weights};
+pub use ode::{OdeComponent, OdeConfig, OdeSystem};
 pub use odr::{OdrBuilder, OdrMethod, OdrReport};
 pub use params::{DerivedId, ParamId, ParamKey, ParamMapping, Parameter, Parameters, Tie};
 pub use prior::Prior;
@@ -140,7 +142,7 @@ pub use solver::{
     CallbackAction, FitBuilder, FitProblem, IterationCallback, IterationInfo, Solver,
 };
 pub use solvers::{
-    BasinHopping, DifferentialEvolution, Lbfgs, LbfgsB, MultiStart, NelderMead, PoissonFisher,
-    SamplingStrategy, SparseJacobian, SparseLm, Trf, TrustRegionLm, VarPro,
+    BasinHopping, DifferentialEvolution, Lbfgs, LbfgsB, MultiStart, NelderMead, NnlsLasso,
+    PoissonFisher, SamplingStrategy, SparseJacobian, SparseLm, Trf, TrustRegionLm, VarPro,
 };
 pub use tape::{CompiledModel, EvalScratch};

@@ -8,12 +8,24 @@
 //! with column-equilibrated Nielsen-damped LM.
 //!
 //! Natively supports unweighted OLS, WLS, correlated GLS (`Weights::Covariance`),
-//! box-bounded linear parameters (via Lawson–Hanson active-set BVLS), and quadratic
-//! priors ([`Prior::Gaussian`](crate::prior::Prior::Gaussian) and
+//! box-bounded linear parameters (via Lawson–Hanson active-set BVLS with O'Leary & Rust
+//! 2013 active-bound covariance projection), and quadratic priors
+//! ([`Prior::Gaussian`](crate::prior::Prior::Gaussian) and
 //! [`Prior::SmoothnessL2`](crate::prior::Prior::SmoothnessL2)).
 //! Automatically falls back to [`TrustRegionLm`] when the problem has no linear/nonlinear
 //! split, uses a non-quadratic robust loss or non-Gaussian objective, or includes
 //! [`Prior::Custom`](crate::prior::Prior::Custom).
+//!
+//! # References
+//! - Golub, G. H., & Pereyra, V. (1973), *"The differentiation of pseudo-inverses and
+//!   nonlinear least squares problems whose variables separate"*, *SIAM J. Numer. Anal.*
+//!   10(2), 413–432 (<https://doi.org/10.1137/0710036>).
+//! - Kaufman, L. (1975), *"A variable projection method for solving separable nonlinear
+//!   least squares problems"*, *BIT Numer. Math.* 15(1), 49–57
+//!   (<https://doi.org/10.1007/BF01932995>).
+//! - O'Leary, D. P., & Rust, B. W. (2013), *"Variable projection for nonlinear least
+//!   squares problems"*, *Comput. Optim. Appl.* 54(3), 579–593
+//!   (<https://doi.org/10.1007/s10589-012-9492-9>).
 
 use nalgebra::{DMatrix, DVector};
 
@@ -26,7 +38,7 @@ use crate::solver::{CallbackAction, FitProblem, IterationInfo, Solver};
 use crate::solvers::TrustRegionLm;
 use crate::solvers::common::{
     assemble_problem_weighted_system, build_report, eval_problem_cost, prior_row_count,
-    priors_are_quadratic, scaled_gradient_cos_norm,
+    priors_are_quadratic, project_active_free_columns_covariance, scaled_gradient_cos_norm,
 };
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -76,7 +88,7 @@ impl VarPro {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveBound {
     Free,
     Lower,
@@ -85,9 +97,9 @@ enum ActiveBound {
 
 struct LinearSlot {
     free_idx: usize,
+    param_idx: usize,
     lo: f64,
     hi: f64,
-    transform: BoundTransform,
 }
 
 impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
@@ -133,9 +145,9 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
                     lin_param_indices.push(param_idx);
                     lin_slots.push(LinearSlot {
                         free_idx,
+                        param_idx,
                         lo,
                         hi,
-                        transform,
                     });
                     continue;
                 }
@@ -210,7 +222,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
                               full_rw: &mut DVector<f64>,
                               phi_mat: &mut DMatrix<f64>,
                               y_target: &mut DVector<f64>|
-         -> Result<(DMatrix<f64>, f64)> {
+         -> Result<(DMatrix<f64>, f64, Vec<ActiveBound>)> {
             let _ = vp_compiled.eval_and_jacobian(vp_sc, problem.x, phi_vec)?;
             let _ = assemble_problem_weighted_system(
                 &vp_sc.reg_vals[..m],
@@ -354,11 +366,11 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
             let _ = vp_compiled.eval(vp_sc, problem.x, phi_vec)?;
             let cost = eval_problem_cost(&vp_sc.reg_vals[..m], problem, &vp_compiled, vp_sc)?;
 
-            Ok((u_r, cost))
+            Ok((u_r, cost, state))
         };
 
         // Initial linear projection before outer loop
-        let (mut u_r, mut cost) = project_linear(
+        let (mut u_r, mut cost, mut lin_state) = project_linear(
             &mut phi_vp,
             &mut vp_scratch,
             &mut full_jw,
@@ -475,7 +487,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
                     phi_try[f_idx] += d_alpha[c];
                 }
 
-                let Ok((u_r_try, cost_try)) = project_linear(
+                let Ok((u_r_try, cost_try, state_try)) = project_linear(
                     &mut phi_try,
                     &mut vp_scratch,
                     &mut full_jw,
@@ -503,6 +515,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
                     let rho = actual_red / pred_red;
                     phi_vp.copy_from_slice(&phi_try);
                     u_r = u_r_try;
+                    lin_state = state_try;
                     let prev_cost = cost;
                     cost = cost_try;
                     let factor = (1.0 - 2.0f64.mul_add(rho, -1.0).powi(3)).max(1.0 / 3.0);
@@ -533,22 +546,44 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
             }
         }
 
-        // Map converged physical linear parameters back into `compiled`'s latent space.
-        let mut phi_final = phi_vp.clone();
-        for slot in &lin_slots {
-            phi_final[slot.free_idx] = slot.transform.to_latent(phi_vp[slot.free_idx]);
-        }
-
+        // Build report directly on `vp_compiled` (physical linear coordinates + smooth
+        // nonlinear coordinates) so BVLS boundary hits retain exact physical bound values
+        // (`slot.lo` / `slot.hi`) without softplus round-trip drift, then restore original
+        // linear bounds and project covariance onto the inactive-bound subspace per
+        // O'Leary & Rust (2013).
         let mut report = build_report(
-            compiled,
+            &vp_compiled,
             problem,
-            scratch,
-            phi_final,
+            &mut vp_scratch,
+            phi_vp,
             niter,
             nfev,
             njev,
             termination,
         )?;
+        let mut active_free_cols = Vec::new();
+        for (col, slot) in lin_slots.iter().enumerate() {
+            let name = &compiled.mapping.names[slot.param_idx];
+            if let Ok(entry) = report.params.get_mut(name.as_str()) {
+                entry.min = slot.lo;
+                entry.max = slot.hi;
+                match lin_state[col] {
+                    ActiveBound::Lower => entry.value = slot.lo,
+                    ActiveBound::Upper => entry.value = slot.hi,
+                    ActiveBound::Free => {}
+                }
+            }
+            if lin_state[col] != ActiveBound::Free {
+                if !report.at_boundary.iter().any(|n| n == name) {
+                    report.at_boundary.push(name.clone());
+                }
+                active_free_cols.push(slot.free_idx);
+            }
+        }
+        report.compiled.source_params = report.params.clone();
+        if !active_free_cols.is_empty() {
+            project_active_free_columns_covariance(&mut report, &active_free_cols, &vp_scratch);
+        }
         report.cost_history = cost_history;
         Ok(report)
     }
