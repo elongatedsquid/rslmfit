@@ -114,6 +114,56 @@ pub enum Prior {
         /// Prior standard deviation $\sigma > 0$.
         sigma: f64,
     },
+    /// Half-Normal prior $\theta_j \sim \mathcal{N}_+(0, \sigma^2)$ for $\theta_j \ge 0$:
+    /// $U(\theta) = \frac{1}{2}(\theta_j / \sigma)^2$ on $\theta_j \ge 0$ (non-finite for $\theta_j < 0$).
+    HalfNormal {
+        /// Name of the constrained parameter.
+        param: String,
+        /// Scale parameter $\sigma > 0$.
+        sigma: f64,
+    },
+    /// Log-Normal prior $\ln \theta_j \sim \mathcal{N}(\mu, \sigma^2)$ for $\theta_j > 0$:
+    /// $U(\theta) = \ln\theta_j + \frac{1}{2}\left(\frac{\ln\theta_j - \mu}{\sigma}\right)^2$.
+    LogNormal {
+        /// Name of the constrained parameter.
+        param: String,
+        /// Log-space mean $\mu$.
+        mu: f64,
+        /// Log-space standard deviation $\sigma > 0$.
+        sigma: f64,
+    },
+    /// Heavy-tailed Student-$t$ prior $\theta_j \sim t_\nu(\mu, s^2)$:
+    /// $U(\theta) = \frac{\nu + 1}{2}\ln\!\left(1 + \frac{(\theta_j - \mu)^2}{\nu s^2}\right)$.
+    StudentT {
+        /// Name of the constrained parameter.
+        param: String,
+        /// Location parameter $\mu$.
+        mean: f64,
+        /// Scale parameter $s > 0$.
+        scale: f64,
+        /// Degrees of freedom $\nu > 0$.
+        nu: f64,
+    },
+    /// Smooth Laplace ($L_1$ sparsity) prior $\theta_j \sim \text{Laplace}(\text{loc}, b)$:
+    /// $U(\theta) = \frac{\sqrt{(\theta_j - \text{loc})^2 + \epsilon^2}}{b}$ with $\epsilon = 10^{-8} b$
+    /// and bounded Gauss–Newton curvature $\le 1 / b^2$.
+    Laplace {
+        /// Name of the constrained parameter.
+        param: String,
+        /// Sparsity target / location $\text{loc}$.
+        loc: f64,
+        /// Laplace scale $b > 0$.
+        scale: f64,
+    },
+    /// Flat Uniform box prior on `[min, max]` ($U = 0$ inside `[min, max]`, non-finite outside).
+    Uniform {
+        /// Name of the constrained parameter.
+        param: String,
+        /// Lower bound (inclusive).
+        min: f64,
+        /// Upper bound (inclusive, `min < max`).
+        max: f64,
+    },
     /// Finite-difference smoothness penalty (Tikhonov / P-spline roughness):
     /// $U(\theta) = \frac{\lambda}{2} \sum_k (\Delta^{\text{order}} \theta_k)^2$
     /// for `order` $\in \{1, 2\}$.
@@ -138,6 +188,31 @@ enum SerializablePrior {
         mean: f64,
         sigma: f64,
     },
+    HalfNormal {
+        param: String,
+        sigma: f64,
+    },
+    LogNormal {
+        param: String,
+        mu: f64,
+        sigma: f64,
+    },
+    StudentT {
+        param: String,
+        mean: f64,
+        scale: f64,
+        nu: f64,
+    },
+    Laplace {
+        param: String,
+        loc: f64,
+        scale: f64,
+    },
+    Uniform {
+        param: String,
+        min: f64,
+        max: f64,
+    },
     SmoothnessL2 {
         params: Vec<String>,
         order: usize,
@@ -153,6 +228,36 @@ impl Serialize for Prior {
                 param: param.clone(),
                 mean: *mean,
                 sigma: *sigma,
+            },
+            Self::HalfNormal { param, sigma } => SerializablePrior::HalfNormal {
+                param: param.clone(),
+                sigma: *sigma,
+            },
+            Self::LogNormal { param, mu, sigma } => SerializablePrior::LogNormal {
+                param: param.clone(),
+                mu: *mu,
+                sigma: *sigma,
+            },
+            Self::StudentT {
+                param,
+                mean,
+                scale,
+                nu,
+            } => SerializablePrior::StudentT {
+                param: param.clone(),
+                mean: *mean,
+                scale: *scale,
+                nu: *nu,
+            },
+            Self::Laplace { param, loc, scale } => SerializablePrior::Laplace {
+                param: param.clone(),
+                loc: *loc,
+                scale: *scale,
+            },
+            Self::Uniform { param, min, max } => SerializablePrior::Uniform {
+                param: param.clone(),
+                min: *min,
+                max: *max,
             },
             Self::SmoothnessL2 {
                 params,
@@ -183,6 +288,25 @@ impl<'de> Deserialize<'de> for Prior {
             SerializablePrior::Gaussian { param, mean, sigma } => {
                 Self::Gaussian { param, mean, sigma }
             }
+            SerializablePrior::HalfNormal { param, sigma } => Self::HalfNormal { param, sigma },
+            SerializablePrior::LogNormal { param, mu, sigma } => {
+                Self::LogNormal { param, mu, sigma }
+            }
+            SerializablePrior::StudentT {
+                param,
+                mean,
+                scale,
+                nu,
+            } => Self::StudentT {
+                param,
+                mean,
+                scale,
+                nu,
+            },
+            SerializablePrior::Laplace { param, loc, scale } => {
+                Self::Laplace { param, loc, scale }
+            }
+            SerializablePrior::Uniform { param, min, max } => Self::Uniform { param, min, max },
             SerializablePrior::SmoothnessL2 {
                 params,
                 order,
@@ -240,208 +364,61 @@ impl Prior {
     /// Construct a Log-Normal prior $\ln \theta_j \sim \mathcal{N}(\mu, \sigma^2)$ for $\theta_j > 0$:
     /// $U(\theta_j) = \ln\theta_j + \frac{1}{2}\left(\frac{\ln\theta_j - \mu}{\sigma}\right)^2$.
     pub fn log_normal(param: impl ParamKey, mu: f64, sigma: f64) -> Self {
-        #[derive(Debug)]
-        struct LogNormalKernel {
-            mu: f64,
-            inv_sigma: f64,
+        Self::LogNormal {
+            param: param.as_param_name().to_owned(),
+            mu,
+            sigma,
         }
-        impl ScalarTieKernel for LogNormalKernel {
-            fn eval_f64(&self, args: &[f64]) -> f64 {
-                if !self.mu.is_finite() || !self.inv_sigma.is_finite() || self.inv_sigma <= 0.0 {
-                    return f64::NAN;
-                }
-                let x = args[0];
-                if x <= 0.0 {
-                    return f64::NAN;
-                }
-                let lx = x.ln();
-                let z = (lx - self.mu) * self.inv_sigma;
-                (0.5 * z).mul_add(z, lx)
-            }
-            fn eval_dual(&self, args: &[Dual]) -> Dual {
-                let x = args[0];
-                if x.re <= 0.0 {
-                    return Dual::constant(f64::NAN);
-                }
-                let lx = crate::autodiff::Scalar::ln(x);
-                let z = (lx - self.mu) * self.inv_sigma;
-                lx + 0.5 * z * z
-            }
-            fn eval_jet2(&self, args: &[Jet2]) -> Jet2 {
-                let x = args[0];
-                if x.val <= 0.0 {
-                    return Jet2::constant(f64::NAN);
-                }
-                let lx = crate::autodiff::Scalar::ln(x);
-                let z = (lx - self.mu) * self.inv_sigma;
-                lx + 0.5 * z * z
-            }
-        }
-        Self::custom(
-            [param],
-            LogNormalKernel {
-                mu,
-                inv_sigma: if sigma > 0.0 { 1.0 / sigma } else { f64::NAN },
-            },
-        )
     }
 
     /// Construct a Half-Normal prior $\theta_j \sim \mathcal{N}_+(0, \sigma^2)$ for $\theta_j \ge 0$:
     /// $U(\theta_j) = \frac{1}{2}(\theta_j / \sigma)^2$ for $\theta_j \ge 0$.
     pub fn half_normal(param: impl ParamKey, sigma: f64) -> Self {
-        #[derive(Debug)]
-        struct HalfNormalKernel {
-            inv_sigma: f64,
+        Self::HalfNormal {
+            param: param.as_param_name().to_owned(),
+            sigma,
         }
-        impl ScalarTieKernel for HalfNormalKernel {
-            fn eval_f64(&self, args: &[f64]) -> f64 {
-                if !self.inv_sigma.is_finite() || self.inv_sigma <= 0.0 || args[0] < 0.0 {
-                    return f64::NAN;
-                }
-                let z = args[0] * self.inv_sigma;
-                0.5 * z * z
-            }
-            fn eval_dual(&self, args: &[Dual]) -> Dual {
-                if args[0].re < 0.0 {
-                    return Dual::constant(f64::NAN);
-                }
-                let z = args[0] * self.inv_sigma;
-                0.5 * z * z
-            }
-            fn eval_jet2(&self, args: &[Jet2]) -> Jet2 {
-                if args[0].val < 0.0 {
-                    return Jet2::constant(f64::NAN);
-                }
-                let z = args[0] * self.inv_sigma;
-                0.5 * z * z
-            }
-        }
-        Self::custom(
-            [param],
-            HalfNormalKernel {
-                inv_sigma: if sigma > 0.0 { 1.0 / sigma } else { f64::NAN },
-            },
-        )
     }
 
     /// Construct a heavy-tailed Student-$t$ prior $\theta_j \sim t_\nu(\mu, s^2)$:
     /// $U(\theta_j) = \frac{\nu + 1}{2}\ln\!\left(1 + \frac{(\theta_j - \mu)^2}{\nu s^2}\right)$.
     pub fn student_t(param: impl ParamKey, mean: f64, scale: f64, nu: f64) -> Self {
-        #[derive(Debug)]
-        struct StudentTKernel {
-            mean: f64,
-            inv_scale: f64,
-            nu: f64,
+        Self::StudentT {
+            param: param.as_param_name().to_owned(),
+            mean,
+            scale,
+            nu,
         }
-        impl ScalarTieKernel for StudentTKernel {
-            fn eval_f64(&self, args: &[f64]) -> f64 {
-                if !self.mean.is_finite()
-                    || !self.inv_scale.is_finite()
-                    || self.inv_scale <= 0.0
-                    || !self.nu.is_finite()
-                    || self.nu <= 0.0
-                {
-                    return f64::NAN;
-                }
-                let z = (args[0] - self.mean) * self.inv_scale;
-                0.5 * (self.nu + 1.0) * ((z * z) / self.nu).ln_1p()
-            }
-            fn eval_dual(&self, args: &[Dual]) -> Dual {
-                let z = (args[0] - self.mean) * self.inv_scale;
-                0.5 * (self.nu + 1.0) * crate::autodiff::Scalar::ln_1p((z * z) / self.nu)
-            }
-            fn eval_jet2(&self, args: &[Jet2]) -> Jet2 {
-                let z = (args[0] - self.mean) * self.inv_scale;
-                0.5 * (self.nu + 1.0) * crate::autodiff::Scalar::ln_1p((z * z) / self.nu)
-            }
-        }
-        Self::custom(
-            [param],
-            StudentTKernel {
-                mean,
-                inv_scale: if scale > 0.0 { 1.0 / scale } else { f64::NAN },
-                nu,
-            },
-        )
     }
 
     /// Construct a smooth Laplace ($L_1$ sparsity) prior $\theta_j \sim \text{Laplace}(\text{loc}, b)$:
-    /// $U(\theta_j) = \frac{\sqrt{(\theta_j - \text{loc})^2 + \epsilon^2}}{b}$ with $\epsilon = 10^{-12} b$.
+    /// $U(\theta_j) = \frac{\sqrt{(\theta_j - \text{loc})^2 + \epsilon^2}}{b}$ with $\epsilon = 10^{-8} b$.
     pub fn laplace(param: impl ParamKey, loc: f64, scale: f64) -> Self {
-        #[derive(Debug)]
-        struct LaplaceKernel {
-            loc: f64,
-            inv_scale: f64,
-            eps2: f64,
+        Self::Laplace {
+            param: param.as_param_name().to_owned(),
+            loc,
+            scale,
         }
-        impl ScalarTieKernel for LaplaceKernel {
-            fn eval_f64(&self, args: &[f64]) -> f64 {
-                if !self.loc.is_finite() || !self.inv_scale.is_finite() || self.inv_scale <= 0.0 {
-                    return f64::NAN;
-                }
-                let d = args[0] - self.loc;
-                d.mul_add(d, self.eps2).sqrt() * self.inv_scale
-            }
-            fn eval_dual(&self, args: &[Dual]) -> Dual {
-                let d = args[0] - self.loc;
-                crate::autodiff::Scalar::sqrt(d * d + self.eps2) * self.inv_scale
-            }
-            fn eval_jet2(&self, args: &[Jet2]) -> Jet2 {
-                let d = args[0] - self.loc;
-                crate::autodiff::Scalar::sqrt(d * d + self.eps2) * self.inv_scale
-            }
-        }
-        let eps = 1e-12 * scale.abs().max(1.0);
-        Self::custom(
-            [param],
-            LaplaceKernel {
-                loc,
-                inv_scale: if scale > 0.0 { 1.0 / scale } else { f64::NAN },
-                eps2: eps * eps,
-            },
-        )
     }
 
     /// Construct a flat Uniform box prior on `[min, max]` ($U = 0$ inside, non-finite outside).
     pub fn uniform(param: impl ParamKey, min: f64, max: f64) -> Self {
-        #[derive(Debug)]
-        struct UniformKernel {
-            min: f64,
-            max: f64,
+        Self::Uniform {
+            param: param.as_param_name().to_owned(),
+            min,
+            max,
         }
-        impl ScalarTieKernel for UniformKernel {
-            fn eval_f64(&self, args: &[f64]) -> f64 {
-                if self.min.is_finite()
-                    && self.max.is_finite()
-                    && self.min < self.max
-                    && args[0] >= self.min
-                    && args[0] <= self.max
-                {
-                    0.0
-                } else {
-                    f64::NAN
-                }
-            }
-            fn eval_dual(&self, args: &[Dual]) -> Dual {
-                if args[0].re >= self.min && args[0].re <= self.max {
-                    Dual::constant(0.0)
-                } else {
-                    Dual::constant(f64::NAN)
-                }
-            }
-            fn eval_jet2(&self, args: &[Jet2]) -> Jet2 {
-                if args[0].val >= self.min && args[0].val <= self.max {
-                    Jet2::constant(0.0)
-                } else {
-                    Jet2::constant(f64::NAN)
-                }
-            }
-        }
-        Self::custom([param], UniformKernel { min, max })
     }
 
     /// Validate numerical parameters and parameter names against `mapping`.
     pub fn validate(&self, mapping: &ParamMapping) -> Result<()> {
+        let check_param = |name: &str| -> Result<()> {
+            if mapping.index_of(name).is_none() {
+                Err(FitError::UnknownParameter(name.to_owned()))
+            } else {
+                Ok(())
+            }
+        };
         match self {
             Self::Gaussian { param, mean, sigma } => {
                 if !mean.is_finite() || !sigma.is_finite() {
@@ -452,9 +429,67 @@ impl Prior {
                         "Prior::Gaussian sigma must be strictly positive",
                     ));
                 }
-                if mapping.index_of(param).is_none() {
-                    return Err(FitError::UnknownParameter(param.clone()));
+                check_param(param)?;
+            }
+            Self::HalfNormal { param, sigma } => {
+                if !sigma.is_finite() {
+                    return Err(FitError::NonFiniteInput("prior half_normal"));
                 }
+                if *sigma <= 0.0 {
+                    return Err(FitError::InvalidConfig(
+                        "Prior::HalfNormal sigma must be strictly positive",
+                    ));
+                }
+                check_param(param)?;
+            }
+            Self::LogNormal { param, mu, sigma } => {
+                if !mu.is_finite() || !sigma.is_finite() {
+                    return Err(FitError::NonFiniteInput("prior log_normal"));
+                }
+                if *sigma <= 0.0 {
+                    return Err(FitError::InvalidConfig(
+                        "Prior::LogNormal sigma must be strictly positive",
+                    ));
+                }
+                check_param(param)?;
+            }
+            Self::StudentT {
+                param,
+                mean,
+                scale,
+                nu,
+            } => {
+                if !mean.is_finite() || !scale.is_finite() || !nu.is_finite() {
+                    return Err(FitError::NonFiniteInput("prior student_t"));
+                }
+                if *scale <= 0.0 || *nu <= 0.0 {
+                    return Err(FitError::InvalidConfig(
+                        "Prior::StudentT scale and nu must be strictly positive",
+                    ));
+                }
+                check_param(param)?;
+            }
+            Self::Laplace { param, loc, scale } => {
+                if !loc.is_finite() || !scale.is_finite() {
+                    return Err(FitError::NonFiniteInput("prior laplace"));
+                }
+                if *scale <= 0.0 {
+                    return Err(FitError::InvalidConfig(
+                        "Prior::Laplace scale must be strictly positive",
+                    ));
+                }
+                check_param(param)?;
+            }
+            Self::Uniform { param, min, max } => {
+                if !min.is_finite() || !max.is_finite() {
+                    return Err(FitError::NonFiniteInput("prior uniform"));
+                }
+                if *min >= *max {
+                    return Err(FitError::InvalidConfig(
+                        "Prior::Uniform requires min < max",
+                    ));
+                }
+                check_param(param)?;
             }
             Self::SmoothnessL2 {
                 params,
@@ -480,16 +515,12 @@ impl Prior {
                     ));
                 }
                 for name in params {
-                    if mapping.index_of(name).is_none() {
-                        return Err(FitError::UnknownParameter(name.clone()));
-                    }
+                    check_param(name)?;
                 }
             }
             Self::Custom(nl) => {
                 for name in &nl.inputs {
-                    if mapping.index_of(name).is_none() {
-                        return Err(FitError::UnknownParameter(name.clone()));
-                    }
+                    check_param(name)?;
                 }
             }
         }
@@ -516,6 +547,58 @@ pub(crate) fn eval_priors_cost(
                     .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
                 let z = (theta[idx] - mean) / sigma;
                 total = 0.5f64.mul_add(z * z, total);
+            }
+            Prior::HalfNormal { param, sigma } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let x = theta[idx];
+                if x < 0.0 {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                let z = x / sigma;
+                total = 0.5f64.mul_add(z * z, total);
+            }
+            Prior::LogNormal { param, mu, sigma } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let x = theta[idx];
+                if x <= 0.0 {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                let lx = x.ln();
+                let z = (lx - mu) / sigma;
+                total += (0.5 * z).mul_add(z, lx);
+            }
+            Prior::StudentT {
+                param,
+                mean,
+                scale,
+                nu,
+            } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let z = (theta[idx] - mean) / scale;
+                total = (0.5 * (nu + 1.0)).mul_add(((z * z) / nu).ln_1p(), total);
+            }
+            Prior::Laplace { param, loc, scale } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let eps = 1e-8 * scale;
+                let d = theta[idx] - loc;
+                total += d.hypot(eps) / scale;
+            }
+            Prior::Uniform { param, min, max } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let x = theta[idx];
+                if x < *min || x > *max {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
             }
             Prior::SmoothnessL2 {
                 params,
@@ -606,6 +689,80 @@ pub(crate) fn add_priors_cost_and_grad(
                 let du_dtheta = z * inv_s;
                 for (f, g) in grad_out.iter_mut().enumerate() {
                     *g = du_dtheta.mul_add(m_jac[f * n_total + idx], *g);
+                }
+            }
+            Prior::HalfNormal { param, sigma } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let x = theta[idx];
+                if x < 0.0 {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                let inv_s = 1.0 / sigma;
+                let z = x * inv_s;
+                total = 0.5f64.mul_add(z * z, total);
+                let du_dtheta = z * inv_s;
+                for (f, g) in grad_out.iter_mut().enumerate() {
+                    *g = du_dtheta.mul_add(m_jac[f * n_total + idx], *g);
+                }
+            }
+            Prior::LogNormal { param, mu, sigma } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let x = theta[idx];
+                if x <= 0.0 {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                let lx = x.ln();
+                let inv_s = 1.0 / sigma;
+                let z = (lx - mu) * inv_s;
+                total += (0.5 * z).mul_add(z, lx);
+                let du_dtheta = z.mul_add(inv_s, 1.0) / x;
+                for (f, g) in grad_out.iter_mut().enumerate() {
+                    *g = du_dtheta.mul_add(m_jac[f * n_total + idx], *g);
+                }
+            }
+            Prior::StudentT {
+                param,
+                mean,
+                scale,
+                nu,
+            } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let inv_s = 1.0 / scale;
+                let d = theta[idx] - mean;
+                let z = d * inv_s;
+                let z2_nu = (z * z) / nu;
+                total = (0.5 * (nu + 1.0)).mul_add(z2_nu.ln_1p(), total);
+                let du_dtheta = ((nu + 1.0) * z * inv_s) / (nu * (1.0 + z2_nu));
+                for (f, g) in grad_out.iter_mut().enumerate() {
+                    *g = du_dtheta.mul_add(m_jac[f * n_total + idx], *g);
+                }
+            }
+            Prior::Laplace { param, loc, scale } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let eps = 1e-8 * scale;
+                let d = theta[idx] - loc;
+                let r = d.hypot(eps);
+                total += r / scale;
+                let du_dtheta = d / (scale * r);
+                for (f, g) in grad_out.iter_mut().enumerate() {
+                    *g = du_dtheta.mul_add(m_jac[f * n_total + idx], *g);
+                }
+            }
+            Prior::Uniform { param, min, max } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let x = theta[idx];
+                if x < *min || x > *max {
+                    return Err(FitError::NonFiniteEvaluation);
                 }
             }
             Prior::SmoothnessL2 {
@@ -728,6 +885,118 @@ pub(crate) fn add_priors_normal_equations(
                         h_mat[(c, k)] = v;
                         h_mat[(k, c)] = v;
                     }
+                }
+            }
+            Prior::HalfNormal { param, sigma } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let x = theta[idx];
+                if x < 0.0 {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                let inv_s = 1.0 / sigma;
+                let r = -x * inv_s;
+                total = 0.5f64.mul_add(r * r, total);
+                for c in 0..p {
+                    let jc = inv_s * m_jac[c * n_total + idx];
+                    rhs[c] = jc.mul_add(r, rhs[c]);
+                    for k in c..p {
+                        let jk = inv_s * m_jac[k * n_total + idx];
+                        let v = jc.mul_add(jk, h_mat[(c, k)]);
+                        h_mat[(c, k)] = v;
+                        h_mat[(k, c)] = v;
+                    }
+                }
+            }
+            Prior::LogNormal { param, mu, sigma } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let x = theta[idx];
+                if x <= 0.0 {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                let lx = x.ln();
+                let inv_s = 1.0 / sigma;
+                let inv_s2 = inv_s * inv_s;
+                let z = (lx - mu) * inv_s;
+                total += (0.5 * z).mul_add(z, lx);
+                let du = z.mul_add(inv_s, 1.0) / x;
+                // Exact PSD-clamped physical curvature d^2 U / d theta^2 = (1/sigma^2 - 1 - (ln x - mu)/sigma^2) / x^2
+                let x2 = x * x;
+                let d2u = (z.mul_add(-inv_s, inv_s2 - 1.0) / x2).max((inv_s2 / x2) * 1e-6);
+                for c in 0..p {
+                    let mc = m_jac[c * n_total + idx];
+                    rhs[c] = (-du).mul_add(mc, rhs[c]);
+                    for k in c..p {
+                        let mk = m_jac[k * n_total + idx];
+                        let v = (d2u * mc).mul_add(mk, h_mat[(c, k)]);
+                        h_mat[(c, k)] = v;
+                        h_mat[(k, c)] = v;
+                    }
+                }
+            }
+            Prior::StudentT {
+                param,
+                mean,
+                scale,
+                nu,
+            } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let inv_s = 1.0 / scale;
+                let z = (theta[idx] - mean) * inv_s;
+                let z2_nu = (z * z) / nu;
+                let denom = 1.0 + z2_nu;
+                total = (0.5 * (nu + 1.0)).mul_add(z2_nu.ln_1p(), total);
+                let du = ((nu + 1.0) * z * inv_s) / (nu * denom);
+                // IRLS majorizer weight (nu + 1) / (nu * s^2 * (1 + z^2 / nu)) is strictly > 0 everywhere
+                let w_irls = ((nu + 1.0) * inv_s * inv_s) / (nu * denom);
+                for c in 0..p {
+                    let mc = m_jac[c * n_total + idx];
+                    rhs[c] = (-du).mul_add(mc, rhs[c]);
+                    for k in c..p {
+                        let mk = m_jac[k * n_total + idx];
+                        let v = (w_irls * mc).mul_add(mk, h_mat[(c, k)]);
+                        h_mat[(c, k)] = v;
+                        h_mat[(k, c)] = v;
+                    }
+                }
+            }
+            Prior::Laplace { param, loc, scale } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let eps = 1e-8 * scale;
+                let inv_b = 1.0 / scale;
+                let d = theta[idx] - loc;
+                let r = d.hypot(eps);
+                total = r.mul_add(inv_b, total);
+                let du = (d * inv_b) / r;
+                // Cap local second derivative at Laplace global precision 1 / b^2 so smooth
+                // corner eps = 1e-8 * b never injects an artificial 1e8 / b^2 Hessian spike.
+                let d2u_raw = (eps * eps * inv_b) / (r * r * r);
+                let d2u = d2u_raw.min(inv_b * inv_b);
+                for c in 0..p {
+                    let mc = m_jac[c * n_total + idx];
+                    rhs[c] = (-du).mul_add(mc, rhs[c]);
+                    for k in c..p {
+                        let mk = m_jac[k * n_total + idx];
+                        let v = (d2u * mc).mul_add(mk, h_mat[(c, k)]);
+                        h_mat[(c, k)] = v;
+                        h_mat[(k, c)] = v;
+                    }
+                }
+            }
+            Prior::Uniform { param, min, max } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let x = theta[idx];
+                if x < *min || x > *max {
+                    return Err(FitError::NonFiniteEvaluation);
                 }
             }
             Prior::SmoothnessL2 {
@@ -875,7 +1144,7 @@ pub(crate) fn count_quadratic_prior_rows(priors: &[Prior]) -> usize {
     let mut rows = 0_usize;
     for prior in priors {
         match prior {
-            Prior::Gaussian { .. } => rows += 1,
+            Prior::Gaussian { .. } | Prior::HalfNormal { .. } => rows += 1,
             Prior::SmoothnessL2 {
                 params,
                 order,
@@ -887,6 +1156,32 @@ pub(crate) fn count_quadratic_prior_rows(priors: &[Prior]) -> usize {
         }
     }
     rows
+}
+
+/// Count how many effective regularizing prior terms `priors` supply toward model identifiability
+/// (used in `n_active + n_prior_terms < n_free` checks so non-quadratic priors like `LogNormal`,
+/// `StudentT`, `Laplace`, and `Custom` are recognized alongside quadratic priors).
+pub(crate) fn count_effective_prior_terms(priors: &[Prior]) -> usize {
+    let mut terms = 0_usize;
+    for prior in priors {
+        match prior {
+            Prior::Gaussian { .. }
+            | Prior::HalfNormal { .. }
+            | Prior::LogNormal { .. }
+            | Prior::StudentT { .. }
+            | Prior::Laplace { .. }
+            | Prior::Custom(_) => terms += 1,
+            Prior::SmoothnessL2 {
+                params,
+                order,
+                lambda,
+            } if *lambda > 0.0 && params.len() > *order => {
+                terms += params.len() - order;
+            }
+            _ => {}
+        }
+    }
+    terms
 }
 
 /// Fill quadratic prior pseudo-residual rows into `jw_mat[row_start..]` and `rw_vec[row_start..]`.
@@ -914,6 +1209,23 @@ pub(crate) fn append_quadratic_prior_rows(
                     .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
                 let inv_s = 1.0 / sigma;
                 let r = (mean - theta[idx]) * inv_s;
+                rw_vec[row] = r;
+                for c in 0..p {
+                    jw_mat[(row, c)] = inv_s * m_jac[c * n_total + idx];
+                }
+                total = 0.5f64.mul_add(r * r, total);
+                row += 1;
+            }
+            Prior::HalfNormal { param, sigma } => {
+                let idx = mapping
+                    .index_of(param)
+                    .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
+                let x = theta[idx];
+                if x < 0.0 {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                let inv_s = 1.0 / sigma;
+                let r = -x * inv_s;
                 rw_vec[row] = r;
                 for c in 0..p {
                     jw_mat[(row, c)] = inv_s * m_jac[c * n_total + idx];
@@ -974,9 +1286,13 @@ pub(crate) fn append_quadratic_prior_rows(
                     }
                 }
             }
-            Prior::Custom(_) => {
+            Prior::LogNormal { .. }
+            | Prior::StudentT { .. }
+            | Prior::Laplace { .. }
+            | Prior::Uniform { .. }
+            | Prior::Custom(_) => {
                 return Err(FitError::InvalidConfig(
-                    "Prior::Custom requires normal-equations or gradient-based solve",
+                    "non-quadratic Prior requires normal-equations or gradient-based solve",
                 ));
             }
         }

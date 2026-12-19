@@ -25,20 +25,14 @@ macro_rules! constraint_expr {
     (eq [$($dep:expr),+ $(,)?], |$v:ident| $body:expr) => {{
         let tie = $crate::tie_expr!([$($dep),+], |$v| $body);
         match tie {
-            $crate::params::Tie::Expr(nl) => $crate::constraints::Constraint {
-                kind: $crate::constraints::ConstraintKind::Equality,
-                expr: nl,
-            },
+            $crate::params::Tie::Expr(nl) => $crate::constraints::Constraint::Eq(nl),
             _ => unreachable!(),
         }
     }};
     (leq [$($dep:expr),+ $(,)?], |$v:ident| $body:expr) => {{
         let tie = $crate::tie_expr!([$($dep),+], |$v| $body);
         match tie {
-            $crate::params::Tie::Expr(nl) => $crate::constraints::Constraint {
-                kind: $crate::constraints::ConstraintKind::InequalityLeq,
-                expr: nl,
-            },
+            $crate::params::Tie::Expr(nl) => $crate::constraints::Constraint::Leq(nl),
             _ => unreachable!(),
         }
     }};
@@ -257,43 +251,31 @@ struct AlPenaltyKernel {
 impl ScalarTieKernel for AlPenaltyKernel {
     fn eval_f64(&self, inputs: &[f64]) -> f64 {
         let c = self.inner.eval_f64(inputs);
-        if self.is_eq {
-            (0.5 * self.rho).mul_add(c * c, self.mult * c)
+        let shifted = self.rho.mul_add(c, self.mult);
+        if self.is_eq || shifted > 0.0 {
+            0.5 * (shifted * shifted) / self.rho
         } else {
-            let shifted = self.rho.mul_add(c, self.mult);
-            if shifted > 0.0 {
-                0.5 * (shifted * shifted) / self.rho
-            } else {
-                0.0
-            }
+            0.0
         }
     }
 
     fn eval_dual(&self, inputs: &[Dual]) -> Dual {
         let c = self.inner.eval_dual(inputs);
-        if self.is_eq {
-            Dual::constant(self.mult) * c + Dual::constant(0.5 * self.rho) * c * c
+        let shifted = Dual::constant(self.mult) + Dual::constant(self.rho) * c;
+        if self.is_eq || shifted.re > 0.0 {
+            Dual::constant(0.5 / self.rho) * shifted * shifted
         } else {
-            let shifted = Dual::constant(self.mult) + Dual::constant(self.rho) * c;
-            if shifted.re > 0.0 {
-                Dual::constant(0.5 / self.rho) * shifted * shifted
-            } else {
-                Dual::constant(0.0)
-            }
+            Dual::constant(0.0)
         }
     }
 
     fn eval_jet2(&self, inputs: &[Jet2]) -> Jet2 {
         let c = self.inner.eval_jet2(inputs);
-        if self.is_eq {
-            Jet2::constant(self.mult) * c + Jet2::constant(0.5 * self.rho) * c * c
+        let shifted = Jet2::constant(self.mult) + Jet2::constant(self.rho) * c;
+        if self.is_eq || shifted.val > 0.0 {
+            Jet2::constant(0.5 / self.rho) * shifted * shifted
         } else {
-            let shifted = Jet2::constant(self.mult) + Jet2::constant(self.rho) * c;
-            if shifted.val > 0.0 {
-                Jet2::constant(0.5 / self.rho) * shifted * shifted
-            } else {
-                Jet2::constant(0.0)
-            }
+            Jet2::constant(0.0)
         }
     }
 }
@@ -559,6 +541,45 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
             let asa_inv =
                 &eig.eigenvectors * DMatrix::from_diagonal(&inv_ev) * eig.eigenvectors.transpose();
             let mut cov_con = &final_rep.cov_phi - &s_a * asa_inv * s_a.transpose();
+
+            // Determine independent active constraint rank from SVD of A so residual DOF
+            // and scale_covar s^2 reflect the reduced parameter dimension (p - q_rank).
+            let svd_a = a_mat.svd(false, false);
+            let s_a_max = svd_a
+                .singular_values
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max);
+            let q_rank = svd_a
+                .singular_values
+                .iter()
+                .filter(|&&sv| sv > s_a_max * 1e-12)
+                .count()
+                .min(p);
+            if q_rank > 0 {
+                let old_dof = final_rep.dof;
+                let eff_free = p.saturating_sub(q_rank);
+                let new_dof = final_rep.n_active.saturating_sub(eff_free);
+                if final_rep.scale_covar
+                    && final_rep.objective == crate::objective::Objective::LeastSquares
+                    && old_dof > 0
+                    && new_dof > 0
+                {
+                    cov_con *= (old_dof as f64) / (new_dof as f64);
+                }
+                final_rep.dof = new_dof;
+                final_rep.effective_dof = (final_rep.effective_dof - (q_rank as f64)).max(0.0);
+                final_rep.reduced_chisq =
+                    (new_dof > 0).then(|| final_rep.chisq / (new_dof as f64));
+                final_rep.p_value = crate::report::compute_gof_p_value(
+                    final_rep.chisq,
+                    new_dof,
+                    final_rep.scale_covar,
+                    &final_rep.objective,
+                    final_rep.loss,
+                );
+            }
+
             // Symmetrize
             for r in 0..p {
                 for c_idx in 0..r {

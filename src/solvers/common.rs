@@ -783,7 +783,12 @@ pub fn assemble_problem_weighted_system<X: Copy + Send + Sync + 'static>(
 
 /// True if all priors in `priors` are quadratic pseudo-residuals (usable in direct QR).
 pub fn priors_are_quadratic(priors: &[Prior]) -> bool {
-    priors.iter().all(|p| !matches!(p, Prior::Custom(_)))
+    priors.iter().all(|p| {
+        matches!(
+            p,
+            Prior::Gaussian { .. } | Prior::HalfNormal { .. } | Prior::SmoothnessL2 { .. }
+        )
+    })
 }
 
 /// Number of extra pseudo-residual rows for quadratic priors.

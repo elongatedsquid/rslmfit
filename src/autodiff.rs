@@ -120,6 +120,18 @@ pub trait Scalar:
     }
 }
 
+/// Overflow-free evaluation of $\sqrt{x^2 - 1}$ for $x \ge 1$.
+#[inline]
+fn acosh_denom(x: f64) -> f64 {
+    if x < 1.0 || x.is_nan() {
+        f64::NAN
+    } else if x > 1e150 {
+        x
+    } else {
+        (x - 1.0).sqrt() * (x + 1.0).sqrt()
+    }
+}
+
 /// Trigamma function $\psi_1(x) = \frac{d}{dx}\psi(x)$ for $x > 0$ (exact to ~1e-15).
 fn trigamma_f64(mut x: f64) -> f64 {
     if !x.is_finite() || x <= 0.0 {
@@ -287,7 +299,11 @@ impl Scalar for f64 {
     }
     #[inline]
     fn clamp(self, lo: Self, hi: Self) -> Self {
-        Self::clamp(self, lo, hi)
+        if self.is_nan() || lo.is_nan() || hi.is_nan() || lo > hi {
+            Self::NAN
+        } else {
+            Self::clamp(self, lo, hi)
+        }
     }
     #[inline]
     fn recip(self) -> Self {
@@ -319,11 +335,19 @@ impl Scalar for f64 {
     }
     #[inline]
     fn ln_gamma(self) -> Self {
-        statrs::function::gamma::ln_gamma(self)
+        if !self.is_finite() || self <= 0.0 {
+            Self::NAN
+        } else {
+            statrs::function::gamma::ln_gamma(self)
+        }
     }
     #[inline]
     fn digamma(self) -> Self {
-        statrs::function::gamma::digamma(self)
+        if !self.is_finite() || self <= 0.0 {
+            Self::NAN
+        } else {
+            statrs::function::gamma::digamma(self)
+        }
     }
     #[inline]
     fn mul_add(self, a: Self, b: Self) -> Self {
@@ -605,25 +629,48 @@ impl Scalar for Dual {
     #[inline]
     fn atan2(self, x: Self) -> Self {
         let val = self.re.atan2(x.re);
-        let r2 = self.re.mul_add(self.re, x.re * x.re);
-        let eps = if r2 == 0.0 {
+        let scale = self.re.abs().max(x.re.abs());
+        let eps = if scale == 0.0 {
             0.0
+        } else if !scale.is_finite() {
+            f64::NAN
         } else {
-            x.re.mul_add(self.eps, -(self.re * x.eps)) / r2
+            let ys = self.re / scale;
+            let xs = x.re / scale;
+            let r2 = ys.mul_add(ys, xs * xs);
+            xs.mul_add(self.eps / scale, -(ys * (x.eps / scale))) / r2
         };
         Self::new(val, eps)
     }
     #[inline]
     fn min(self, other: Self) -> Self {
-        if self.re <= other.re { self } else { other }
+        if other.re.is_nan() {
+            self
+        } else if self.re.is_nan() {
+            other
+        } else if self.re <= other.re {
+            self
+        } else {
+            other
+        }
     }
     #[inline]
     fn max(self, other: Self) -> Self {
-        if self.re >= other.re { self } else { other }
+        if other.re.is_nan() {
+            self
+        } else if self.re.is_nan() {
+            other
+        } else if self.re >= other.re {
+            self
+        } else {
+            other
+        }
     }
     #[inline]
     fn clamp(self, lo: Self, hi: Self) -> Self {
-        if self.re < lo.re {
+        if self.re.is_nan() || lo.re.is_nan() || hi.re.is_nan() || lo.re > hi.re {
+            Self::constant(f64::NAN)
+        } else if self.re < lo.re {
             lo
         } else if self.re > hi.re {
             hi
@@ -655,7 +702,8 @@ impl Scalar for Dual {
     }
     #[inline]
     fn acosh(self) -> Self {
-        self.chain(self.re.acosh(), 1.0 / self.re.mul_add(self.re, -1.0).sqrt())
+        let r = acosh_denom(self.re);
+        self.chain(self.re.acosh(), 1.0 / r)
     }
     #[inline]
     fn atanh(self) -> Self {
@@ -663,17 +711,25 @@ impl Scalar for Dual {
     }
     #[inline]
     fn ln_gamma(self) -> Self {
-        self.chain(
-            statrs::function::gamma::ln_gamma(self.re),
-            statrs::function::gamma::digamma(self.re),
-        )
+        if !self.re.is_finite() || self.re <= 0.0 {
+            Self::constant(f64::NAN)
+        } else {
+            self.chain(
+                statrs::function::gamma::ln_gamma(self.re),
+                statrs::function::gamma::digamma(self.re),
+            )
+        }
     }
     #[inline]
     fn digamma(self) -> Self {
-        self.chain(
-            statrs::function::gamma::digamma(self.re),
-            trigamma_f64(self.re),
-        )
+        if !self.re.is_finite() || self.re <= 0.0 {
+            Self::constant(f64::NAN)
+        } else {
+            self.chain(
+                statrs::function::gamma::digamma(self.re),
+                trigamma_f64(self.re),
+            )
+        }
     }
 }
 
@@ -1069,28 +1125,56 @@ impl Scalar for Jet2 {
     #[inline]
     fn atan2(self, x: Self) -> Self {
         let val = self.val.atan2(x.val);
-        let r2 = self.val.mul_add(self.val, x.val * x.val);
-        if r2 == 0.0 {
+        let scale = self.val.abs().max(x.val.abs());
+        if scale == 0.0 {
             return Self::new(val, 0.0, 0.0);
         }
-        let u = x.val.mul_add(self.d1, -(self.val * x.d1));
-        let u1 = x.val.mul_add(self.d2, -(self.val * x.d2));
-        let r2_1 = 2.0 * self.val.mul_add(self.d1, x.val * x.d1);
+        if !scale.is_finite() {
+            return Self::new(val, f64::NAN, f64::NAN);
+        }
+        let ys = self.val / scale;
+        let xs = x.val / scale;
+        let yd1 = self.d1 / scale;
+        let xd1 = x.d1 / scale;
+        let yd2 = self.d2 / scale;
+        let xd2 = x.d2 / scale;
+        let r2 = ys.mul_add(ys, xs * xs);
+        let u = xs.mul_add(yd1, -(ys * xd1));
+        let u1 = xs.mul_add(yd2, -(ys * xd2));
+        let r2_1 = 2.0 * ys.mul_add(yd1, xs * xd1);
         let d1 = u / r2;
         let d2 = u1.mul_add(r2, -(u * r2_1)) / (r2 * r2);
         Self::new(val, d1, d2)
     }
     #[inline]
     fn min(self, other: Self) -> Self {
-        if self.val <= other.val { self } else { other }
+        if other.val.is_nan() {
+            self
+        } else if self.val.is_nan() {
+            other
+        } else if self.val <= other.val {
+            self
+        } else {
+            other
+        }
     }
     #[inline]
     fn max(self, other: Self) -> Self {
-        if self.val >= other.val { self } else { other }
+        if other.val.is_nan() {
+            self
+        } else if self.val.is_nan() {
+            other
+        } else if self.val >= other.val {
+            self
+        } else {
+            other
+        }
     }
     #[inline]
     fn clamp(self, lo: Self, hi: Self) -> Self {
-        if self.val < lo.val {
+        if self.val.is_nan() || lo.val.is_nan() || hi.val.is_nan() || lo.val > hi.val {
+            Self::constant(f64::NAN)
+        } else if self.val < lo.val {
             lo
         } else if self.val > hi.val {
             hi
@@ -1122,15 +1206,17 @@ impl Scalar for Jet2 {
     }
     #[inline]
     fn asinh(self) -> Self {
-        let r2 = self.val.mul_add(self.val, 1.0);
-        let r = r2.sqrt();
-        self.chain(self.val.asinh(), 1.0 / r, -self.val / (r * r2))
+        let r = self.val.hypot(1.0);
+        let inv_r = 1.0 / r;
+        let g2 = -(self.val * inv_r) * (inv_r * inv_r);
+        self.chain(self.val.asinh(), inv_r, g2)
     }
     #[inline]
     fn acosh(self) -> Self {
-        let r2 = self.val.mul_add(self.val, -1.0);
-        let r = r2.sqrt();
-        self.chain(self.val.acosh(), 1.0 / r, -self.val / (r * r2))
+        let r = acosh_denom(self.val);
+        let inv_r = 1.0 / r;
+        let g2 = -(self.val * inv_r) * (inv_r * inv_r);
+        self.chain(self.val.acosh(), inv_r, g2)
     }
     #[inline]
     fn atanh(self) -> Self {
@@ -1139,19 +1225,27 @@ impl Scalar for Jet2 {
     }
     #[inline]
     fn ln_gamma(self) -> Self {
-        self.chain(
-            statrs::function::gamma::ln_gamma(self.val),
-            statrs::function::gamma::digamma(self.val),
-            trigamma_f64(self.val),
-        )
+        if !self.val.is_finite() || self.val <= 0.0 {
+            Self::constant(f64::NAN)
+        } else {
+            self.chain(
+                statrs::function::gamma::ln_gamma(self.val),
+                statrs::function::gamma::digamma(self.val),
+                trigamma_f64(self.val),
+            )
+        }
     }
     #[inline]
     fn digamma(self) -> Self {
-        self.chain(
-            statrs::function::gamma::digamma(self.val),
-            trigamma_f64(self.val),
-            tetragamma_f64(self.val),
-        )
+        if !self.val.is_finite() || self.val <= 0.0 {
+            Self::constant(f64::NAN)
+        } else {
+            self.chain(
+                statrs::function::gamma::digamma(self.val),
+                trigamma_f64(self.val),
+                tetragamma_f64(self.val),
+            )
+        }
     }
 }
 

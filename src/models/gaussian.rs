@@ -407,7 +407,7 @@ fn grad_skew_area(p: &[f64], g: &mut [f64]) {
 }
 
 fn skew_unit_shape(z: f64, gamma: f64) -> f64 {
-    (-0.5 * z * z).exp() * (1.0 + crate::special::erf(gamma * z / SQRT_2))
+    (-0.5 * z * z).exp() * crate::special::erfc(-(gamma * z) / SQRT_2)
 }
 
 fn skew_mode_z(gamma: f64) -> f64 {
@@ -416,11 +416,11 @@ fn skew_mode_z(gamma: f64) -> f64 {
     }
     let sign = gamma.signum();
     let ag = gamma.abs();
-    // For gamma > 0, mode z* > 0 satisfies d/dz ln(f) = -z + sqrt(2/pi)*gamma*exp(-g^2 z^2 / 2)/(1 + erf(g z / sqrt(2))) = 0
+    // For gamma > 0, mode z* > 0 satisfies d/dz ln(f) = -z + sqrt(2/pi)*gamma*exp(-g^2 z^2 / 2)/erfc(-g z / sqrt(2)) = 0
     let c = std::f64::consts::FRAC_2_SQRT_PI * std::f64::consts::FRAC_1_SQRT_2 * ag;
     let dlog = |z: f64| -> f64 {
         let gz = ag * z;
-        let denom = (1.0 + crate::special::erf(gz / SQRT_2)).max(1e-300);
+        let denom = crate::special::erfc(-gz / SQRT_2).max(1e-300);
         (c * (-0.5 * gz * gz).exp()) / denom - z
     };
     let mut lo = 0.0_f64;
@@ -443,8 +443,7 @@ fn eval_skew_mode(p: &[f64]) -> f64 {
     p[2].mul_add(skew_mode_z(p[3]), p[1])
 }
 
-fn eval_skew_fwhm(p: &[f64]) -> f64 {
-    let (sig, gam) = (p[2], p[3]);
+fn skew_fwhm_unit(gam: f64) -> f64 {
     let zm = skew_mode_z(gam);
     let half = 0.5 * skew_unit_shape(zm, gam);
     let mut l_out = zm - 1.0;
@@ -478,33 +477,50 @@ fn eval_skew_fwhm(p: &[f64]) -> f64 {
         }
     }
     let zr = 0.5 * (lo_r + hi_r);
-    sig * (zr - zl).max(0.0)
+    (zr - zl).max(0.0)
 }
 
-fn fd_grad_skew(f: fn(&[f64]) -> f64, p: &[f64], g: &mut [f64]) {
-    let eps = 1e-6;
-    let mut q = [p[0], p[1], p[2], p[3]];
-    for j in 0..4 {
-        let h = eps * p[j].abs().max(1e-3);
-        let h_eff = if j == 2 { h.min(0.25 * p[j]) } else { h };
-        q[j] = p[j] + h_eff;
-        let fp = f(&q);
-        q[j] = p[j] - h_eff;
-        let fm = f(&q);
-        q[j] = p[j];
-        g[j] = (fp - fm) / (2.0 * h_eff);
-    }
+fn eval_skew_fwhm(p: &[f64]) -> f64 {
+    p[2] * skew_fwhm_unit(p[3])
+}
+
+fn eval_skew_height(p: &[f64]) -> f64 {
+    let zm = skew_mode_z(p[3]);
+    p[0] * skew_unit_shape(zm, p[3])
+}
+
+fn fd_gamma(f: impl Fn(f64) -> f64, gam: f64) -> f64 {
+    let h = 1e-6 * gam.abs().max(1e-2);
+    (f(gam + h) - f(gam - h)) / (2.0 * h)
 }
 
 fn grad_skew_mode(p: &[f64], g: &mut [f64]) {
-    fd_grad_skew(eval_skew_mode, p, g);
+    g[0] = 0.0;
+    g[1] = 1.0;
+    g[2] = skew_mode_z(p[3]);
+    g[3] = p[2] * fd_gamma(skew_mode_z, p[3]);
 }
 
 fn grad_skew_fwhm(p: &[f64], g: &mut [f64]) {
-    fd_grad_skew(eval_skew_fwhm, p, g);
+    g[0] = 0.0;
+    g[1] = 0.0;
+    g[2] = skew_fwhm_unit(p[3]);
+    g[3] = p[2] * fd_gamma(skew_fwhm_unit, p[3]);
 }
 
-const SKEW_DERIVED: [DerivedSpec; 3] = [
+#[inline]
+fn skew_unit_height(gam: f64) -> f64 {
+    skew_unit_shape(skew_mode_z(gam), gam)
+}
+
+fn grad_skew_height(p: &[f64], g: &mut [f64]) {
+    g[0] = skew_unit_height(p[3]);
+    g[1] = 0.0;
+    g[2] = 0.0;
+    g[3] = p[0] * fd_gamma(skew_unit_height, p[3]);
+}
+
+const SKEW_DERIVED: [DerivedSpec; 4] = [
     DerivedSpec {
         name: "area",
         eval: eval_skew_area,
@@ -514,6 +530,11 @@ const SKEW_DERIVED: [DerivedSpec; 3] = [
         name: "mode",
         eval: eval_skew_mode,
         grad: grad_skew_mode,
+    },
+    DerivedSpec {
+        name: "height",
+        eval: eval_skew_height,
+        grad: grad_skew_height,
     },
     DerivedSpec {
         name: "fwhm",
@@ -526,7 +547,7 @@ const SKEW_DERIVED: [DerivedSpec; 3] = [
 fn eval_skew_gaussian_scalar<S: Scalar>(x: f64, a: S, mu: S, sig: S, gamma: S) -> S {
     let z = (S::constant(x) - mu) / sig;
     let g = (S::constant(-0.5) * z * z).exp();
-    let skew = S::constant(1.0) + (gamma * z * S::constant(1.0 / SQRT_2)).erf();
+    let skew = (S::constant(-1.0 / SQRT_2) * gamma * z).erfc();
     a * g * skew
 }
 
@@ -576,6 +597,11 @@ impl SkewedGaussian {
     /// Derived quantity handle for the peak mode (location of maximum).
     pub fn mode(&self) -> DerivedId {
         self.derived_id("mode")
+    }
+
+    /// Derived quantity handle for the peak height $f(x_{\text{mode}})$.
+    pub fn height(&self) -> DerivedId {
+        self.derived_id("height")
     }
 
     /// Derived quantity handle for the exact numerical full-width at half-maximum (FWHM).

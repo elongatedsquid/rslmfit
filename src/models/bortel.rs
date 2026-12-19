@@ -45,30 +45,54 @@ fn grad_sigma_total(p: &[f64], g: &mut [f64]) {
     g[3] = p[3] / st;
 }
 
-fn bortel_mode_z(sig: f64, tau: f64) -> f64 {
-    // Solve erfcx(z) = sqrt(2/pi) * tau / sig using bracketed bisection on ln(erfcx(z)).
-    let target = (std::f64::consts::FRAC_2_SQRT_PI * std::f64::consts::FRAC_1_SQRT_2) * (tau / sig);
+/// Solve for the dimensionless mode offset $u^* = (x_{\text{mode}} - \mu) / \sigma \le 0$
+/// as a function of $r = \sigma / \tau > 0$ without catastrophic $\sqrt{2} z^* - r$ cancellation.
+fn bortel_mode_u(sig: f64, tau: f64) -> f64 {
+    let r = sig / tau;
+    if !r.is_finite() || r <= 0.0 {
+        return 0.0;
+    }
+    // For large r = sigma / tau (small-tail Gaussian limit tau << sigma), solve
+    // directly for u in [-1, 0]: sqrt(pi/2) * r * erfcx((u + r)/sqrt(2)) = 1
+    // using the cancellation-free asymptotic expansion of sqrt(pi)*z*erfcx(z) - 1:
+    //   sqrt(pi)*z*erfcx(z) - 1 = -1/(2z^2) + 3/(4z^4) - 15/(8z^6) + 105/(16z^8) - 945/(32z^10)
+    // Since sqrt(pi/2)*r*erfcx(z) = (r / (sqrt(2)*z)) * (sqrt(pi)*z*erfcx(z)) = 1
+    // <=> (u + r) / r = sqrt(pi)*z*erfcx(z) <=> u / r = sqrt(pi)*z*erfcx(z) - 1!
+    if r > 24.0 {
+        let mut u = -1.0 / r;
+        for _ in 0..5 {
+            let zp = u + r; // sqrt(2) * z
+            let inv_zp2 = 1.0 / (zp * zp); // 1 / (2 z^2)
+            // S(z) = sqrt(pi) * z * erfcx(z) - 1 = sum_{k=1}^6 (-1)^k (2k-1)!! * inv_zp2^k
+            let h0 = inv_zp2.mul_add(10_395.0, -945.0);
+            let h1 = inv_zp2.mul_add(h0, 105.0);
+            let h2 = inv_zp2.mul_add(h1, -15.0);
+            let h3 = inv_zp2.mul_add(h2, 3.0);
+            let s = inv_zp2 * inv_zp2.mul_add(h3, -1.0);
+            u = r * s;
+        }
+        return u;
+    }
+
+    // Moderate/large tail (r <= 24): bracketed bisection directly on u = sqrt(2)*z - r.
+    let target = (std::f64::consts::FRAC_2_SQRT_PI * std::f64::consts::FRAC_1_SQRT_2) / r;
     let ln_target = target.max(1e-300).ln();
-    let ln_erfcx = |z: f64| -> f64 {
+    let ln_erfcx_at_u = |u: f64| -> f64 {
+        let z = (u + r) * std::f64::consts::FRAC_1_SQRT_2;
         if z >= 0.0 {
             crate::special::erfcx(z).max(1e-300).ln()
         } else {
             z.mul_add(z, crate::special::erfc(z).max(1e-300).ln())
         }
     };
-    let mut lo = -25.0_f64;
-    let mut hi = (1.0 / (target.max(1e-12) * std::f64::consts::PI.sqrt()))
-        .max(5.0)
-        .mul_add(2.0, 5.0);
-    while ln_erfcx(lo) < ln_target && lo > -1e4 {
+    let mut lo = -r - 35.0;
+    let mut hi = 0.0_f64;
+    while ln_erfcx_at_u(lo) < ln_target && lo > -1e5 {
         lo *= 2.0;
-    }
-    while ln_erfcx(hi) > ln_target && hi < 1e12 {
-        hi *= 2.0;
     }
     for _ in 0..80 {
         let mid = 0.5 * (lo + hi);
-        if ln_erfcx(mid) > ln_target {
+        if ln_erfcx_at_u(mid) > ln_target {
             lo = mid;
         } else {
             hi = mid;
@@ -79,87 +103,116 @@ fn bortel_mode_z(sig: f64, tau: f64) -> f64 {
 
 fn eval_bortel_mode(p: &[f64]) -> f64 {
     let (mu, sig, tau) = (p[1], p[2], p[3]);
-    let z_star = bortel_mode_z(sig, tau);
-    (SQRT_2 * sig).mul_add(z_star, mu - (sig * sig) / tau)
+    sig.mul_add(bortel_mode_u(sig, tau), mu)
+}
+
+/// Unit-area, unit-sigma, zero-centered Bortel density at dimensionless $u = (x - \mu)/\sigma$
+/// with dimensionless tail ratio $q = \tau / \sigma > 0$.
+#[inline]
+fn bortel_unit_density(u: f64, q: f64) -> f64 {
+    eval_bortel_scalar(u, 1.0, 0.0, 1.0, q)
 }
 
 fn eval_bortel_height(p: &[f64]) -> f64 {
-    let x_m = eval_bortel_mode(p);
-    eval_bortel_scalar(x_m, p[0], p[1], p[2], p[3])
+    let (a, sig, tau) = (p[0], p[2], p[3]);
+    let u_m = bortel_mode_u(sig, tau);
+    (a / sig) * bortel_unit_density(u_m, tau / sig)
 }
 
-fn eval_bortel_fwhm(p: &[f64]) -> f64 {
-    let (a, mu, sig, tau) = (p[0], p[1], p[2], p[3]);
-    if a <= 0.0 {
-        return 0.0;
-    }
-    let x_m = eval_bortel_mode(p);
-    let half = 0.5 * eval_bortel_scalar(x_m, a, mu, sig, tau);
-    let scale = sig.hypot(tau).max(1e-9);
+/// Dimensionless FWHM / sigma as a pure function of $q = \tau / \sigma > 0$
+/// (strictly independent of `area` and `center`, avoiding discontinuity at `area == 0`
+/// and ULP quantization loss at large `center`).
+fn bortel_fwhm_over_sigma(q: f64) -> f64 {
+    let u_m = bortel_mode_u(1.0, q);
+    let half = 0.5 * bortel_unit_density(u_m, q);
+    let scale = 1.0_f64.hypot(q);
 
-    let mut l_out = x_m - scale;
-    while eval_bortel_scalar(l_out, a, mu, sig, tau) > half && (x_m - l_out) < 1e6 * scale {
-        l_out = 2.0_f64.mul_add(-(x_m - l_out), l_out);
+    let mut l_out = u_m - scale;
+    while bortel_unit_density(l_out, q) > half && (u_m - l_out) < 1e6 * scale {
+        l_out = 2.0_f64.mul_add(-(u_m - l_out), l_out);
     }
     let mut lo = l_out;
-    let mut hi = x_m;
+    let mut hi = u_m;
     for _ in 0..70 {
         let mid = 0.5 * (lo + hi);
-        if eval_bortel_scalar(mid, a, mu, sig, tau) < half {
+        if bortel_unit_density(mid, q) < half {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    let x_left = 0.5 * (lo + hi);
+    let u_left = 0.5 * (lo + hi);
 
-    let mut r_out = x_m + scale;
-    while eval_bortel_scalar(r_out, a, mu, sig, tau) > half && (r_out - x_m) < 1e6 * scale {
-        r_out = 2.0_f64.mul_add(r_out - x_m, r_out);
+    let mut r_out = u_m + scale;
+    while bortel_unit_density(r_out, q) > half && (r_out - u_m) < 1e6 * scale {
+        r_out = 2.0_f64.mul_add(r_out - u_m, r_out);
     }
-    let mut lo_r = x_m;
+    let mut lo_r = u_m;
     let mut hi_r = r_out;
     for _ in 0..70 {
         let mid = 0.5 * (lo_r + hi_r);
-        if eval_bortel_scalar(mid, a, mu, sig, tau) > half {
+        if bortel_unit_density(mid, q) > half {
             lo_r = mid;
         } else {
             hi_r = mid;
         }
     }
-    let x_right = 0.5 * (lo_r + hi_r);
-    (x_right - x_left).max(0.0)
+    let u_right = 0.5 * (lo_r + hi_r);
+    (u_right - u_left).max(0.0)
 }
 
-fn fd_grad_4(f: fn(&[f64]) -> f64, p: &[f64], g: &mut [f64]) {
+fn eval_bortel_fwhm(p: &[f64]) -> f64 {
+    let (sig, tau) = (p[2], p[3]);
+    sig * bortel_fwhm_over_sigma(tau / sig)
+}
+
+fn fd_sig_tau(f: impl Fn(f64, f64) -> f64, sig: f64, tau: f64) -> (f64, f64) {
     let eps = 1e-6;
-    let mut q = [p[0], p[1], p[2], p[3]];
-    for j in 0..4 {
-        let h = eps * p[j].abs().max(1e-3);
-        let h_eff = if j >= 2 { h.min(0.25 * p[j]) } else { h };
-        if h_eff <= 0.0 {
-            g[j] = 0.0;
-            continue;
-        }
-        q[j] = p[j] + h_eff;
-        let fp = f(&q);
-        q[j] = p[j] - h_eff;
-        let fm = f(&q);
-        q[j] = p[j];
-        g[j] = (fp - fm) / (2.0 * h_eff);
-    }
+    let hs = (eps * sig.abs()).max(1e-15).min(0.25 * sig);
+    let ht = (eps * tau.abs()).max(1e-15).min(0.25 * tau);
+    let ds = if hs > 0.0 {
+        (f(sig + hs, tau) - f(sig - hs, tau)) / (2.0 * hs)
+    } else {
+        0.0
+    };
+    let dt = if ht > 0.0 {
+        (f(sig, tau + ht) - f(sig, tau - ht)) / (2.0 * ht)
+    } else {
+        0.0
+    };
+    (ds, dt)
 }
 
 fn grad_bortel_mode(p: &[f64], g: &mut [f64]) {
-    fd_grad_4(eval_bortel_mode, p, g);
+    let (sig, tau) = (p[2], p[3]);
+    g[0] = 0.0;
+    g[1] = 1.0;
+    let (ds, dt) = fd_sig_tau(|s, t| s * bortel_mode_u(s, t), sig, tau);
+    g[2] = ds;
+    g[3] = dt;
+}
+
+#[inline]
+fn bortel_unit_height(sig: f64, tau: f64) -> f64 {
+    bortel_unit_density(bortel_mode_u(sig, tau), tau / sig) / sig
 }
 
 fn grad_bortel_height(p: &[f64], g: &mut [f64]) {
-    fd_grad_4(eval_bortel_height, p, g);
+    let (a, sig, tau) = (p[0], p[2], p[3]);
+    g[0] = bortel_unit_height(sig, tau);
+    g[1] = 0.0;
+    let (ds, dt) = fd_sig_tau(bortel_unit_height, sig, tau);
+    g[2] = a * ds;
+    g[3] = a * dt;
 }
 
 fn grad_bortel_fwhm(p: &[f64], g: &mut [f64]) {
-    fd_grad_4(eval_bortel_fwhm, p, g);
+    let (sig, tau) = (p[2], p[3]);
+    g[0] = 0.0;
+    g[1] = 0.0;
+    let (ds, dt) = fd_sig_tau(|s, t| s * bortel_fwhm_over_sigma(t / s), sig, tau);
+    g[2] = ds;
+    g[3] = dt;
 }
 
 const DERIVED: [DerivedSpec; 5] = [

@@ -20,6 +20,6 @@ pub use periodic::{DampedSine, Sine};
 pub use physics::{BiExponential, Exponential, LogPolynomial, PowerLaw, ResolutionCurve};
 pub use polynomial::{Chebyshev, Constant, Linear, Polynomial, Quadratic};
 pub use spectroscopy::{CrystalBall, DoniachSunjic, Fano, Moffat, PearsonVII, StudentsTPeak};
-pub use spline::BSpline;
+pub use spline::{BSpline, BoundaryMode};
 pub use step::{ErfcStep, LogisticStep};
 pub use voigt::Voigt;

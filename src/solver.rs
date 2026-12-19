@@ -189,8 +189,8 @@ impl<'a, X: Copy + Send + Sync + 'static> FitBuilder<'a, X> {
             ResolvedWeights::Diag(sw) => sw.iter().filter(|&&s| s > 0.0).count(),
             _ => self.y.len(),
         };
-        let n_prior_rows = crate::prior::count_quadratic_prior_rows(&self.priors);
-        if n_active + n_prior_rows < n_free {
+        let n_prior_terms = crate::prior::count_effective_prior_terms(&self.priors);
+        if n_active + n_prior_terms < n_free {
             return Err(FitError::NotEnoughData {
                 data_points: n_active,
                 free_params: n_free,

@@ -15,18 +15,31 @@ use crate::impl_model_ops;
 use crate::models::polynomial::{coeff_name, ols_svd_solve};
 use crate::params::{ParamId, Parameters};
 
+/// Behavior of a [`BSpline`] outside its active knot domain `[knots[degree], knots[n_basis]]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BoundaryMode {
+    /// Evaluate to `0.0` outside the active knot domain (classic compact B-spline support).
+    #[default]
+    Zero,
+    /// Clamp out-of-range coordinates to the nearest domain endpoint (`x_min` or `x_max`),
+    /// avoiding discontinuous cliff drops during ODR finite-differencing or convolution padding.
+    Clamp,
+}
+
 /// Arbitrary-degree B-spline basis expansion
 /// $f(x) = \sum_{k=0}^{K-1} c_k B_{k,d}(x)$ over a non-decreasing knot vector.
 ///
 /// Use [`BSpline::uniform`] or [`BSpline::cubic_uniform`] for clamped uniform knots,
 /// and combine with [`crate::Prior::smoothness_l2`] on [`BSpline::coeffs`] for
-/// penalized P-spline smoothing.
+/// penalized P-splines (Eilers & Marx, *Stat. Sci.* 11(2), 89–121, 1996,
+/// <https://doi.org/10.1214/ss/1038425655>).
 #[derive(Debug, Clone)]
 pub struct BSpline {
     prefix: String,
     knots: Vec<f64>,
     degree: usize,
     n_basis: usize,
+    boundary_mode: BoundaryMode,
     specs: Vec<ParamSpec>,
 }
 
@@ -82,8 +95,22 @@ impl BSpline {
             knots,
             degree,
             n_basis,
+            boundary_mode: BoundaryMode::Zero,
             specs,
         })
+    }
+
+    /// Configure out-of-domain evaluation behavior ([`BoundaryMode::Zero`] or [`BoundaryMode::Clamp`]).
+    #[must_use]
+    pub const fn with_boundary_mode(mut self, mode: BoundaryMode) -> Self {
+        self.boundary_mode = mode;
+        self
+    }
+
+    /// Configured out-of-domain [`BoundaryMode`].
+    #[inline]
+    pub const fn boundary_mode(&self) -> BoundaryMode {
+        self.boundary_mode
     }
 
     /// Construct a clamped (open) uniform [`BSpline`] on `[x_min, x_max]` with `n_basis`
@@ -177,37 +204,47 @@ impl BSpline {
         (0..self.n_basis).map(|k| self.coeff(k)).collect()
     }
 
-    /// Find the active knot span index `span` such that `knots[span] <= x < knots[span + 1]`
-    /// (with right-endpoint clamping at `x == knots[n_basis]`). Returns `None` outside support.
+    /// Find the active knot span index `span` and effective coordinate `x_eff` such that
+    /// `knots[span] <= x_eff <= knots[span + 1]`. Returns `None` outside support when
+    /// `boundary_mode == BoundaryMode::Zero`.
     #[inline]
-    fn find_span(&self, x: f64) -> Option<usize> {
+    fn find_span(&self, x: f64) -> Option<(usize, f64)> {
+        if !x.is_finite() {
+            return None;
+        }
         let d = self.degree;
         let n = self.n_basis;
         let t_lo = self.knots[d];
         let t_hi = self.knots[n];
-        if !x.is_finite() || x < t_lo || x > t_hi {
-            return None;
-        }
-        if x == t_hi {
+        let x_eff = match self.boundary_mode {
+            BoundaryMode::Zero => {
+                if x < t_lo || x > t_hi {
+                    return None;
+                }
+                x
+            }
+            BoundaryMode::Clamp => x.clamp(t_lo, t_hi),
+        };
+        if x_eff == t_hi {
             let mut s = n - 1;
             while s > d && self.knots[s] == t_hi {
                 s -= 1;
             }
-            return Some(s);
+            return Some((s, x_eff));
         }
         // Binary search in [d, n - 1].
         let mut lo = d;
         let mut hi = n;
         let mut mid = (lo + hi) / 2;
-        while x < self.knots[mid] || x >= self.knots[mid + 1] {
-            if x < self.knots[mid] {
+        while x_eff < self.knots[mid] || x_eff >= self.knots[mid + 1] {
+            if x_eff < self.knots[mid] {
                 hi = mid;
             } else {
                 lo = mid;
             }
             mid = (lo + hi) / 2;
         }
-        Some(mid)
+        Some((mid, x_eff))
     }
 
     /// Evaluate the `degree + 1` non-zero B-spline basis functions at `x` for active `span`
@@ -237,7 +274,7 @@ impl BSpline {
     pub fn eval_basis(&self, x: f64, out: &mut [f64]) {
         debug_assert_eq!(out.len(), self.n_basis);
         out.fill(0.0);
-        let Some(span) = self.find_span(x) else {
+        let Some((span, x_eff)) = self.find_span(x) else {
             return;
         };
         let d = self.degree;
@@ -245,14 +282,14 @@ impl BSpline {
             let mut basis = [0.0_f64; 16];
             let mut left = [0.0_f64; 16];
             let mut right = [0.0_f64; 16];
-            self.eval_nonzero_basis(x, span, &mut basis, &mut left, &mut right);
+            self.eval_nonzero_basis(x_eff, span, &mut basis, &mut left, &mut right);
             let start = span - d;
             out[start..=span].copy_from_slice(&basis[..=d]);
         } else {
             let mut basis = vec![0.0_f64; d + 1];
             let mut left = vec![0.0_f64; d + 1];
             let mut right = vec![0.0_f64; d + 1];
-            self.eval_nonzero_basis(x, span, &mut basis, &mut left, &mut right);
+            self.eval_nonzero_basis(x_eff, span, &mut basis, &mut left, &mut right);
             let start = span - d;
             out[start..=span].copy_from_slice(&basis[..=d]);
         }
@@ -300,8 +337,8 @@ impl Component<f64> for BSpline {
             let mut left = [0.0_f64; 16];
             let mut right = [0.0_f64; 16];
             for (i, &xi) in x.iter().enumerate() {
-                if let Some(span) = self.find_span(xi) {
-                    self.eval_nonzero_basis(xi, span, &mut basis, &mut left, &mut right);
+                if let Some((span, x_eff)) = self.find_span(xi) {
+                    self.eval_nonzero_basis(x_eff, span, &mut basis, &mut left, &mut right);
                     let start = span - d;
                     let mut sum = 0.0_f64;
                     for r in 0..=d {
@@ -317,8 +354,8 @@ impl Component<f64> for BSpline {
             let mut left = vec![0.0_f64; d + 1];
             let mut right = vec![0.0_f64; d + 1];
             for (i, &xi) in x.iter().enumerate() {
-                if let Some(span) = self.find_span(xi) {
-                    self.eval_nonzero_basis(xi, span, &mut basis, &mut left, &mut right);
+                if let Some((span, x_eff)) = self.find_span(xi) {
+                    self.eval_nonzero_basis(x_eff, span, &mut basis, &mut left, &mut right);
                     let start = span - d;
                     let mut sum = 0.0_f64;
                     for r in 0..=d {
@@ -347,8 +384,8 @@ impl Component<f64> for BSpline {
             let mut left = [0.0_f64; 16];
             let mut right = [0.0_f64; 16];
             for (i, &xi) in x.iter().enumerate() {
-                if let Some(span) = self.find_span(xi) {
-                    self.eval_nonzero_basis(xi, span, &mut basis, &mut left, &mut right);
+                if let Some((span, x_eff)) = self.find_span(xi) {
+                    self.eval_nonzero_basis(x_eff, span, &mut basis, &mut left, &mut right);
                     let start = span - d;
                     let mut sum = 0.0_f64;
                     for (r, &br) in basis.iter().enumerate().take(d + 1) {
@@ -366,8 +403,8 @@ impl Component<f64> for BSpline {
             let mut left = vec![0.0_f64; d + 1];
             let mut right = vec![0.0_f64; d + 1];
             for (i, &xi) in x.iter().enumerate() {
-                if let Some(span) = self.find_span(xi) {
-                    self.eval_nonzero_basis(xi, span, &mut basis, &mut left, &mut right);
+                if let Some((span, x_eff)) = self.find_span(xi) {
+                    self.eval_nonzero_basis(x_eff, span, &mut basis, &mut left, &mut right);
                     let start = span - d;
                     let mut sum = 0.0_f64;
                     for (r, &br) in basis.iter().enumerate().take(d + 1) {
@@ -391,8 +428,8 @@ impl Component<f64> for BSpline {
             let mut left = [0.0_f64; 16];
             let mut right = [0.0_f64; 16];
             for (i, &xi) in x.iter().enumerate() {
-                if let Some(span) = self.find_span(xi) {
-                    self.eval_nonzero_basis(xi, span, &mut basis, &mut left, &mut right);
+                if let Some((span, x_eff)) = self.find_span(xi) {
+                    self.eval_nonzero_basis(x_eff, span, &mut basis, &mut left, &mut right);
                     let start = span - d;
                     let mut v = 0.0_f64;
                     let mut d1 = 0.0_f64;
@@ -413,8 +450,8 @@ impl Component<f64> for BSpline {
             let mut left = vec![0.0_f64; d + 1];
             let mut right = vec![0.0_f64; d + 1];
             for (i, &xi) in x.iter().enumerate() {
-                if let Some(span) = self.find_span(xi) {
-                    self.eval_nonzero_basis(xi, span, &mut basis, &mut left, &mut right);
+                if let Some((span, x_eff)) = self.find_span(xi) {
+                    self.eval_nonzero_basis(x_eff, span, &mut basis, &mut left, &mut right);
                     let start = span - d;
                     let mut v = 0.0_f64;
                     let mut d1 = 0.0_f64;

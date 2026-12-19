@@ -309,7 +309,7 @@ const PEARSON7_SPECS: [ParamSpec; 4] = [
 
 #[inline]
 fn pearson7_fwhm_scalar<S: Scalar>(sigma: S, m: S) -> S {
-    let factor = m * (S::constant(2.0).pow(S::constant(1.0) / m) - S::constant(1.0));
+    let factor = m * (S::constant(std::f64::consts::LN_2) / m).exp_m1();
     S::constant(2.0) * sigma * factor.sqrt()
 }
 
@@ -337,7 +337,7 @@ fn pearson7_kernel<S: Scalar>(x: f64, p: &[S; 4]) -> S {
     let sigma = p[2];
     let m = p[3];
     let z = (S::constant(x) - center) / sigma;
-    amp * (S::constant(1.0) + (z * z) / m).pow(-m)
+    amp * (-m * ((z * z) / m).ln_1p()).exp()
 }
 
 /// Pearson Type VII peak (interpolating Lorentzian at $m = 1$ and Gaussian as $m \to \infty$):
@@ -449,8 +449,8 @@ const STUDENT_T_SPECS: [ParamSpec; 4] = [
 
 #[inline]
 fn students_t_fwhm_scalar<S: Scalar>(sigma: S, nu: S) -> S {
-    let exp = S::constant(2.0) / (nu + S::constant(1.0));
-    let factor = nu * (S::constant(2.0).pow(exp) - S::constant(1.0));
+    let exp = S::constant(2.0 * std::f64::consts::LN_2) / (nu + S::constant(1.0));
+    let factor = nu * exp.exp_m1();
     S::constant(2.0) * sigma * factor.sqrt()
 }
 
@@ -479,7 +479,7 @@ fn students_t_kernel<S: Scalar>(x: f64, p: &[S; 4]) -> S {
     let nu = p[3];
     let z = (S::constant(x) - center) / sigma;
     let exponent = -(nu + S::constant(1.0)) * S::constant(0.5);
-    amp * (S::constant(1.0) + (z * z) / nu).pow(exponent)
+    amp * (exponent * ((z * z) / nu).ln_1p()).exp()
 }
 
 /// Heavy-tailed Student's $t$ peak profile:
@@ -591,7 +591,7 @@ const MOFFAT_SPECS: [ParamSpec; 4] = [
 
 #[inline]
 fn moffat_fwhm_scalar<S: Scalar>(alpha: S, beta: S) -> S {
-    let factor = S::constant(2.0).pow(S::constant(1.0) / beta) - S::constant(1.0);
+    let factor = (S::constant(std::f64::consts::LN_2) / beta).exp_m1();
     S::constant(2.0) * alpha * factor.sqrt()
 }
 
@@ -731,6 +731,104 @@ const CRYSTAL_BALL_SPECS: [ParamSpec; 5] = [
 ];
 
 #[inline]
+fn crystal_ball_fwhm_scalar<S: Scalar>(sigma: S, alpha: S, n: S) -> S {
+    let z_half_g = (2.0 * std::f64::consts::LN_2).sqrt();
+    let z_right = S::constant(z_half_g);
+    let z_left = if alpha.value() >= z_half_g {
+        S::constant(z_half_g)
+    } else {
+        let arg = (S::constant(std::f64::consts::LN_2) - S::constant(0.5) * alpha * alpha) / n;
+        alpha + (n / alpha) * arg.exp_m1()
+    };
+    sigma * (z_left + z_right)
+}
+
+fn eval_cb_fwhm(p: &[f64]) -> f64 {
+    crystal_ball_fwhm_scalar(p[2], p[3], p[4])
+}
+
+fn grad_cb_fwhm(p: &[f64], g: &mut [f64]) {
+    g[0] = 0.0;
+    g[1] = 0.0;
+    g[2] = crystal_ball_fwhm_scalar(
+        Dual::variable(p[2]),
+        Dual::constant(p[3]),
+        Dual::constant(p[4]),
+    )
+    .eps;
+    g[3] = crystal_ball_fwhm_scalar(
+        Dual::constant(p[2]),
+        Dual::variable(p[3]),
+        Dual::constant(p[4]),
+    )
+    .eps;
+    g[4] = crystal_ball_fwhm_scalar(
+        Dual::constant(p[2]),
+        Dual::constant(p[3]),
+        Dual::variable(p[4]),
+    )
+    .eps;
+}
+
+#[inline]
+fn crystal_ball_area_scalar<S: Scalar>(amp: S, sigma: S, alpha: S, n: S) -> S {
+    let sqrt_pi_2 = S::constant(FRAC_PI_2.sqrt());
+    let inv_sqrt2 = S::constant(std::f64::consts::FRAC_1_SQRT_2);
+    let core = sqrt_pi_2 * (-alpha * inv_sqrt2).erfc();
+    let tail = (n / (alpha * (n - S::constant(1.0)))) * (S::constant(-0.5) * alpha * alpha).exp();
+    amp * sigma * (core + tail)
+}
+
+fn eval_cb_area(p: &[f64]) -> f64 {
+    crystal_ball_area_scalar(p[0], p[2], p[3], p[4])
+}
+
+fn grad_cb_area(p: &[f64], g: &mut [f64]) {
+    g[0] = crystal_ball_area_scalar(
+        Dual::variable(p[0]),
+        Dual::constant(p[2]),
+        Dual::constant(p[3]),
+        Dual::constant(p[4]),
+    )
+    .eps;
+    g[1] = 0.0;
+    g[2] = crystal_ball_area_scalar(
+        Dual::constant(p[0]),
+        Dual::variable(p[2]),
+        Dual::constant(p[3]),
+        Dual::constant(p[4]),
+    )
+    .eps;
+    g[3] = crystal_ball_area_scalar(
+        Dual::constant(p[0]),
+        Dual::constant(p[2]),
+        Dual::variable(p[3]),
+        Dual::constant(p[4]),
+    )
+    .eps;
+    g[4] = crystal_ball_area_scalar(
+        Dual::constant(p[0]),
+        Dual::constant(p[2]),
+        Dual::constant(p[3]),
+        Dual::variable(p[4]),
+    )
+    .eps;
+}
+
+const CRYSTAL_BALL_DERIVED: [DerivedSpec; 2] = [
+    DerivedSpec {
+        name: "fwhm",
+        eval: eval_cb_fwhm,
+        grad: grad_cb_fwhm,
+    },
+    DerivedSpec {
+        name: "area",
+        eval: eval_cb_area,
+        grad: grad_cb_area,
+    },
+];
+
+#[inline]
 fn crystal_ball_kernel<S: Scalar>(x: f64, p: &[S; 5]) -> S {
     let amp = p[0];
     let center = p[1];
@@ -741,10 +839,10 @@ fn crystal_ball_kernel<S: Scalar>(x: f64, p: &[S; 5]) -> S {
     if z.value() > -alpha.value() {
         amp * (S::constant(-0.5) * z * z).exp()
     } else {
-        let n_over_a = n / alpha;
-        let c = n_over_a.pow(n) * (S::constant(-0.5) * alpha * alpha).exp();
-        let b = n_over_a - alpha;
-        amp * c * (b - z).pow(-n)
+        // Overflow-free log-ratio form valid for all n in (1, +inf):
+        //   ((n/alpha) / (n/alpha - alpha - z))^n = exp(-n * ln_1p(-(alpha / n) * (alpha + z)))
+        let t = -(alpha / n) * (alpha + z);
+        amp * (S::constant(-0.5) * alpha * alpha - n * t.ln_1p()).exp()
     }
 }
 
@@ -789,6 +887,16 @@ impl CrystalBall {
     pub fn n(&self) -> ParamId {
         self.param_id("n")
     }
+
+    /// Derived quantity handle for the exact analytical full width at half maximum (FWHM).
+    pub fn fwhm(&self) -> DerivedId {
+        self.derived_id("fwhm")
+    }
+
+    /// Derived quantity handle for the exact integrated area across both Gaussian core and power-law tail.
+    pub fn area(&self) -> DerivedId {
+        self.derived_id("area")
+    }
 }
 
 impl Component<f64> for CrystalBall {
@@ -802,6 +910,10 @@ impl Component<f64> for CrystalBall {
 
     fn param_specs(&self) -> &[ParamSpec] {
         &CRYSTAL_BALL_SPECS
+    }
+
+    fn derived_specs(&self) -> &[DerivedSpec] {
+        &CRYSTAL_BALL_DERIVED
     }
 
     fn guess(&self, x: &[f64], y: &[f64], params: &mut Parameters) {

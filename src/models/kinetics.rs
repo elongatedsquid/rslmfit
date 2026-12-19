@@ -417,8 +417,13 @@ fn planck_kernel<S: Scalar>(x: f64, p: &[S; 2]) -> S {
     if u.value() > 500.0 {
         return S::constant(0.0);
     }
-    let x3 = x * x * x;
-    amp * S::constant(x3) / u.exp_m1()
+    if x <= 1e100 {
+        amp * S::constant(x * x * x) / u.exp_m1()
+    } else {
+        // Factor x^3 = (u * T)^3 so moderate u at extreme x scales (> 1e100) avoids x^3 overflow
+        let ux = (u / u.exp_m1()) * temp;
+        amp * ux * (u * temp) * (u * temp)
+    }
 }
 
 /// Planck blackbody spectral radiance (in frequency / energy units $x = h\nu / k_B$):
@@ -644,15 +649,15 @@ fn bose_einstein_kernel<S: Scalar>(x: f64, p: &[S; 3]) -> S {
     let mu = p[1];
     let kt = p[2];
     let u = (S::constant(x) - mu) / kt;
+    if u.value() <= 0.0 {
+        // Bose-Einstein requires x > mu; return NaN so trust-region / line-search steps
+        // crossing the pole backtrack cleanly instead of stalling on a flat zero-gradient plateau.
+        return S::constant(f64::NAN);
+    }
     if u.value() > 500.0 {
         return S::constant(0.0);
     }
-    let u_safe = if u.value() <= 1e-12 {
-        S::constant(1e-12)
-    } else {
-        u
-    };
-    amp / u_safe.exp_m1()
+    amp / u.exp_m1()
 }
 
 /// Bose–Einstein occupation distribution (for $x > \mu$):
