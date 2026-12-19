@@ -12,14 +12,14 @@
 //! ## Architecture
 //!
 //! 1. **Compose**: Build a [`Model`] from 11 built-in [`models`] families,
-//!    Dormand–Prince [`OdeComponent`] dynamical systems (`ode_component!`),
-//!    [`baseline`] estimators ([`baseline::snip`], [`baseline::arpls`]), or
-//!    custom [`Component`] / [`DualComponent`] / [`FdComponent`] / PCHIP
-//!    [`FixedCurve`] leaves using standard Rust operators (`+`, `-`, `*`, `/`,
-//!    `+=`, `Iterator::sum`, scalar ops, 1D quadrature or $O(M \log M)$ FFT
-//!    convolution [`Model::convolve`] / [`Model::convolve_grid`], finite-bin
-//!    integration [`Model::integrate_bins`], and coordinate warping
-//!    [`Model::warp_x`]).
+//!    Dormand–Prince or stiff `TR-BDF2` [`OdeComponent`] dynamical systems
+//!    (`ode_component!`, [`OdeMethod`]), [`baseline`] estimators
+//!    ([`baseline::snip`], [`baseline::arpls`]), or custom [`Component`] /
+//!    [`DualComponent`] / [`FdComponent`] / PCHIP [`FixedCurve`] leaves using
+//!    standard Rust operators (`+`, `-`, `*`, `/`, `+=`, `Iterator::sum`, scalar
+//!    ops, 1D quadrature or $O(M \log M)$ FFT convolution [`Model::convolve`] /
+//!    [`Model::convolve_grid`], finite-bin integration [`Model::integrate_bins`],
+//!    and coordinate warping [`Model::warp_x`]).
 //! 2. **Parameterize**: Configure initial values, box bounds, fixed parameters,
 //!    linear or differentiable nonlinear [`Tie`] constraints (`tie_expr!`),
 //!    serializable MAP [`Prior`]s (`prior_expr!`), and general nonlinear
@@ -129,8 +129,8 @@ pub use autodiff::{Dual, Jet2, Scalar};
 pub use batch::BatchConfig;
 pub use bootstrap::{BootstrapConfig, BootstrapMethod, BootstrapParamSummary, BootstrapResult};
 pub use component::{
-    AnalyticKernel, Component, DerivedSpec, DualComponent, Extrapolation, FdComponent, FdMode,
-    FixedCurve, MapDomain, ParamLinearity, ParamSpec,
+    AnalyticKernel, BoundDerivedSpec, Component, DerivedSpec, DualComponent, Extrapolation,
+    FdComponent, FdMode, FixedCurve, MapDomain, ParamLinearity, ParamSpec,
 };
 pub use confidence::{
     ConfidenceContour2D, ProfileContourGrid2D, ProfileInterval, ProfileOptions,
@@ -146,7 +146,7 @@ pub use model_selection::{
 pub use multi_output::{ChannelPoint, ComplexModel, MultiOutputModel};
 pub use nuts::{NutsConfig, NutsDiagnostics, NutsSampler};
 pub use objective::{Loss, Objective, Weights};
-pub use ode::{OdeComponent, OdeConfig, OdeSystem};
+pub use ode::{OdeComponent, OdeConfig, OdeMethod, OdeSystem};
 pub use odr::{OdrBuilder, OdrMethod, OdrReport};
 pub use params::{DerivedId, ParamId, ParamKey, ParamMapping, Parameter, Parameters, Tie};
 pub use prior::Prior;
@@ -156,7 +156,8 @@ pub use report::{
 };
 pub use smoothing::{AutoSmoothConfig, AutoSmoothReport, SmoothCriterion};
 pub use solver::{
-    CallbackAction, FitBuilder, FitProblem, IterationCallback, IterationInfo, Solver,
+    CallbackAction, FitBuilder, FitProblem, IterationCallback, IterationInfo, ProgressCallback,
+    Solver,
 };
 pub use solvers::{
     BasinHopping, DifferentialEvolution, Lbfgs, LbfgsB, MultiStart, NelderMead, NnlsLasso,

@@ -12,11 +12,11 @@ flowchart TD
     end
 
     subgraph COMP["Component Traits, ODEs & Adapters (component.rs · ode.rs)"]
-        SPEC["ParamSpec · DerivedSpec · ParamLinearity (Linear vs Nonlinear for VarPro)"]
-        CT["Component trait (eval_f64 · eval_dual · eval_jet2 · eval_x_deriv_into · param_specs · derived_specs)"]
+        SPEC["ParamSpec · DerivedSpec · BoundDerivedSpec · ParamLinearity (Linear vs Nonlinear for VarPro)"]
+        CT["Component trait (eval_f64 · eval_dual · eval_jet2 · eval_x_deriv_into · param_specs · bound_derived_specs)"]
         AK["AnalyticKernel trait + DualComponent adapter (auto-generates Dual & Jet2)"]
         FD["FdComponent + FdMode (Forward / Central / Ridders FD) + PCHIP FixedCurve::from_xy (Extrapolation)"]
-        ODE["ode.rs :: OdeSystem + OdeComponent / ode_component! (Dormand-Prince 5(4) · 4th-order dense output · Dual & Jet2 forward sensitivities)"]
+        ODE["ode.rs :: OdeSystem + OdeComponent / ode_component! (OdeMethod Dopri5 & L-stable StiffTrBdf2 · Dual & Jet2 sensitivities)"]
         MD["MapDomain (domain coordinate adapter X -> U)"]
     end
 

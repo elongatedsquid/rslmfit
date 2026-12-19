@@ -10,7 +10,7 @@ use crate::autodiff::{Dual, Jet2};
 use crate::error::{FitError, Result};
 use crate::params::{NonlinearTie, ParamKey, ScalarTieKernel};
 use crate::prior::Prior;
-use crate::report::{DerivedValue, FitReport, TerminationReason};
+use crate::report::{FitReport, TerminationReason};
 use crate::solver::{FitProblem, Solver};
 use crate::solvers::common::build_report;
 use crate::tape::{CompiledModel, EvalScratch};
@@ -645,43 +645,8 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
                     };
                 }
             }
-            // Recompute leaf derived standard errors against constrained covariance
-            let mut local_vals = Vec::new();
-            let mut local_grad = Vec::new();
-            for leaf in &compiled.leaves {
-                let specs = leaf.component.derived_specs();
-                if specs.is_empty() {
-                    continue;
-                }
-                let k = leaf.param_indices.len();
-                local_vals.resize(k, 0.0);
-                local_grad.resize(k, 0.0);
-                for (slot, &pi) in leaf.param_indices.iter().enumerate() {
-                    local_vals[slot] = scratch.theta[pi];
-                }
-                let prefix = leaf.component.prefix();
-                for dspec in specs {
-                    let val = (dspec.eval)(&local_vals);
-                    local_grad.fill(0.0);
-                    (dspec.grad)(&local_vals, &mut local_grad);
-                    let mut var_g = 0.0_f64;
-                    for a in 0..k {
-                        let pa = leaf.param_indices[a];
-                        for b in 0..k {
-                            let pb = leaf.param_indices[b];
-                            var_g = (local_grad[a] * local_grad[b])
-                                .mul_add(final_rep.covariance[(pa, pb)], var_g);
-                        }
-                    }
-                    final_rep.derived.insert(
-                        format!("{prefix}{}", dspec.name),
-                        DerivedValue {
-                            value: val,
-                            stderr: var_g.max(0.0).sqrt(),
-                        },
-                    );
-                }
-            }
+            // Recompute leaf & nested composite derived standard errors against constrained covariance
+            final_rep.derived = compiled.compute_derived_values(&scratch.theta, &final_rep.covariance);
         }
 
         Ok(final_rep)

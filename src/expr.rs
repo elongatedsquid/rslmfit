@@ -761,6 +761,16 @@ impl Component<f64> for Convolve1D {
         &self.specs
     }
 
+    fn bound_derived_specs(&self) -> Vec<crate::component::BoundDerivedSpec> {
+        let mut out = self.signal_compiled.all_bound_derived_specs();
+        for item in self.kernel_compiled.all_bound_derived_specs() {
+            if !out.iter().any(|d| d.full_name == item.full_name) {
+                out.push(item);
+            }
+        }
+        out
+    }
+
     fn are_local_params_jointly_linear(&self, local_slots: &[usize]) -> bool {
         if local_slots.is_empty() {
             return true;
@@ -1309,6 +1319,10 @@ impl<X: BinDomain> Component<X> for IntegrateBins<X> {
         &self.specs
     }
 
+    fn bound_derived_specs(&self) -> Vec<crate::component::BoundDerivedSpec> {
+        self.inner_compiled.all_bound_derived_specs()
+    }
+
     fn are_local_params_jointly_linear(&self, local_slots: &[usize]) -> bool {
         if local_slots.is_empty() {
             return true;
@@ -1627,6 +1641,16 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for WarpX<X> {
         &self.specs
     }
 
+    fn bound_derived_specs(&self) -> Vec<crate::component::BoundDerivedSpec> {
+        let mut out = self.outer_compiled.all_bound_derived_specs();
+        for item in self.coord_compiled.all_bound_derived_specs() {
+            if !out.iter().any(|d| d.full_name == item.full_name) {
+                out.push(item);
+            }
+        }
+        out
+    }
+
     fn are_local_params_jointly_linear(&self, local_slots: &[usize]) -> bool {
         if local_slots.is_empty() {
             return true;
@@ -1811,7 +1835,14 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for WarpX<X> {
         let mut u_minus = Vec::with_capacity(m);
         let mut hs = Vec::with_capacity(m);
         for &ui in &sc.u_buf {
-            let h = eps * ui.abs().max(span_scale).max(1.0);
+            let base = if span_scale > 0.0 {
+                ui.abs().max(span_scale)
+            } else if ui != 0.0 {
+                ui.abs()
+            } else {
+                1.0
+            };
+            let h = eps * base.max(1e-30);
             hs.push(h);
             u_plus.push(ui + h);
             u_minus.push(ui - h);

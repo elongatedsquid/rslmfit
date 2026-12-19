@@ -1,7 +1,14 @@
 //! Ordinary Differential Equation (`ODE`) initial-value trajectory fitting.
 //!
-//! Integrates vector fields via embedded Dormand–Prince 5(4) (`DOPRI5`) with exact forward-mode
-//! [`Dual`] sensitivities and second-order [`Jet2`] directional derivatives.
+//! Integrates vector fields via either:
+//! - [`OdeMethod::Dopri5`] (default): embedded explicit Dormand–Prince 5(4) (`DOPRI5`) with
+//!   4th-order continuous dense output for non-stiff systems, or
+//! - [`OdeMethod::StiffTrBdf2`]: $L$-stable implicit Trapezoidal–BDF2 (`TR-BDF2`, Hosea &
+//!   Shampine 1996) with embedded 3rd-order stiff-filtered error control and $C^1$ cubic Hermite
+//!   dense output for stiff reaction networks, Bateman decay chains, and pharmacokinetics.
+//!
+//! Both integrators propagate exact forward-mode [`Dual`] sensitivities and second-order
+//! [`Jet2`] directional derivatives.
 //!
 //! Implement [`OdeSystem`] (or use [`ode_component!`](crate::ode_component) for inline closure
 //! systems) and wrap it in [`OdeComponent`] to fit kinetic rate constants, compartmental models,
@@ -18,8 +25,17 @@
 //!   *J. Comput. Appl. Math.* 6(1), 19–26 (<https://doi.org/10.1016/0771-050X(80)90013-3>).
 //! - Shampine, L. F. (1986), *"Some practical Runge-Kutta formulas"*, *Math. Comp.* 46(173),
 //!   135–150 (<https://doi.org/10.1090/S0025-5718-1986-0815836-3>).
+//! - Hosea, M. E., & Shampine, L. F. (1996), *"Analysis and implementation of TR-BDF2"*,
+//!   *Appl. Numer. Math.* 20(1–2), 21–37 (<https://doi.org/10.1016/0168-9274(95)00115-8>).
+//! - Hairer, E., & Wanner, G. (1996), *Solving Ordinary Differential Equations II: Stiff and
+//!   Differential-Algebraic Problems*, 2nd ed., Springer (<https://doi.org/10.1007/978-3-642-05221-7>).
 
+use std::any::TypeId;
 use std::sync::Arc;
+
+use nalgebra::{DMatrix, DVector};
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 use crate::autodiff::{Dual, Jet2, Scalar};
 use crate::component::{Component, ParamSpec};
@@ -76,9 +92,26 @@ const D5: f64 = 701_980_252_875.0 / 199_316_789_632.0;
 const D6: f64 = -1_453_857_185.0 / 822_651_844.0;
 const D7: f64 = 69_997_945.0 / 29_380_423.0;
 
-/// Adaptive step-size configuration for the Dormand–Prince 5(4) (`DOPRI5`) ODE solver.
+/// Time-stepping algorithm used by [`OdeComponent`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum OdeMethod {
+    /// Explicit embedded Dormand–Prince 5(4) (`DOPRI5`) with 4th-order continuous dense output
+    /// (default; fastest for non-stiff and mildly stiff systems).
+    #[default]
+    Dopri5,
+    /// $L$-stable implicit Trapezoidal–BDF2 (`TR-BDF2`, Hosea & Shampine 1996) with embedded
+    /// 3rd-order stiff-filtered error control and $C^1$ cubic Hermite dense output (recommended
+    /// for stiff chemical kinetics, multi-scale Bateman decay chains, and stiff compartments).
+    StiffTrBdf2,
+}
+
+/// Adaptive step-size and method configuration for [`OdeComponent`].
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct OdeConfig {
+    /// Integration method ([`OdeMethod::Dopri5`] or [`OdeMethod::StiffTrBdf2`]).
+    pub method: OdeMethod,
     /// Relative local error tolerance (default `1e-8`).
     pub rtol: f64,
     /// Absolute local error tolerance (default `1e-10`).
@@ -92,6 +125,7 @@ pub struct OdeConfig {
 impl Default for OdeConfig {
     fn default() -> Self {
         Self {
+            method: OdeMethod::Dopri5,
             rtol: 1e-8,
             atol: 1e-10,
             max_steps: 20_000,
@@ -101,6 +135,26 @@ impl Default for OdeConfig {
 }
 
 impl OdeConfig {
+    /// Construct an [`OdeConfig`] configured for $L$-stable stiff integration
+    /// ([`OdeMethod::StiffTrBdf2`]) with sensible stiff default tolerances (`rtol = 1e-6`, `atol = 1e-9`).
+    #[must_use]
+    pub const fn stiff() -> Self {
+        Self {
+            method: OdeMethod::StiffTrBdf2,
+            rtol: 1e-6,
+            atol: 1e-9,
+            max_steps: 20_000,
+            initial_step: None,
+        }
+    }
+
+    /// Select the ODE integration algorithm ([`OdeMethod::Dopri5`] or [`OdeMethod::StiffTrBdf2`]).
+    #[must_use]
+    pub const fn with_method(mut self, method: OdeMethod) -> Self {
+        self.method = method;
+        self
+    }
+
     /// Set relative (`rtol > 0`) and absolute (`atol > 0`) local truncation tolerances.
     #[must_use]
     pub const fn with_tolerances(mut self, rtol: f64, atol: f64) -> Self {
@@ -403,7 +457,466 @@ fn integrate_direction<S: Scalar, const D: usize, Sys: OdeSystem<D>>(
     false
 }
 
-fn eval_requests_scalar<S: Scalar, const D: usize, Sys: OdeSystem<D>>(
+fn eval_hermite_state<S: Scalar, const D: usize>(
+    theta: f64,
+    h: f64,
+    y0: &[S; D],
+    f0: &[S; D],
+    y1: &[S; D],
+    f1: &[S; D],
+    channel: usize,
+) -> S {
+    // 4th-order C1 cubic Hermite interpolant on [t_n, t_n + h]:
+    //   H00(s) = (1 + 2s)(1 - s)^2,  H10(s) = s (1 - s)^2
+    //   H01(s) = s^2 (3 - 2s),       H11(s) = s^2 (s - 1)
+    let s = theta;
+    let omt = 1.0 - s;
+    let h00 = (2.0f64.mul_add(s, 1.0)) * omt * omt;
+    let h10 = s * omt * omt * h;
+    let h01 = s * s * (-2.0f64).mul_add(s, 3.0);
+    let h11 = s * s * (s - 1.0) * h;
+    S::constant(h00) * y0[channel]
+        + S::constant(h10) * f0[channel]
+        + S::constant(h01) * y1[channel]
+        + S::constant(h11) * f1[channel]
+}
+
+fn compute_ode_state_jacobian<const D: usize, Sys: OdeSystem<D>>(
+    sys: &Sys,
+    t: f64,
+    y: &[f64; D],
+    params_dual: &[Dual],
+) -> Option<DMatrix<f64>> {
+    let t_d = Dual::constant(t);
+    let mut y_d = [Dual::constant(0.0); D];
+    for c in 0..D {
+        y_d[c] = Dual::constant(y[c]);
+    }
+    let mut jac = DMatrix::<f64>::zeros(D, D);
+    for col in 0..D {
+        y_d[col] = Dual::variable(y[col]);
+        let f_d = sys.rhs(t_d, &y_d, params_dual);
+        y_d[col] = Dual::constant(y[col]);
+        for row in 0..D {
+            if !f_d[row].re.is_finite() || !f_d[row].eps.is_finite() {
+                return None;
+            }
+            jac[(row, col)] = f_d[row].eps;
+        }
+    }
+    Some(jac)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "implicit stage solver takes ODE system, stage time, step factor, RHS anchor, initial guess, tolerances, and cached LU"
+)]
+fn solve_trbdf2_stage<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
+    sys: &Sys,
+    t_stage: f64,
+    beta: f64,
+    r_stage: &[S; D],
+    y_guess: &[f64; D],
+    params: &[S],
+    params_val: &[f64],
+    params_dual: &[Dual],
+    rtol: f64,
+    atol: f64,
+    cached_lu: &mut Option<nalgebra::LU<f64, nalgebra::Dyn, nalgebra::Dyn>>,
+) -> Option<[S; D]> {
+    let mut r_val = [0.0_f64; D];
+    for c in 0..D {
+        r_val[c] = r_stage[c].value();
+    }
+
+    let mut y_cur = *y_guess;
+    let mut jac_fresh = if cached_lu.is_none() {
+        let jy = compute_ode_state_jacobian(sys, t_stage, &y_cur, params_dual)?;
+        let m_mat = DMatrix::<f64>::identity(D, D) - (&jy * beta);
+        *cached_lu = Some(m_mat.lu());
+        true
+    } else {
+        false
+    };
+
+    // `res_vec` and `delta` are normalized by `sc = rtol * |y| + atol`, so `newton_tol` is
+    // dimensionless in units of `(rtol, atol)` (Hairer & Wanner, Solving ODEs II, Ch. IV.8).
+    let newton_tol = (10.0 * f64::EPSILON / rtol).max(1e-4_f64.min(0.03 * rtol.sqrt()));
+    let mut prev_norm = f64::INFINITY;
+    let mut converged = false;
+    let mut res_vec = DVector::<f64>::zeros(D);
+
+    for iter in 0..12 {
+        let f_cur = sys.rhs(t_stage, &y_cur, params_val);
+        if f_cur.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let mut res_scaled_sq = 0.0_f64;
+        for c in 0..D {
+            let g_c = (-beta).mul_add(f_cur[c], y_cur[c] - r_val[c]);
+            res_vec[c] = g_c;
+            let sc = rtol.mul_add(y_cur[c].abs(), atol);
+            let rn = g_c / sc;
+            res_scaled_sq = rn.mul_add(rn, res_scaled_sq);
+        }
+        let res_norm = (res_scaled_sq / (D as f64)).sqrt();
+        if iter > 0 && res_norm <= 0.1 * newton_tol {
+            converged = true;
+            break;
+        }
+
+        let delta = cached_lu.as_ref()?.solve(&res_vec)?;
+        let mut step_sq = 0.0_f64;
+        for c in 0..D {
+            if !delta[c].is_finite() {
+                return None;
+            }
+            let sc = rtol.mul_add(y_cur[c].abs().max((y_cur[c] - delta[c]).abs()), atol);
+            let sn = delta[c] / sc;
+            step_sq = sn.mul_add(sn, step_sq);
+        }
+        let step_norm = (step_sq / (D as f64)).sqrt();
+
+        // Refresh Jacobian if cached matrix is converging too slowly.
+        if iter >= 1 && !jac_fresh && step_norm > 0.35 * prev_norm {
+            let jy = compute_ode_state_jacobian(sys, t_stage, &y_cur, params_dual)?;
+            let m_mat = DMatrix::<f64>::identity(D, D) - (&jy * beta);
+            let fresh_lu = m_mat.lu();
+            let fresh_delta = fresh_lu.solve(&res_vec)?;
+            let mut fresh_sq = 0.0_f64;
+            for c in 0..D {
+                if !fresh_delta[c].is_finite() {
+                    return None;
+                }
+                y_cur[c] -= fresh_delta[c];
+                let sc = rtol.mul_add(y_cur[c].abs(), atol);
+                let sn = fresh_delta[c] / sc;
+                fresh_sq = sn.mul_add(sn, fresh_sq);
+            }
+            *cached_lu = Some(fresh_lu);
+            jac_fresh = true;
+            let fresh_norm = (fresh_sq / (D as f64)).sqrt();
+            if fresh_norm <= newton_tol {
+                converged = true;
+                break;
+            }
+            prev_norm = fresh_norm;
+            continue;
+        }
+
+        for c in 0..D {
+            y_cur[c] -= delta[c];
+        }
+        if step_norm <= newton_tol {
+            converged = true;
+            break;
+        }
+        prev_norm = step_norm;
+        jac_fresh = false;
+    }
+
+    if !converged {
+        return None;
+    }
+
+    let mut y_s = [S::constant(0.0); D];
+    for c in 0..D {
+        y_s[c] = S::constant(y_cur[c]);
+    }
+    if TypeId::of::<S>() == TypeId::of::<f64>() {
+        return Some(y_s);
+    }
+
+    // Exact Implicit-Function-Theorem lift for Dual (1 pass) and Jet2 (2 passes)
+    // using the exact state Jacobian J_y(y_*) at the converged primal root y_*.
+    let jy_exact = compute_ode_state_jacobian(sys, t_stage, &y_cur, params_dual)?;
+    let m_exact = DMatrix::<f64>::identity(D, D) - (&jy_exact * beta);
+    let lu_exact = m_exact.lu();
+    let w_inv = lu_exact.try_inverse()?;
+    *cached_lu = Some(lu_exact);
+
+    let n_lifts = if TypeId::of::<S>() == TypeId::of::<Jet2>() {
+        2
+    } else {
+        1
+    };
+    let t_s = S::constant(t_stage);
+    let beta_s = S::constant(beta);
+    for _ in 0..n_lifts {
+        let f_s = sys.rhs(t_s, &y_s, params);
+        let mut g_s = [S::constant(0.0); D];
+        for c in 0..D {
+            g_s[c] = y_s[c] - beta_s * f_s[c] - r_stage[c];
+        }
+        for row in 0..D {
+            let mut corr = S::constant(0.0);
+            for col in 0..D {
+                corr += S::constant(w_inv[(row, col)]) * g_s[col];
+            }
+            y_s[row] -= corr;
+        }
+    }
+    if y_s.iter().any(|v| !v.value().is_finite()) {
+        return None;
+    }
+    Some(y_s)
+}
+
+/// Integrate `sys` with $L$-stable implicit `TR-BDF2` (Hosea & Shampine 1996) in direction `dir`.
+fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
+    sys: &Sys,
+    params: &[S],
+    t0: f64,
+    dir: f64,
+    targets: &[(f64, usize, usize)],
+    cfg: &OdeConfig,
+    out: &mut [S],
+) -> bool {
+    if targets.is_empty() {
+        return true;
+    }
+    let rtol = cfg.rtol.max(1e-13);
+    let atol = cfg.atol.max(1e-15);
+
+    let params_val: Vec<f64> = params.iter().map(|p| p.value()).collect();
+    let params_dual: Vec<Dual> = params_val.iter().map(|&v| Dual::constant(v)).collect();
+
+    let mut y = sys.initial_state(params);
+    if y.iter().any(|v| !v.value().is_finite()) {
+        return false;
+    }
+
+    let mut idx = 0_usize;
+    while idx < targets.len() && (targets[idx].0 - t0).abs() <= 1e-15 {
+        let (_, ch, slot) = targets[idx];
+        out[slot] = if ch < D { y[ch] } else { S::constant(f64::NAN) };
+        idx += 1;
+    }
+    if idx >= targets.len() {
+        return true;
+    }
+
+    let t_end = targets[targets.len() - 1].0;
+    let total_span = (t_end - t0).abs();
+    let mut f_n = sys.rhs(S::constant(t0), &y, params);
+    if f_n.iter().any(|v| !v.value().is_finite()) {
+        return false;
+    }
+
+    let mut h_mag = cfg.initial_step.map_or_else(
+        || {
+            let mut d0_sq = 0.0_f64;
+            let mut d1_sq = 0.0_f64;
+            for c in 0..D {
+                let sc = rtol.mul_add(y[c].value().abs(), atol);
+                let r0 = y[c].value() / sc;
+                let r1v = f_n[c].value() / sc;
+                d0_sq = r0.mul_add(r0, d0_sq);
+                d1_sq = r1v.mul_add(r1v, d1_sq);
+            }
+            let d0 = (d0_sq / (D as f64)).sqrt();
+            let d1 = (d1_sq / (D as f64)).sqrt();
+            let h0 = if d0 < 1e-5 || d1 < 1e-5 {
+                1e-6
+            } else {
+                0.01 * (d0 / d1)
+            };
+            h0.clamp(1e-14, total_span.max(1e-14))
+        },
+        |h_init| h_init.abs().clamp(1e-14, total_span.max(1e-14)),
+    );
+
+    // Hosea & Shampine (1996) TR-BDF2 constants for gamma = 2 - sqrt(2).
+    let gamma = 2.0 - std::f64::consts::SQRT_2;
+    let d_coeff = 0.5f64.mul_add(-std::f64::consts::SQRT_2, 1.0);
+    let w_gamma = 0.5 * (1.0 + std::f64::consts::SQRT_2);
+    let w_0 = 0.5 * (1.0 - std::f64::consts::SQRT_2);
+    let b_gamma = 1.0 / (6.0 * gamma * (1.0 - gamma));
+    let b_1 = 3.0f64.mul_add(-gamma, 2.0) / (6.0 * (1.0 - gamma));
+    let b_0 = 3.0f64.mul_add(gamma, -1.0) / (6.0 * gamma);
+    let half_omd = 0.5 * (1.0 - d_coeff);
+    let e_k0 = half_omd - b_0;
+    let e_kg = half_omd - b_gamma;
+    let e_k1 = d_coeff - b_1;
+
+    let mut t = t0;
+    let zero = S::constant(0.0);
+    let mut r1 = [zero; D];
+    let mut r2 = [zero; D];
+    let mut e_raw_vec = DVector::<f64>::zeros(D);
+
+    for _step in 0..cfg.max_steps {
+        let rem = (t_end - t) * dir;
+        if rem <= 1e-15 {
+            while idx < targets.len() {
+                let (_, ch, slot) = targets[idx];
+                out[slot] = if ch < D { y[ch] } else { S::constant(f64::NAN) };
+                idx += 1;
+            }
+            return true;
+        }
+        if h_mag > rem {
+            h_mag = rem;
+        }
+        let h = dir * h_mag;
+        let beta = d_coeff * h;
+        let beta_s = S::constant(beta);
+
+        // Stage 1 (Trapezoidal Rule to t_gamma = t + gamma * h):
+        //   y_gamma - beta * f(t_gamma, y_gamma) = y + beta * f_n
+        let t_gamma = gamma.mul_add(h, t);
+        let mut y_guess1 = [0.0_f64; D];
+        for c in 0..D {
+            r1[c] = y[c] + beta_s * f_n[c];
+            y_guess1[c] = (gamma * h).mul_add(f_n[c].value(), y[c].value());
+        }
+        let mut stage_lu: Option<nalgebra::LU<f64, nalgebra::Dyn, nalgebra::Dyn>> = None;
+        let Some(y_gamma) = solve_trbdf2_stage(
+            sys,
+            t_gamma,
+            beta,
+            &r1,
+            &y_guess1,
+            params,
+            &params_val,
+            &params_dual,
+            rtol,
+            atol,
+            &mut stage_lu,
+        ) else {
+            h_mag *= 0.25;
+            if h_mag < 1e-15 {
+                return false;
+            }
+            continue;
+        };
+        let f_gamma = sys.rhs(S::constant(t_gamma), &y_gamma, params);
+        if f_gamma.iter().any(|v| !v.value().is_finite()) {
+            h_mag *= 0.25;
+            if h_mag < 1e-15 {
+                return false;
+            }
+            continue;
+        }
+
+        // Stage 2 (BDF2 to t_next = t + h, sharing the identical diagonal beta = d * h!):
+        //   y_next - beta * f(t_next, y_next) = w_gamma * y_gamma + w_0 * y
+        let t_next = t + h;
+        let mut y_guess2 = [0.0_f64; D];
+        let inv_gamma = 1.0 / gamma;
+        for c in 0..D {
+            r2[c] = S::constant(w_gamma) * y_gamma[c] + S::constant(w_0) * y[c];
+            // Linear extrapolation from (t, y) through (t_gamma, y_gamma) to t_next
+            y_guess2[c] = inv_gamma.mul_add(y_gamma[c].value() - y[c].value(), y[c].value());
+        }
+        let Some(y_next) = solve_trbdf2_stage(
+            sys,
+            t_next,
+            beta,
+            &r2,
+            &y_guess2,
+            params,
+            &params_val,
+            &params_dual,
+            rtol,
+            atol,
+            &mut stage_lu,
+        ) else {
+            h_mag *= 0.25;
+            if h_mag < 1e-15 {
+                return false;
+            }
+            continue;
+        };
+        let f_next = sys.rhs(S::constant(t_next), &y_next, params);
+        if f_next.iter().any(|v| !v.value().is_finite()) {
+            h_mag *= 0.25;
+            if h_mag < 1e-15 {
+                return false;
+            }
+            continue;
+        }
+
+        // Hosea & Shampine (1996) stiff-filtered embedded 3rd-order error estimator:
+        //   e_filt = (I - d * h * J_y)^{-1} * h * (e_k0 * f_n + e_kg * f_gamma + e_k1 * f_next)
+        for c in 0..D {
+            e_raw_vec[c] = h
+                * e_k0.mul_add(
+                    f_n[c].value(),
+                    e_kg.mul_add(f_gamma[c].value(), e_k1 * f_next[c].value()),
+                );
+        }
+        let e_filt = stage_lu
+            .as_ref()
+            .and_then(|lu| lu.solve(&e_raw_vec))
+            .unwrap_or_else(|| e_raw_vec.clone());
+        let mut err_sq = 0.0_f64;
+        for c in 0..D {
+            let scale = rtol.mul_add(
+                y[c].value().abs().max(y_next[c].value().abs()),
+                atol,
+            );
+            let ratio = e_filt[c] / scale;
+            err_sq = ratio.mul_add(ratio, err_sq);
+        }
+        let err = (err_sq / (D as f64)).sqrt();
+        if !err.is_finite() {
+            h_mag *= 0.25;
+            if h_mag < 1e-15 {
+                return false;
+            }
+            continue;
+        }
+
+        if err <= 1.0 {
+            if idx < targets.len() && (targets[idx].0 - t) * dir <= h_mag + 1e-15 {
+                while idx < targets.len() {
+                    let (t_req, ch, slot) = targets[idx];
+                    let dist = (t_req - t) * dir;
+                    if dist <= h_mag + 1e-14 {
+                        let theta = if h_mag > 0.0 {
+                            (dist / h_mag).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        out[slot] = if ch < D {
+                            eval_hermite_state(theta, h, &y, &f_n, &y_next, &f_next, ch)
+                        } else {
+                            S::constant(f64::NAN)
+                        };
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            t = t_next;
+            y = y_next;
+            f_n = f_next; // FSAL!
+
+            if idx >= targets.len() {
+                return true;
+            }
+            let fac = if err <= 1e-18 {
+                5.0
+            } else {
+                (0.9 * err.powf(-1.0 / 3.0)).clamp(0.2, 5.0)
+            };
+            h_mag *= fac;
+        } else {
+            let fac = (0.9 * err.powf(-1.0 / 3.0)).clamp(0.1, 0.5);
+            h_mag *= fac;
+            if h_mag < 1e-15 {
+                return false;
+            }
+        }
+    }
+
+    false
+}
+
+fn eval_requests_scalar<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
     sys: &Sys,
     params: &[S],
     requests: &[(f64, usize)],
@@ -441,8 +954,16 @@ fn eval_requests_scalar<S: Scalar, const D: usize, Sys: OdeSystem<D>>(
         bwd.sort_by(|a, b| b.0.total_cmp(&a.0));
     }
 
-    let ok_f = integrate_direction(sys, params, t0, 1.0, &fwd, cfg, out);
-    let ok_b = integrate_direction(sys, params, t0, -1.0, &bwd, cfg, out);
+    let (ok_f, ok_b) = match cfg.method {
+        OdeMethod::Dopri5 => (
+            integrate_direction(sys, params, t0, 1.0, &fwd, cfg, out),
+            integrate_direction(sys, params, t0, -1.0, &bwd, cfg, out),
+        ),
+        OdeMethod::StiffTrBdf2 => (
+            integrate_direction_trbdf2(sys, params, t0, 1.0, &fwd, cfg, out),
+            integrate_direction_trbdf2(sys, params, t0, -1.0, &bwd, cfg, out),
+        ),
+    };
     if !ok_f || !ok_b {
         out.fill(S::constant(f64::NAN));
     }
@@ -509,10 +1030,17 @@ impl<const D: usize, Sys: OdeSystem<D>> OdeComponent<D, Sys> {
         self
     }
 
-    /// Configure Dormand–Prince adaptive integration tolerances and step budget.
+    /// Configure adaptive integration method, tolerances, and step budget.
     #[must_use]
     pub const fn with_config(mut self, config: OdeConfig) -> Self {
         self.config = config;
+        self
+    }
+
+    /// Select the ODE integration algorithm ([`OdeMethod::Dopri5`] or [`OdeMethod::StiffTrBdf2`]).
+    #[must_use]
+    pub const fn with_method(mut self, method: OdeMethod) -> Self {
+        self.config.method = method;
         self
     }
 

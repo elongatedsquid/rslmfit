@@ -14,6 +14,9 @@
 //!   arXiv:1701.02434 (<https://doi.org/10.48550/arXiv.1701.02434>).
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use nalgebra::{DMatrix, DVector};
 #[cfg(feature = "parallel")]
@@ -28,6 +31,7 @@ use crate::objective::{Loss, Objective, ResolvedWeights, Weights};
 use crate::params::{BoundTransform, ParamRole};
 use crate::prior::{Prior, add_priors_cost_and_grad};
 use crate::report::FitReport;
+use crate::solver::{CallbackAction, ProgressCallback};
 use crate::solvers::common::eval_scalar_cost_and_grad_gls;
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -576,15 +580,38 @@ fn find_reasonable_epsilon<X: Copy + Send + Sync + 'static>(
 }
 
 /// Dynamic No-U-Turn Hamiltonian Monte Carlo sampler (`NUTS`).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct NutsSampler {
     config: NutsConfig,
+    callback: Option<ProgressCallback>,
+}
+
+impl fmt::Debug for NutsSampler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NutsSampler")
+            .field("config", &self.config)
+            .field("has_callback", &self.callback.is_some())
+            .finish()
+    }
 }
 
 impl NutsSampler {
     /// Construct a new [`NutsSampler`] with the given [`NutsConfig`].
     pub const fn new(config: NutsConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            callback: None,
+        }
+    }
+
+    /// Attach a progress / early-cancellation callback invoked with cumulative transitions completed.
+    #[must_use]
+    pub fn with_callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(usize) -> CallbackAction + Send + Sync + 'static,
+    {
+        self.callback = Some(Arc::new(callback));
+        self
     }
 
     /// Sample the Bayesian posterior of a converged [`FitReport`], automatically inheriting
@@ -738,6 +765,9 @@ impl NutsSampler {
             adapted_eps: f64,
         }
 
+        let cancelled = AtomicBool::new(false);
+        let completed_transitions = AtomicUsize::new(0);
+
         let run_chain = |chain_idx: usize| -> Result<ChainOut> {
             let chain_seed = cfg
                 .seed
@@ -802,6 +832,9 @@ impl NutsSampler {
             let mut depth_sum = 0_usize;
 
             for step in 0..total_iters {
+                if cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
                 let eps = if step < cfg.n_warmup {
                     log_eps.exp().clamp(1e-6, 10.0)
                 } else {
@@ -915,6 +948,22 @@ impl NutsSampler {
                         log_probs.push(lp_cur);
                     }
                 }
+                let done = completed_transitions.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(ref cb) = self.callback
+                    && cb(done) == CallbackAction::Stop
+                {
+                    cancelled.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+
+            if draws.is_empty() {
+                post.u_to_phi(&u_cur, &mut phi_buf);
+                compiled
+                    .mapping()
+                    .decode_values(&phi_buf, &mut theta, &mut tie_s);
+                draws.push(theta);
+                log_probs.push(lp_cur);
             }
 
             Ok(ChainOut {
@@ -1006,6 +1055,7 @@ impl NutsSampler {
             0.0
         };
 
+        let stopped_early = cancelled.load(Ordering::Relaxed);
         let chain = McmcChain {
             param_names: report.param_names.clone(),
             samples,
@@ -1016,6 +1066,7 @@ impl NutsSampler {
             burn_in: cfg.n_warmup,
             thin: cfg.thin,
             summaries,
+            stopped_early,
         };
         let diag = NutsDiagnostics {
             n_divergences,

@@ -64,9 +64,12 @@ pub struct GlobalFitReport {
     pub local_uncertainties: Vec<BTreeMap<String, f64>>,
     /// Total weighted $\chi^2$ or deviance across all datasets.
     pub chisq: f64,
-    /// Total degrees of freedom $\sum_k N_k - (p_g + \sum_k p_{l,k})$.
+    /// Total residual degrees of freedom ($\operatorname{round}(\sum_k N_k - \text{EDF})$).
     pub dof: usize,
-    /// Reduced $\chi^2_\nu = \chi^2 / \text{dof}$ (when `dof > 0`).
+    /// Continuous penalized effective degrees of freedom $\operatorname{tr}(\Sigma_{\phi,\text{unscaled}} H_{\text{data}})$
+    /// (equals total free parameters when unpenalized, strictly less under active global/local priors).
+    pub effective_dof: f64,
+    /// Reduced $\chi^2_\nu = \chi^2 / (\sum_k N_k - \text{EDF})$ (when residual DOF $> 0$).
     pub reduced_chisq: Option<f64>,
     /// Number of outer Schur-complement LM iterations.
     pub niter: usize,
@@ -860,6 +863,9 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
 
         // Compute exact undamped Schur complement for global & local covariances
         let mut s_cov_inv = DMatrix::<f64>::zeros(p_g, p_g);
+        let mut u_data_sum = DMatrix::<f64>::zeros(p_g, p_g);
+        let mut w_data_blocks: Vec<DMatrix<f64>> = Vec::with_capacity(k_count);
+        let mut v_data_blocks: Vec<DMatrix<f64>> = Vec::with_capacity(k_count);
         let mut chisq = 0.0_f64;
         let mut robust_abs_resids: Vec<f64> = Vec::new();
         let mut local_params_out = Vec::with_capacity(k_count);
@@ -920,7 +926,27 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                     }
                 }
             }
-            let mut h_k = jw_k.transpose() * &jw_k;
+            let h_data_k = jw_k.transpose() * &jw_k;
+            let p_lk_data = cd.local_col_map.len();
+            let mut w_dk = DMatrix::<f64>::zeros(p_g, p_lk_data);
+            let mut v_dk = DMatrix::<f64>::zeros(p_lk_data, p_lk_data);
+            for &(di, gi) in &cd.global_col_map {
+                for &(dj, gj) in &cd.global_col_map {
+                    u_data_sum[(gi, gj)] += h_data_k[(di, dj)];
+                }
+                for (lj, &dj) in cd.local_col_map.iter().enumerate() {
+                    w_dk[(gi, lj)] = h_data_k[(di, dj)];
+                }
+            }
+            for (li, &di) in cd.local_col_map.iter().enumerate() {
+                for (lj, &dj) in cd.local_col_map.iter().enumerate() {
+                    v_dk[(li, lj)] = h_data_k[(di, dj)];
+                }
+            }
+            w_data_blocks.push(w_dk);
+            v_data_blocks.push(v_dk);
+
+            let mut h_k = h_data_k;
             if !cd.local_priors.is_empty() {
                 let mut dummy_lk = DVector::<f64>::zeros(p_k);
                 let _ = add_priors_covariance_hessian(
@@ -1020,15 +1046,58 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
             )?;
         }
 
-        let dof = total_points.saturating_sub(total_free);
-        let reduced_chisq = (dof > 0).then(|| chisq / (dof as f64));
+        let mut cov_phi_g =
+            equilibrated_pinv(&s_cov_inv, 1e-13).ok_or(FitError::SingularCovariance)?;
+
+        let penalized =
+            !self.priors.is_empty() || c_datasets.iter().any(|cd| !cd.local_priors.is_empty());
+        let effective_dof = if penalized {
+            let mut edf_acc = 0.0_f64;
+            for r in 0..p_g {
+                for c in 0..p_g {
+                    edf_acc = cov_phi_g[(r, c)].mul_add(u_data_sum[(r, c)], edf_acc);
+                }
+            }
+            for k in 0..k_count {
+                let p_lk = c_datasets[k].local_col_map.len();
+                if p_lk == 0 {
+                    continue;
+                }
+                let vi_wt = &v_inv_blocks[k] * w_final_blocks[k].transpose();
+                let cov_gl_u = -&cov_phi_g * vi_wt.transpose();
+                let cov_ll_u = &v_inv_blocks[k] + (&vi_wt * &cov_phi_g * vi_wt.transpose());
+                for r in 0..p_g {
+                    for c in 0..p_lk {
+                        edf_acc = (2.0 * cov_gl_u[(r, c)]).mul_add(w_data_blocks[k][(r, c)], edf_acc);
+                    }
+                }
+                for r in 0..p_lk {
+                    for c in 0..p_lk {
+                        edf_acc = cov_ll_u[(r, c)].mul_add(v_data_blocks[k][(r, c)], edf_acc);
+                    }
+                }
+            }
+            edf_acc.clamp(0.0, total_free as f64)
+        } else {
+            total_free as f64
+        };
+
+        let eff_resid_dof = if penalized {
+            ((total_points as f64) - effective_dof).max(0.0)
+        } else {
+            total_points.saturating_sub(total_free) as f64
+        };
+        let dof = if penalized {
+            eff_resid_dof.round().max(0.0) as usize
+        } else {
+            total_points.saturating_sub(total_free)
+        };
+        let reduced_chisq = (eff_resid_dof > 1e-6).then(|| chisq / eff_resid_dof);
         let scale_covar = self
             .scale_covar
             .unwrap_or(self.objective == Objective::LeastSquares && all_unweighted);
 
-        let mut cov_phi_g =
-            equilibrated_pinv(&s_cov_inv, 1e-13).ok_or(FitError::SingularCovariance)?;
-        let var_scale = if self.objective == Objective::LeastSquares && scale_covar && dof > 0 {
+        let var_scale = if self.objective == Objective::LeastSquares && scale_covar && eff_resid_dof > 1e-6 {
             if self.loss.is_linear() {
                 reduced_chisq.unwrap_or(1.0)
             } else if !robust_abs_resids.is_empty() {
@@ -1041,7 +1110,7 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                 };
                 let sigma_mad = mad / 0.674_489_750_196_081_7;
                 if sigma_mad > 0.0 {
-                    sigma_mad * sigma_mad
+                    (sigma_mad * sigma_mad) * (robust_abs_resids.len() as f64) / eff_resid_dof
                 } else {
                     reduced_chisq.unwrap_or(1.0)
                 }
@@ -1128,6 +1197,7 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
             local_uncertainties,
             chisq,
             dof,
+            effective_dof,
             reduced_chisq,
             niter,
             termination,

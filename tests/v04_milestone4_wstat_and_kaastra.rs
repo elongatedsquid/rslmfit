@@ -361,10 +361,10 @@ fn kaastra_gof_bonamente_dof_correction_and_masked_channels() {
         .run()
         .unwrap();
 
-    // Unweighted kaastra_gof(&x) properly detects length mismatch when channels were masked
-    assert!(rep_masked.kaastra_gof(&x).is_err());
-
     let gof_masked = rep_masked.kaastra_gof_weighted(&x, &weights).unwrap();
+    // `kaastra_gof(&x)` automatically remembers `active_mask`, while explicit `Weights::Unweighted` detects the masked-bin count mismatch
+    assert_eq!(rep_masked.kaastra_gof(&x).unwrap(), gof_masked);
+    assert!(rep_masked.kaastra_gof_weighted(&x, &Weights::Unweighted).is_err());
 
     let x_sub: Vec<f64> = (0..n).filter(|&i| mask_w[i] > 0.0).map(|i| x[i]).collect();
     let y_sub: Vec<f64> = (0..n).filter(|&i| mask_w[i] > 0.0).map(|i| y[i]).collect();

@@ -296,6 +296,57 @@ impl BSpline {
         }
     }
 
+    /// Evaluate the `degree + 1` non-zero B-spline basis functions AND (when `d > 0`) their
+    /// first derivatives with respect to `x` at `x` for active `span` (Piegl & Tiller A2.2 + eq. 2.9).
+    #[inline]
+    fn eval_nonzero_basis_and_deriv(
+        &self,
+        x: f64,
+        span: usize,
+        p: &[f64],
+        basis: &mut [f64],
+        left: &mut [f64],
+        right: &mut [f64],
+    ) -> (f64, f64) {
+        let d = self.degree;
+        let start = span - d;
+        if d == 0 {
+            return (p[span], 0.0);
+        }
+        basis[0] = 1.0;
+        for j in 1..d {
+            left[j] = x - self.knots[span + 1 - j];
+            right[j] = self.knots[span + j] - x;
+            let mut saved = 0.0_f64;
+            for r in 0..j {
+                let denom = right[r + 1] + left[j - r];
+                let temp = if denom > 0.0 { basis[r] / denom } else { 0.0 };
+                basis[r] = right[r + 1].mul_add(temp, saved);
+                saved = left[j - r] * temp;
+            }
+            basis[j] = saved;
+        }
+        // Final step j = d: basis[0..d] currently holds N_{span-d+1..=span, d-1}(x)!
+        left[d] = x - self.knots[span + 1 - d];
+        right[d] = self.knots[span + d] - x;
+        let mut saved = 0.0_f64;
+        let mut deriv = 0.0_f64;
+        for r in 0..d {
+            let denom = right[r + 1] + left[d - r];
+            let temp = if denom > 0.0 { basis[r] / denom } else { 0.0 };
+            deriv = (p[start + r + 1] - p[start + r]).mul_add(temp, deriv);
+            basis[r] = right[r + 1].mul_add(temp, saved);
+            saved = left[d - r] * temp;
+        }
+        basis[d] = saved;
+        deriv *= d as f64;
+        let mut val = 0.0_f64;
+        for (r, &br) in basis.iter().enumerate().take(d + 1) {
+            val = p[start + r].mul_add(br, val);
+        }
+        (val, deriv)
+    }
+
     /// Evaluate all `n_basis` B-spline basis functions at `x` into `out` (`out.len() == n_basis`).
     pub fn eval_basis(&self, x: f64, out: &mut [f64]) {
         debug_assert_eq!(out.len(), self.n_basis);
@@ -491,6 +542,76 @@ impl Component<f64> for BSpline {
                     out[i] = Jet2::new(v, d1, d2);
                 } else {
                     out[i] = Jet2::constant(0.0);
+                }
+            }
+        }
+        true
+    }
+
+    fn eval_x_deriv_into(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        out_val: &mut [f64],
+        out_df_dx: &mut [f64],
+    ) -> bool {
+        let d = self.degree;
+        let t_lo = self.knots[d];
+        let t_hi = self.knots[self.n_basis];
+        if d < 16 {
+            let mut basis = [0.0_f64; 16];
+            let mut left = [0.0_f64; 16];
+            let mut right = [0.0_f64; 16];
+            for (i, &xi) in x.iter().enumerate() {
+                if let Some((span, x_eff)) = self.find_span(xi) {
+                    let (v, dv) = self.eval_nonzero_basis_and_deriv(
+                        x_eff,
+                        span,
+                        p,
+                        &mut basis,
+                        &mut left,
+                        &mut right,
+                    );
+                    out_val[i] = v;
+                    // Under BoundaryMode::Clamp, S(x) is constant strictly outside [t_lo, t_hi],
+                    // while on [t_lo, t_hi] (including the knot endpoints themselves!) dv is exact.
+                    out_df_dx[i] = if self.boundary_mode == BoundaryMode::Clamp
+                        && (xi < t_lo || xi > t_hi)
+                    {
+                        0.0
+                    } else {
+                        dv
+                    };
+                } else {
+                    out_val[i] = 0.0;
+                    out_df_dx[i] = 0.0;
+                }
+            }
+        } else {
+            let mut basis = vec![0.0_f64; d + 1];
+            let mut left = vec![0.0_f64; d + 1];
+            let mut right = vec![0.0_f64; d + 1];
+            for (i, &xi) in x.iter().enumerate() {
+                if let Some((span, x_eff)) = self.find_span(xi) {
+                    let (v, dv) = self.eval_nonzero_basis_and_deriv(
+                        x_eff,
+                        span,
+                        p,
+                        &mut basis,
+                        &mut left,
+                        &mut right,
+                    );
+                    out_val[i] = v;
+                    out_df_dx[i] = if self.boundary_mode == BoundaryMode::Clamp
+                        && (xi < t_lo || xi > t_hi)
+                    {
+                        0.0
+                    } else {
+                        dv
+                    };
+                } else {
+                    out_val[i] = 0.0;
+                    out_df_dx[i] = 0.0;
                 }
             }
         }

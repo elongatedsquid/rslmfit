@@ -160,6 +160,162 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
         self.is_jointly_linear(&[param_idx])
     }
 
+    /// Collect all bound derived quantity specifications exposed by leaves of this compiled model
+    /// (including nested sub-models inside [`Model::convolve`](crate::expr::Model::convolve),
+    /// [`Model::integrate_bins`](crate::expr::Model::integrate_bins), and
+    /// [`Model::warp_x`](crate::expr::Model::warp_x)).
+    pub(crate) fn all_bound_derived_specs(&self) -> Vec<crate::component::BoundDerivedSpec> {
+        let mut out: Vec<crate::component::BoundDerivedSpec> = Vec::new();
+        for leaf in &self.leaves {
+            for item in leaf.component.bound_derived_specs() {
+                if !out.iter().any(|d| d.full_name == item.full_name) {
+                    out.push(item);
+                }
+            }
+        }
+        out
+    }
+
+    /// Evaluate all bound derived quantities and their delta-method $1\sigma$ standard errors
+    /// against physical parameter vector `theta` and `covariance`.
+    pub(crate) fn compute_derived_values(
+        &self,
+        theta: &[f64],
+        covariance: &nalgebra::DMatrix<f64>,
+    ) -> std::collections::BTreeMap<String, crate::report::DerivedValue> {
+        let mut derived = std::collections::BTreeMap::new();
+        let mut local_vals = Vec::new();
+        let mut local_grad = Vec::new();
+        let mut param_indices = Vec::new();
+        for bspec in self.all_bound_derived_specs() {
+            let k = bspec.param_names.len();
+            param_indices.clear();
+            for pname in &bspec.param_names {
+                let Some(pi) = self.mapping.index_of(pname) else {
+                    param_indices.clear();
+                    break;
+                };
+                param_indices.push(pi);
+            }
+            if param_indices.len() != k && k > 0 {
+                continue;
+            }
+            local_vals.resize(k, 0.0);
+            local_grad.resize(k, 0.0);
+            for (slot, &pi) in param_indices.iter().enumerate() {
+                local_vals[slot] = theta[pi];
+            }
+            let val = (bspec.spec.eval)(&local_vals);
+            local_grad.fill(0.0);
+            (bspec.spec.grad)(&local_vals, &mut local_grad);
+            let mut var_g = 0.0_f64;
+            for a in 0..k {
+                let pa = param_indices[a];
+                for b in 0..k {
+                    let pb = param_indices[b];
+                    var_g = (local_grad[a] * local_grad[b]).mul_add(covariance[(pa, pb)], var_g);
+                }
+            }
+            derived.insert(
+                bspec.full_name,
+                crate::report::DerivedValue {
+                    value: val,
+                    stderr: var_g.max(0.0).sqrt(),
+                },
+            );
+        }
+        derived
+    }
+
+    /// Convert a component [`DerivedId`](crate::params::DerivedId) (or derived quantity name)
+    /// into a differentiable [`Tie`](crate::params::Tie) backed by the component's analytical
+    /// `DerivedSpec` evaluator and gradient, suitable for
+    /// [`FitReport::profile_derived_interval`](crate::report::FitReport::profile_derived_interval),
+    /// [`FitReport::eval_derived`](crate::report::FitReport::eval_derived), and
+    /// [`McmcChain::eval_derived`](crate::mcmc::McmcChain::eval_derived).
+    pub fn derived_tie(&self, key: impl crate::params::ParamKey) -> Result<crate::params::Tie> {
+        #[derive(Debug)]
+        struct DerivedSpecTieKernel {
+            spec: crate::component::DerivedSpec,
+        }
+
+        impl crate::params::ScalarTieKernel for DerivedSpecTieKernel {
+            fn eval_f64(&self, args: &[f64]) -> f64 {
+                (self.spec.eval)(args)
+            }
+
+            fn eval_dual(&self, args: &[Dual]) -> Dual {
+                let k = args.len();
+                let mut vals = vec![0.0_f64; k];
+                for (i, d) in args.iter().enumerate() {
+                    vals[i] = d.re;
+                }
+                let val = (self.spec.eval)(&vals);
+                let mut grad = vec![0.0_f64; k];
+                (self.spec.grad)(&vals, &mut grad);
+                let mut eps = 0.0_f64;
+                for (g, d) in grad.iter().zip(args.iter()) {
+                    eps = g.mul_add(d.eps, eps);
+                }
+                Dual::new(val, eps)
+            }
+
+            fn eval_jet2(&self, args: &[Jet2]) -> Jet2 {
+                let k = args.len();
+                let mut vals = vec![0.0_f64; k];
+                let mut v1_norm_sq = 0.0_f64;
+                let mut scale = 1.0_f64;
+                for (i, j) in args.iter().enumerate() {
+                    vals[i] = j.val;
+                    v1_norm_sq = j.d1.mul_add(j.d1, v1_norm_sq);
+                    scale = scale.max(j.val.abs());
+                }
+                let val = (self.spec.eval)(&vals);
+                let mut grad0 = vec![0.0_f64; k];
+                (self.spec.grad)(&vals, &mut grad0);
+                let mut d1 = 0.0_f64;
+                let mut grad_dot_d2 = 0.0_f64;
+                for (g, j) in grad0.iter().zip(args.iter()) {
+                    d1 = g.mul_add(j.d1, d1);
+                    grad_dot_d2 = g.mul_add(j.d2, grad_dot_d2);
+                }
+                let v1_norm = v1_norm_sq.sqrt();
+                let hvv = if v1_norm > 1e-30 {
+                    let h = (f64::EPSILON.cbrt() * scale) / v1_norm;
+                    let mut vp = vec![0.0_f64; k];
+                    let mut vm = vec![0.0_f64; k];
+                    for i in 0..k {
+                        vp[i] = h.mul_add(args[i].d1, vals[i]);
+                        vm[i] = (-h).mul_add(args[i].d1, vals[i]);
+                    }
+                    let mut gp = vec![0.0_f64; k];
+                    let mut gm = vec![0.0_f64; k];
+                    (self.spec.grad)(&vp, &mut gp);
+                    (self.spec.grad)(&vm, &mut gm);
+                    let mut acc = 0.0_f64;
+                    for i in 0..k {
+                        acc = ((gp[i] - gm[i]) / (2.0 * h)).mul_add(args[i].d1, acc);
+                    }
+                    acc
+                } else {
+                    0.0
+                };
+                Jet2::new(val, d1, hvv + grad_dot_d2)
+            }
+        }
+
+        let target = key.as_param_name();
+        let found = self
+            .all_bound_derived_specs()
+            .into_iter()
+            .find(|d| d.full_name == target)
+            .ok_or_else(|| FitError::UnknownParameter(target.to_owned()))?;
+        Ok(crate::params::Tie::expr(
+            found.param_names,
+            DerivedSpecTieKernel { spec: found.spec },
+        ))
+    }
+
     /// True if the overall compiled expression is **jointly** affine/linear in all
     /// parameters in `param_indices` (no two parameters in the set multiply each other,
     /// none appear in a denominator, and none enter a nonlinear parameter or nonlinear tie).
@@ -770,9 +926,22 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
 }
 
 impl CompiledModel<f64> {
-    /// Evaluate `df/du` at `u` alongside `f(u)` into `df_du_out` (`len == u.len()`), using exact
-    /// analytical coordinate derivatives on PCHIP [`FixedCurve`](crate::component::FixedCurve)
-    /// leaves and 4th-order Richardson central differences on general smooth leaves.
+    /// Evaluate the coordinate derivative $\frac{\partial f}{\partial x}(x; \boldsymbol{\theta})$
+    /// at `x` into `df_dx_out` (`len == x.len()`), using exact analytical coordinate derivatives
+    /// on components implementing [`Component::eval_x_deriv_into`]
+    /// (such as [`BSpline`](crate::models::BSpline) and PCHIP [`FixedCurve`](crate::component::FixedCurve))
+    /// and 4th-order Richardson central differences on general smooth leaves.
+    pub fn eval_x_deriv(
+        &self,
+        scratch: &mut EvalScratch,
+        x: &[f64],
+        phi: &[f64],
+        df_dx_out: &mut [f64],
+    ) -> Result<()> {
+        self.eval_df_du(scratch, x, phi, df_dx_out)
+    }
+
+    /// Evaluate `df/du` at `u` alongside `f(u)` into `df_du_out` (`len == u.len()`).
     pub(crate) fn eval_df_du(
         &self,
         scratch: &mut EvalScratch,
@@ -827,7 +996,14 @@ impl CompiledModel<f64> {
         };
         let eps4 = f64::EPSILON.powf(0.2); // ~7.4e-4 optimal 4-point O(h^4) step
         for i in 0..m {
-            let h = eps4 * u[i].abs().max(span_scale).max(1.0);
+            let base = if span_scale > 0.0 {
+                u[i].abs().max(span_scale)
+            } else if u[i] != 0.0 {
+                u[i].abs()
+            } else {
+                1.0
+            };
+            let h = eps4 * base.max(1e-30);
             hs[i] = h;
             u_p1[i] = u[i] + h;
             u_m1[i] = u[i] - h;

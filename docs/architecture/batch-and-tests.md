@@ -1,6 +1,6 @@
 # Batch Execution & Integration Test Suites — Subsystem Map
 
-Covers `batch.rs` (high-throughput parallel fitting via `rayon` with thread-local `EvalScratch` reuse) and the 29 integration test suites under `tests/`.
+Covers `batch.rs` (high-throughput parallel fitting via `rayon` with thread-local `EvalScratch` reuse) and the 30 integration test suites under `tests/`.
 
 ```mermaid
 flowchart TD
@@ -16,11 +16,11 @@ flowchart TD
         SLV["S: Solver + Sync"]
     end
 
-    subgraph TESTS["29 Integration Test Suites (tests/)"]
+    subgraph TESTS["30 Integration Test Suites (tests/)"]
         T_CORE["pass1_suite.rs · zero_alloc.rs · audit_regressions.rs · audit2_core_fixes.rs · audit2_core_features.rs · v04_milestone1_core_regressions.rs · v04_milestone3_expr_and_operators.rs"]
         T_SLV["phase1_solvers.rs · phase2_solvers.rs · phase2_objectives_and_multioutput.rs · audit2_priors_and_constraints.rs · audit2_solvers.rs · audit2_solver_features.rs · v04_milestone2_solvers_and_inference.rs · v04_milestone4_wstat_and_kaastra.rs"]
         T_ADV["phase3_global_sparse_constraints.rs · phase3_models.rs · phase4_odr.rs · audit2_workflows.rs · audit2_models.rs · audit2_new_models.rs · v04_milestone5_hypermet_and_baseline.rs · v04_milestone6_auto_smoothing.rs · v04_milestone7_ode_lasso_and_varpro.rs"]
-        T_INF["phase5_inference_and_sampling.rs · phase6_splines.rs · statistical_inference.rs · audit2_inference.rs · v04_milestone8_profile_and_nuts.rs"]
+        T_INF["phase5_inference_and_sampling.rs · phase6_splines.rs · statistical_inference.rs · audit2_inference.rs · v04_milestone8_profile_and_nuts.rs · v04_subclause_completions.rs"]
     end
 
     CFG --> FB --> TAPE

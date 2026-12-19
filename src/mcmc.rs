@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
+use std::fmt;
+use std::sync::Arc;
 
 use nalgebra::DMatrix;
 #[cfg(feature = "parallel")]
@@ -16,6 +18,7 @@ use crate::objective::{Loss, Objective, ResolvedWeights, Weights};
 use crate::params::{ParamKey, Tie};
 use crate::prior::{Prior, eval_priors_cost};
 use crate::report::FitReport;
+use crate::solver::{CallbackAction, ProgressCallback};
 use crate::solvers::common::eval_scalar_cost_gls;
 use crate::tape::EvalScratch;
 
@@ -167,6 +170,9 @@ pub struct McmcChain {
     pub thin: usize,
     /// Per-parameter posterior summaries and convergence diagnostics.
     pub summaries: BTreeMap<String, McmcParamSummary>,
+    /// `true` if a user-supplied progress callback stopped sampling early.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub stopped_early: bool,
 }
 
 impl McmcChain {
@@ -343,17 +349,41 @@ impl McmcChain {
 /// Samples the exact physical-space posterior by applying the smooth bound-bijection
 /// log-Jacobian correction $\sum_k \ln |d\theta_k / d\phi_k|$ in latent space,
 /// eliminating hard-wall rejections while honoring all box bounds and nonlinear ties.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct EnsembleSampler {
     /// Sampler configuration.
     pub config: McmcConfig,
+    /// Optional progress / early-cancellation callback invoked after each ensemble step (`1..=n_steps`).
+    pub callback: Option<ProgressCallback>,
+}
+
+impl fmt::Debug for EnsembleSampler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnsembleSampler")
+            .field("config", &self.config)
+            .field("has_callback", &self.callback.is_some())
+            .finish()
+    }
 }
 
 impl EnsembleSampler {
     /// Create a new [`EnsembleSampler`] with the given [`McmcConfig`].
     #[must_use]
     pub const fn new(config: McmcConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            callback: None,
+        }
+    }
+
+    /// Attach a progress / early-cancellation callback invoked after each ensemble step (`1..=n_steps`).
+    #[must_use]
+    pub fn with_callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(usize) -> CallbackAction + Send + Sync + 'static,
+    {
+        self.callback = Some(Arc::new(callback));
+        self
     }
 
     /// Run the affine-invariant ensemble sampler around `report`, automatically inheriting
@@ -635,6 +665,8 @@ impl EnsembleSampler {
 
         let mut total_proposals = 0_usize;
         let mut total_accepted = 0_usize;
+        let mut stopped_early = false;
+        let mut steps_completed = cfg.n_steps;
 
         for step in 0..cfg.n_steps {
             // Red-black two-half update: half 0 updates [0..half) using [half..n_walkers),
@@ -710,6 +742,27 @@ impl EnsembleSampler {
                     retained_lp.push(log_probs[w]);
                 }
             }
+            if let Some(ref cb) = self.callback
+                && cb(step + 1) == CallbackAction::Stop
+            {
+                stopped_early = true;
+                steps_completed = step + 1;
+                break;
+            }
+        }
+
+        // If stopped early during burn-in before any post-burn-in draw was recorded,
+        // retain the final ensemble snapshot so callers still inspect valid current draws.
+        if walker_traces.iter().all(Vec::is_empty) {
+            let mut theta = vec![0.0_f64; n_total];
+            let mut tie_s = vec![0.0_f64; compiled.mapping().max_tie_arity.max(1)];
+            for w in 0..n_walkers {
+                compiled
+                    .mapping()
+                    .decode_values(&walkers[w], &mut theta, &mut tie_s);
+                walker_traces[w].push(theta.clone());
+                retained_lp.push(log_probs[w]);
+            }
         }
 
         // Flatten samples across walkers and steps.
@@ -769,10 +822,11 @@ impl EnsembleSampler {
             log_prob: retained_lp,
             acceptance_fraction,
             n_walkers,
-            n_steps: cfg.n_steps,
-            burn_in: cfg.burn_in,
+            n_steps: steps_completed,
+            burn_in: cfg.burn_in.min(steps_completed),
             thin: cfg.thin,
             summaries,
+            stopped_early,
         })
     }
 }

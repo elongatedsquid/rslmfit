@@ -93,6 +93,18 @@ impl std::fmt::Debug for DerivedSpec {
     }
 }
 
+/// Bound derived quantity entry pairing a fully prefixed derived name (e.g. `"p1_fwhm"`)
+/// and its ordered full input parameter names with a [`DerivedSpec`].
+#[derive(Debug, Clone)]
+pub struct BoundDerivedSpec {
+    /// Fully prefixed derived quantity name (e.g. `"p1_fwhm"`).
+    pub full_name: String,
+    /// Ordered full parameter names passed to `spec.eval` and `spec.grad`.
+    pub param_names: Vec<String>,
+    /// Underlying evaluation and gradient function pointers.
+    pub spec: DerivedSpec,
+}
+
 /// Core trait for every leaf model component over domain element type `X`.
 ///
 /// The default domain type is `f64` (1D curves), while 2D/N-D or structured
@@ -113,6 +125,31 @@ where
     /// Optional derived quantities computed from fitted local parameters.
     fn derived_specs(&self) -> &[DerivedSpec] {
         &[]
+    }
+
+    /// Collect all bound derived quantity specifications exposed by this component and any
+    /// nested sub-models (e.g. inside [`Model::convolve`](crate::expr::Model::convolve),
+    /// [`Model::integrate_bins`](crate::expr::Model::integrate_bins), or
+    /// [`Model::warp_x`](crate::expr::Model::warp_x)).
+    fn bound_derived_specs(&self) -> Vec<BoundDerivedSpec> {
+        let specs = self.derived_specs();
+        if specs.is_empty() {
+            return Vec::new();
+        }
+        let pfx = self.prefix();
+        let param_names: Vec<String> = self
+            .param_specs()
+            .iter()
+            .map(|ps| format!("{pfx}{}", ps.name))
+            .collect();
+        specs
+            .iter()
+            .map(|&spec| BoundDerivedSpec {
+                full_name: format!("{pfx}{}", spec.name),
+                param_names: param_names.clone(),
+                spec,
+            })
+            .collect()
     }
 
     /// Optional initial parameter guess heuristic from `(x, y)` data.
@@ -807,6 +844,10 @@ where
 
     fn derived_specs(&self) -> &[DerivedSpec] {
         self.inner.derived_specs()
+    }
+
+    fn bound_derived_specs(&self) -> Vec<BoundDerivedSpec> {
+        self.inner.bound_derived_specs()
     }
 
     fn guess(&self, x: &[X], y: &[f64], params: &mut Parameters) {

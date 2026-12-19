@@ -42,6 +42,11 @@ pub enum CallbackAction {
 /// Thread-safe per-iteration observer / early-stopping callback type shared across all solvers.
 pub type IterationCallback = Arc<dyn Fn(&IterationInfo) -> CallbackAction + Send + Sync>;
 
+/// Thread-safe progress / early-cancellation callback invoked with the completed step or
+/// replicate count (`1..=total`) by [`FitReport::bootstrap`](crate::report::FitReport::bootstrap),
+/// [`EnsembleSampler`](crate::mcmc::EnsembleSampler), and [`NutsSampler`](crate::nuts::NutsSampler).
+pub type ProgressCallback = Arc<dyn Fn(usize) -> CallbackAction + Send + Sync>;
+
 /// Configuration passed into any [`Solver<X>`] implementation.
 #[derive(Clone)]
 pub struct FitProblem<'a, X: Copy + Send + Sync + 'static> {

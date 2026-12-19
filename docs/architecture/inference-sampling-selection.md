@@ -12,24 +12,24 @@ flowchart TD
 
     subgraph CONF["Profile Likelihood & Contours (confidence.rs)"]
         PI["profile_confidence_interval (Venzon-Moolgavkar tangent predictor + sqrt-dS secant -> ProfileInterval)"]
-        PDI["profile_derived_interval (Chen-Jennrich scale-normalized AugmentedLagrangian equality profiling over Tie)"]
+        PDI["profile_derived_interval & profile_derived_spec_interval (Chen-Jennrich AL equality profiling over Tie & DerivedId)"]
         C2D["covariance_contour (ConfidenceContour2D ellipse) · profile_contour_grid (ProfileContourGrid2D · rayon)"]
     end
 
     subgraph BOOT["Bootstrap Resampling (bootstrap.rs)"]
         BM["BootstrapMethod (Pairs · Residual · Wild · ParametricNormal · Cash & joint WStat ParametricPoisson)"]
-        BR["FitReport::bootstrap (BootstrapConfig -> BootstrapResult · percentile + BCa intervals · rayon parallel)"]
+        BR["FitReport::bootstrap (BootstrapConfig + ProgressCallback -> BootstrapResult · percentile + BCa intervals · rayon)"]
     end
 
     subgraph MCMC_SUB["Bayesian MCMC & NUTS HMC Sampling (mcmc.rs · nuts.rs)"]
-        ES["EnsembleSampler (McmcConfig · sample_report · marginalize_sigma · Goodman-Weare stretch moves · rayon)"]
-        NUTS["NutsSampler (NutsConfig · Hoffman-Gelman dual averaging · Betancourt multinomial trajectory · dense cov_phi mass Cholesky -> NutsDiagnostics)"]
-        CH["McmcChain (eval_derived · split R-hat / ESS) · McmcParamSummary"]
+        ES["EnsembleSampler (McmcConfig · ProgressCallback · sample_report · marginalize_sigma · Goodman-Weare stretch · rayon)"]
+        NUTS["NutsSampler (NutsConfig · ProgressCallback · Hoffman-Gelman dual averaging · Betancourt multinomial · dense cov_phi Cholesky)"]
+        CH["McmcChain (eval_derived · split R-hat / ESS · stopped_early) · McmcParamSummary"]
     end
 
     subgraph MSEL["Model Selection & Cross-Validation (model_selection.rs)"]
         CMP["compare_models (AIC / AICc / BIC weights -> ModelComparison)"]
-        CV["cross_validate (CvConfig · KFold / LeaveOneOut -> CvReport with mean_deviance & converged check · rayon)"]
+        CV["cross_validate (CvConfig · KFold / LeaveOneOut -> CvReport with rmse · weighted_rmse · mean_deviance · rayon)"]
     end
 
     REP --> STATS

@@ -273,6 +273,14 @@ impl<'a> OdrBuilder<'a> {
         phi: &[f64],
         df_dx_out: &mut [f64],
     ) -> Result<()> {
+        if compiled
+            .eval_x_deriv(scratch, x_cur, phi, df_dx_out)
+            .is_ok()
+        {
+            return Ok(());
+        }
+        // Fallback scale-aware central / one-sided finite differences when a black-box leaf
+        // rejects stencil points outside a bounded domain.
         let eps = f64::EPSILON.cbrt();
         let x_min = x_cur.iter().copied().fold(f64::INFINITY, f64::min);
         let x_max = x_cur.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -281,6 +289,7 @@ impl<'a> OdrBuilder<'a> {
         } else {
             0.0
         };
+        let f0 = compiled.eval(scratch, x_cur, phi)?.to_vec();
         let mut x_plus = Vec::with_capacity(x_cur.len());
         let mut x_minus = Vec::with_capacity(x_cur.len());
         let mut hs = Vec::with_capacity(x_cur.len());
@@ -291,12 +300,29 @@ impl<'a> OdrBuilder<'a> {
             x_plus.push(xi + h);
             x_minus.push(xi - h);
         }
-        let fp = compiled.eval(scratch, &x_plus, phi)?.to_vec();
-        let fm = compiled.eval(scratch, &x_minus, phi)?.to_vec();
-        for i in 0..x_cur.len() {
-            df_dx_out[i] = (fp[i] - fm[i]) / (2.0 * hs[i]);
+        let fp_res = compiled.eval(scratch, &x_plus, phi).map(<[f64]>::to_vec);
+        let fm_res = compiled.eval(scratch, &x_minus, phi).map(<[f64]>::to_vec);
+        match (fp_res, fm_res) {
+            (Ok(fp), Ok(fm)) => {
+                for i in 0..x_cur.len() {
+                    df_dx_out[i] = (fp[i] - fm[i]) / (2.0 * hs[i]);
+                }
+                Ok(())
+            }
+            (Ok(fp), Err(_)) => {
+                for i in 0..x_cur.len() {
+                    df_dx_out[i] = (fp[i] - f0[i]) / hs[i];
+                }
+                Ok(())
+            }
+            (Err(_), Ok(fm)) => {
+                for i in 0..x_cur.len() {
+                    df_dx_out[i] = (f0[i] - fm[i]) / hs[i];
+                }
+                Ok(())
+            }
+            (Err(e), Err(_)) => Err(e),
         }
-        Ok(())
     }
 
     fn run_exact_odr(&self, compiled: &CompiledModel<f64>) -> Result<OdrReport> {

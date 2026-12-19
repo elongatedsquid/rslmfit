@@ -6,6 +6,9 @@
 
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use nalgebra::DMatrix;
 #[cfg(feature = "parallel")]
@@ -21,7 +24,7 @@ use crate::objective::{Loss, Objective, ResolvedWeights, Weights};
 use crate::params::ParamKey;
 use crate::prior::Prior;
 use crate::report::FitReport;
-use crate::solver::{FitProblem, Solver};
+use crate::solver::{CallbackAction, FitProblem, ProgressCallback, Solver};
 use crate::solvers::common::POISSON_MODEL_FLOOR;
 use crate::tape::EvalScratch;
 
@@ -44,7 +47,7 @@ pub enum BootstrapMethod {
 }
 
 /// Configuration for [`FitReport::bootstrap`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BootstrapConfig {
     /// Number of bootstrap replicates (default: `200`).
     pub n_samples: usize,
@@ -64,6 +67,25 @@ pub struct BootstrapConfig {
     /// When `true`, force `self.priors` even when empty instead of inheriting the
     /// [`FitReport`]'s fitted priors (set automatically by [`Self::with_priors`]).
     pub override_priors: bool,
+    /// Optional progress / early-cancellation callback invoked with the cumulative number of
+    /// finished bootstrap replicates (`1..=n_samples`).
+    pub callback: Option<ProgressCallback>,
+}
+
+impl fmt::Debug for BootstrapConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BootstrapConfig")
+            .field("n_samples", &self.n_samples)
+            .field("method", &self.method)
+            .field("seed", &self.seed)
+            .field("confidence", &self.confidence)
+            .field("loss", &self.loss)
+            .field("priors", &self.priors)
+            .field("override_loss", &self.override_loss)
+            .field("override_priors", &self.override_priors)
+            .field("has_callback", &self.callback.is_some())
+            .finish()
+    }
 }
 
 impl Default for BootstrapConfig {
@@ -77,6 +99,7 @@ impl Default for BootstrapConfig {
             priors: Vec::new(),
             override_loss: false,
             override_priors: false,
+            callback: None,
         }
     }
 }
@@ -138,6 +161,16 @@ impl BootstrapConfig {
         self
     }
 
+    /// Attach a progress / early-cancellation callback invoked after each replicate completes.
+    #[must_use]
+    pub fn with_callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(usize) -> CallbackAction + Send + Sync + 'static,
+    {
+        self.callback = Some(Arc::new(callback));
+        self
+    }
+
     const fn effective_loss(&self, report_loss: Loss) -> Loss {
         if self.override_loss || !self.loss.is_linear() {
             self.loss
@@ -193,6 +226,9 @@ pub struct BootstrapResult {
     pub n_converged: usize,
     /// Fraction `n_converged / n_attempted`.
     pub convergence_rate: f64,
+    /// `true` if a user-supplied [`BootstrapConfig::callback`] stopped resampling early.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub stopped_early: bool,
 }
 
 impl BootstrapResult {
@@ -345,7 +381,13 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             .map(|name| self.params.value(name.as_str()).unwrap_or(0.0))
             .collect();
 
+        let cancelled = AtomicBool::new(false);
+        let completed_reps = AtomicUsize::new(0);
+
         let run_one = |rep: usize| -> Option<Vec<f64>> {
+            if cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
             let mut rng = Rng::new(config.seed ^ ((rep as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
             let (xb, yb, wb, obj_b) = match config.method {
                 BootstrapMethod::Pairs => {
@@ -480,7 +522,14 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 record_history: false,
             };
             let mut scratch = EvalScratch::new(&warm_compiled, xb.len());
-            let rep_fit = solver.solve(&warm_compiled, &problem, &mut scratch).ok()?;
+            let rep_fit = solver.solve(&warm_compiled, &problem, &mut scratch);
+            let done = completed_reps.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(ref cb) = config.callback
+                && cb(done) == CallbackAction::Stop
+            {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+            let rep_fit = rep_fit.ok()?;
             if !rep_fit.converged() {
                 return None;
             }
@@ -504,10 +553,20 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         #[cfg(not(feature = "parallel"))]
         let draws: Vec<Vec<f64>> = (0..config.n_samples).filter_map(run_one).collect();
 
+        let stopped_early = cancelled.load(Ordering::Relaxed);
+        let n_attempted = if stopped_early {
+            completed_reps.load(Ordering::Relaxed).max(draws.len())
+        } else {
+            config.n_samples
+        };
         let n_converged = draws.len();
         if n_converged < 2 {
             return Err(FitError::InvalidConfig(
-                "fewer than 2 bootstrap replicates converged",
+                if stopped_early {
+                    "bootstrap stopped early by callback before 2 replicates converged"
+                } else {
+                    "fewer than 2 bootstrap replicates converged"
+                },
             ));
         }
 
@@ -589,9 +648,10 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             samples: draws,
             summaries,
             covariance,
-            n_attempted: config.n_samples,
+            n_attempted,
             n_converged,
-            convergence_rate: (n_converged as f64) / (config.n_samples as f64),
+            convergence_rate: (n_converged as f64) / (n_attempted.max(1) as f64),
+            stopped_early,
         })
     }
 

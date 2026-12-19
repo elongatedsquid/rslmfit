@@ -131,6 +131,10 @@ impl<X: Copy + Send + Sync + 'static> Component<ChannelPoint<X>> for ChannelLeaf
         self.inner.derived_specs()
     }
 
+    fn bound_derived_specs(&self) -> Vec<crate::component::BoundDerivedSpec> {
+        self.inner.bound_derived_specs()
+    }
+
     fn eval_into(&self, x: &[ChannelPoint<X>], local_params: &[f64], out: &mut [f64]) {
         out.fill(0.0);
         if x.is_empty() {

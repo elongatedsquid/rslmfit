@@ -278,6 +278,11 @@ pub struct CvReport {
     pub std_mse: f64,
     /// Overall out-of-fold root-mean-square error $\sqrt{\frac{1}{N}\sum_i (y_i - \hat{y}_i^{(-i)})^2}$.
     pub rmse: f64,
+    /// Overall out-of-fold whitened / weighted root-mean-square error
+    /// ($\sqrt{\chi^2_{\text{oof}} / N_{\text{act}}}$ under `Weights::Sigma`, `Direct`, or
+    /// `Covariance` GLS; equals `rmse` when unweighted).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub weighted_rmse: f64,
     /// Mean out-of-fold statistical deviance ($2 \cdot \text{cost} / N_{\text{val}}$) evaluated under
     /// `config.objective` and `config.loss`.
     pub mean_deviance: f64,
@@ -479,7 +484,15 @@ where
         prior.validate(compiled.mapping())?;
     }
 
-    type FoldEval = std::result::Result<(Vec<(usize, f64)>, Option<f64>, Option<(f64, usize)>), ()>;
+    type FoldEval = std::result::Result<
+        (
+            Vec<(usize, f64)>,
+            Option<f64>,
+            Option<(f64, usize)>,
+            Option<(f64, usize)>,
+        ),
+        (),
+    >;
     let eval_fold = |val_indices: &Vec<usize>| -> FoldEval {
         let mut is_val = vec![false; n];
         for &idx in val_indices {
@@ -530,34 +543,63 @@ where
             }
         }
         let mse = (act_cnt > 0).then(|| se_sum / (act_cnt as f64));
+        let mut wse_opt: Option<(f64, usize)> = None;
         let dev_opt = if act_cnt > 0 {
             let w_val = subset_weights(weights, val_indices).ok();
             let obj_val = subset_objective(&config.objective, val_indices).ok();
-            if let (Some(wv), Some(ov)) = (w_val, obj_val)
+            if let Some(ref wv) = w_val
                 && let Ok(res_v) = wv.resolve_whitening(&y_val)
             {
-                let (sw_v, cov_v) = match &res_v {
-                    ResolvedWeights::Unweighted => (None, None),
-                    ResolvedWeights::Diag(v) => (Some(v.as_slice()), None),
-                    ResolvedWeights::Cholesky(l) => (None, Some(l)),
+                let wse = match &res_v {
+                    ResolvedWeights::Unweighted => Some(se_sum),
+                    ResolvedWeights::Diag(sw_v) => {
+                        let mut acc = 0.0_f64;
+                        for (yv, (&pv, &s)) in y_val.iter().zip(preds.iter().zip(sw_v.iter())) {
+                            if s > 0.0 {
+                                let wr = s * (*yv - pv);
+                                acc = wr.mul_add(wr, acc);
+                            }
+                        }
+                        Some(acc)
+                    }
+                    ResolvedWeights::Cholesky(l_v) => {
+                        let diff = nalgebra::DVector::from_iterator(
+                            y_val.len(),
+                            y_val.iter().zip(preds.iter()).map(|(&yv, &pv)| yv - pv),
+                        );
+                        l_v.solve_lower_triangular(&diff)
+                            .map(|z| z.dot(&z))
+                    }
                 };
-                crate::solvers::common::eval_scalar_cost_gls(
-                    &preds,
-                    &y_val,
-                    sw_v,
-                    cov_v,
-                    config.loss,
-                    &ov,
-                )
-                .ok()
-                .map(|c| (2.0 * c, act_cnt))
+                if let Some(ws) = wse
+                    && ws.is_finite()
+                {
+                    wse_opt = Some((ws, act_cnt));
+                }
+                obj_val.and_then(|ov| {
+                    let (sw_v, cov_v) = match &res_v {
+                        ResolvedWeights::Unweighted => (None, None),
+                        ResolvedWeights::Diag(v) => (Some(v.as_slice()), None),
+                        ResolvedWeights::Cholesky(l) => (None, Some(l)),
+                    };
+                    crate::solvers::common::eval_scalar_cost_gls(
+                        &preds,
+                        &y_val,
+                        sw_v,
+                        cov_v,
+                        config.loss,
+                        &ov,
+                    )
+                    .ok()
+                    .map(|c| (2.0 * c, act_cnt))
+                })
             } else {
                 None
             }
         } else {
             None
         };
-        Ok((pairs, mse, dev_opt))
+        Ok((pairs, mse, dev_opt, wse_opt))
     };
 
     #[cfg(feature = "parallel")]
@@ -570,10 +612,12 @@ where
     let mut n_failed_folds = 0_usize;
     let mut total_dev = 0.0_f64;
     let mut total_dev_cnt = 0_usize;
+    let mut total_wse = 0.0_f64;
+    let mut total_wse_cnt = 0_usize;
 
     for res in fold_results {
         match res {
-            Ok((pairs, mse_opt, dev_opt)) => {
+            Ok((pairs, mse_opt, dev_opt, wse_opt)) => {
                 if let Some(mse) = mse_opt {
                     fold_mse.push(mse);
                 }
@@ -582,6 +626,12 @@ where
                 {
                     total_dev += dev;
                     total_dev_cnt += cnt;
+                }
+                if let Some((wse, cnt)) = wse_opt
+                    && wse.is_finite()
+                {
+                    total_wse += wse;
+                    total_wse_cnt += cnt;
                 }
                 for (idx, pred) in pairs {
                     predictions[idx] = pred;
@@ -627,6 +677,12 @@ where
         f64::NAN
     };
 
+    let weighted_rmse = if total_wse_cnt > 0 {
+        (total_wse / (total_wse_cnt as f64)).sqrt()
+    } else {
+        rmse
+    };
+
     let mean_deviance = if total_dev_cnt > 0 {
         total_dev / (total_dev_cnt as f64)
     } else {
@@ -638,6 +694,7 @@ where
         mean_mse,
         std_mse,
         rmse,
+        weighted_rmse,
         mean_deviance,
         predictions,
         n_failed_folds,

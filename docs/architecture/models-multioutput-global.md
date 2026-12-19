@@ -19,8 +19,8 @@ flowchart TD
 
     subgraph ADAPT["High-Level Fitting Adapters"]
         MO["multi_output.rs: MultiOutputModel (const D) · ComplexModel (D=2) · ChannelPoint · stack_sigmas/weights · channel_residuals/r_squared"]
-        GL["global.rs: GlobalFit · GlobalDataset (shared + local params · local_priors · Schur complement · callbacks/history) -> GlobalFitReport"]
-        ODR["odr.rs: OdrBuilder · OdrMethod (ExactOdr 2x2 cov_xy + 2D Mahalanobis robust cov + Priors · EffectiveVariance · callbacks/history) -> OdrReport"]
+        GL["global.rs: GlobalFit · GlobalDataset (shared + local params · local_priors · Schur complement · penalized effective_dof · callbacks/history) -> GlobalFitReport"]
+        ODR["odr.rs: OdrBuilder · OdrMethod (ExactOdr 2x2 cov_xy + exact eval_x_deriv + 2D Mahalanobis robust cov + Priors · EffectiveVariance) -> OdrReport"]
     end
 
     subgraph SOLVE["Solver Infrastructure"]

@@ -13,7 +13,7 @@ use crate::prior::{
     Prior, add_priors_cost_and_grad, add_priors_normal_equations, append_quadratic_prior_rows,
     count_quadratic_prior_rows, eval_priors_cost,
 };
-use crate::report::{DerivedValue, FitReport, TerminationReason};
+use crate::report::{FitReport, TerminationReason};
 use crate::solver::FitProblem;
 use crate::special;
 use crate::tape::{CompiledModel, EvalScratch};
@@ -1691,42 +1691,7 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
         uncertainties.insert(name.clone(), err);
     }
 
-    let mut derived = BTreeMap::new();
-    let mut local_vals = Vec::new();
-    let mut local_grad = Vec::new();
-    for leaf in &compiled.leaves {
-        let specs = leaf.component.derived_specs();
-        if specs.is_empty() {
-            continue;
-        }
-        let k = leaf.param_indices.len();
-        local_vals.resize(k, 0.0);
-        local_grad.resize(k, 0.0);
-        for (slot, &pi) in leaf.param_indices.iter().enumerate() {
-            local_vals[slot] = scratch.theta[pi];
-        }
-        let prefix = leaf.component.prefix();
-        for dspec in specs {
-            let val = (dspec.eval)(&local_vals);
-            local_grad.fill(0.0);
-            (dspec.grad)(&local_vals, &mut local_grad);
-            let mut var_g = 0.0_f64;
-            for a in 0..k {
-                let pa = leaf.param_indices[a];
-                for b in 0..k {
-                    let pb = leaf.param_indices[b];
-                    var_g = (local_grad[a] * local_grad[b]).mul_add(covariance[(pa, pb)], var_g);
-                }
-            }
-            derived.insert(
-                format!("{prefix}{}", dspec.name),
-                DerivedValue {
-                    value: val,
-                    stderr: var_g.max(0.0).sqrt(),
-                },
-            );
-        }
-    }
+    let derived = compiled.compute_derived_values(&scratch.theta, &covariance);
 
     let mf = (n_active.max(1)) as f64;
     let edf = if penalized { effective_dof } else { p as f64 };
@@ -1798,6 +1763,12 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
         problem.loss,
     );
 
+    let active_mask = problem.sqrt_weights.and_then(|sw| {
+        sw.iter()
+            .any(|&w| w <= 0.0)
+            .then(|| sw.iter().map(|&w| w > 0.0).collect())
+    });
+
     Ok(FitReport {
         compiled: compiled.clone(),
         phi,
@@ -1809,6 +1780,7 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
         priors: problem.priors.to_vec(),
         objective: problem.objective.clone(),
         n_active,
+        active_mask,
         objective_cost,
         params,
         param_names: compiled.mapping.names.clone(),
@@ -1963,41 +1935,9 @@ pub fn project_active_free_columns_covariance<X: Copy + Send + Sync + 'static>(
         report.uncertainties.insert(name.clone(), err);
     }
 
-    let mut local_vals = Vec::new();
-    let mut local_grad = Vec::new();
-    for leaf in &report.compiled.leaves {
-        let specs = leaf.component.derived_specs();
-        if specs.is_empty() {
-            continue;
-        }
-        let k = leaf.param_indices.len();
-        local_vals.resize(k, 0.0);
-        local_grad.resize(k, 0.0);
-        for (slot, &pi) in leaf.param_indices.iter().enumerate() {
-            local_vals[slot] = scratch.theta[pi];
-        }
-        let prefix = leaf.component.prefix();
-        for dspec in specs {
-            let val = (dspec.eval)(&local_vals);
-            local_grad.fill(0.0);
-            (dspec.grad)(&local_vals, &mut local_grad);
-            let mut var_g = 0.0_f64;
-            for a in 0..k {
-                let pa = leaf.param_indices[a];
-                for b in 0..k {
-                    let pb = leaf.param_indices[b];
-                    var_g = (local_grad[a] * local_grad[b]).mul_add(covariance[(pa, pb)], var_g);
-                }
-            }
-            report.derived.insert(
-                format!("{prefix}{}", dspec.name),
-                DerivedValue {
-                    value: val,
-                    stderr: var_g.max(0.0).sqrt(),
-                },
-            );
-        }
-    }
+    report.derived = report
+        .compiled
+        .compute_derived_values(&scratch.theta, &covariance);
 
     report.covariance = covariance;
     report.correlation = correlation;

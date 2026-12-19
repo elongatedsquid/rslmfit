@@ -826,6 +826,33 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         })
     }
 
+    /// Convert a component [`DerivedId`](crate::params::DerivedId) (e.g. `voigt.fwhm()`,
+    /// `bortel.fwhm()`, `hill.ec50()`, `hypermet.fwhm()`) into a differentiable [`Tie`]
+    /// backed by the component's analytical `DerivedSpec`, suitable for
+    /// [`FitReport::profile_derived_interval`], [`FitReport::eval_derived`], and
+    /// [`McmcChain::eval_derived`](crate::mcmc::McmcChain::eval_derived).
+    pub fn derived_tie(&self, key: impl ParamKey) -> Result<Tie> {
+        self.compiled.derived_tie(key)
+    }
+
+    /// Compute the exact asymmetric 1D profile-likelihood / profile-$\chi^2$ confidence
+    /// interval for a built-in component [`DerivedId`](crate::params::DerivedId)
+    /// (such as `voigt.fwhm()`, `bortel.fwhm()`, `hill.ec50()`, or `hypermet.fwhm()`,
+    /// including components inside [`Model::convolve`](crate::expr::Model::convolve),
+    /// [`Model::integrate_bins`](crate::expr::Model::integrate_bins), or
+    /// [`Model::warp_x`](crate::expr::Model::warp_x)).
+    pub fn profile_derived_spec_interval(
+        &self,
+        key: impl ParamKey,
+        x: &[X],
+        y: &[f64],
+        options: &ProfileOptions,
+    ) -> Result<ProfileInterval> {
+        let name = key.as_param_name();
+        let tie = self.derived_tie(name)?;
+        self.profile_derived_interval(name, &tie, x, y, options)
+    }
+
     /// Compute the exact 2D joint Wald covariance confidence ellipse boundary
     /// (`n_points` vertices) for `(key_x, key_y)` at coverage `confidence` $\in (0, 1)$.
     ///

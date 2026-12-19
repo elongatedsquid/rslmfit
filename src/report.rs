@@ -231,6 +231,7 @@ where
     pub(crate) priors: Vec<Prior>,
     pub(crate) objective: Objective,
     pub(crate) n_active: usize,
+    pub(crate) active_mask: Option<Vec<bool>>,
     pub(crate) objective_cost: f64,
     /// Fitted [`Parameters`] containing final values, bounds, and tie definitions.
     pub params: Parameters,
@@ -1174,14 +1175,19 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
     }
 
     /// Kaastra (2017) and Bonamente (2020) exact low-count Poisson Cash-statistic
-    /// goodness-of-fit test on unmasked spectra.
+    /// goodness-of-fit test.
     ///
-    /// For spectra with zero-weight masked channels (`Weights::Direct`), call
-    /// [`FitReport::kaastra_gof_weighted`] instead.
+    /// Automatically honors any zero-weight masked channels (`w_i = 0`) that were excluded
+    /// during fitting. To evaluate against an explicit alternative [`Weights`] mask, call
+    /// [`FitReport::kaastra_gof_weighted`].
     ///
     /// Returns [`FitError::IncompatibleObjective`] if the report was not fitted with
     /// [`Objective::PoissonCash`].
     pub fn kaastra_gof(&self, x: &[X]) -> Result<KaastraGof> {
+        if let Some(ref mask) = self.active_mask {
+            let ws: Vec<f64> = mask.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect();
+            return self.kaastra_gof_weighted(x, &Weights::Direct(ws));
+        }
         self.kaastra_gof_weighted(x, &Weights::Unweighted)
     }
 
