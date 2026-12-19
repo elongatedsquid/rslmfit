@@ -97,6 +97,7 @@ pub mod mcmc;
 pub mod model_selection;
 pub mod models;
 pub mod multi_output;
+pub mod nuts;
 pub mod objective;
 pub mod ode;
 pub mod odr;
@@ -128,6 +129,7 @@ pub use model_selection::{
     CvConfig, CvReport, CvStrategy, ModelComparison, compare_models, cross_validate,
 };
 pub use multi_output::{ChannelPoint, ComplexModel, MultiOutputModel};
+pub use nuts::{NutsConfig, NutsDiagnostics, NutsSampler};
 pub use objective::{Loss, Objective, Weights};
 pub use ode::{OdeComponent, OdeConfig, OdeSystem};
 pub use odr::{OdrBuilder, OdrMethod, OdrReport};

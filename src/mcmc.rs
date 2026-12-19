@@ -778,7 +778,7 @@ impl EnsembleSampler {
 }
 
 /// Compute split-chain Gelman–Rubin $\hat{R}$ and Geyer initial-positive-sequence ESS.
-fn split_rhat_and_ess(chains: &[Vec<f64>]) -> (f64, f64) {
+pub(crate) fn split_rhat_and_ess(chains: &[Vec<f64>]) -> (f64, f64) {
     let n_chains = chains.len();
     if n_chains == 0 || chains[0].len() < 4 {
         return (1.0, (n_chains * chains.first().map_or(0, Vec::len)) as f64);
@@ -869,20 +869,20 @@ fn pooled_autocorr(
     1.0 - (w - mean_cov) / var_plus
 }
 
-struct McmcRng {
+pub(crate) struct McmcRng {
     state: u64,
     spare_normal: Option<f64>,
 }
 
 impl McmcRng {
-    const fn new(seed: u64) -> Self {
+    pub(crate) const fn new(seed: u64) -> Self {
         Self {
             state: seed,
             spare_normal: None,
         }
     }
 
-    const fn next_u64(&mut self) -> u64 {
+    pub(crate) const fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -890,16 +890,16 @@ impl McmcRng {
         z ^ (z >> 31)
     }
 
-    fn next_f64(&mut self) -> f64 {
+    pub(crate) fn next_f64(&mut self) -> f64 {
         let u = ((self.next_u64() >> 11) as f64 + 0.5) * (1.0 / ((1_u64 << 53) as f64));
         u.clamp(1e-16, 1.0 - 1e-16)
     }
 
-    const fn next_usize(&mut self, upper: usize) -> usize {
+    pub(crate) const fn next_usize(&mut self, upper: usize) -> usize {
         (self.next_u64() as usize) % upper
     }
 
-    fn next_normal(&mut self) -> f64 {
+    pub(crate) fn next_normal(&mut self) -> f64 {
         if let Some(z) = self.spare_normal.take() {
             return z;
         }

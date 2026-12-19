@@ -368,6 +368,53 @@ macro_rules! tie_expr {
         let deps: Vec<String> = vec![$($crate::params::ParamKey::as_param_name(&$dep).to_owned()),+];
         $crate::params::Tie::expr(deps, InlineTieKernel)
     }};
+    ([$($dep:expr),+ $(,)?] => |$($arg:ident),+ $(,)?| $body:expr) => {{
+        #[derive(Debug)]
+        struct InlineTieKernel;
+        impl $crate::params::ScalarTieKernel for InlineTieKernel {
+            fn eval_f64(&self, __args: &[f64]) -> f64 {
+                #[allow(dead_code)]
+                type S = f64;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                let mut __idx = 0_usize;
+                $(
+                    let $arg = __args[__idx];
+                    #[allow(unused_assignments)]
+                    { __idx += 1; }
+                )+
+                $body
+            }
+            fn eval_dual(&self, __args: &[$crate::autodiff::Dual]) -> $crate::autodiff::Dual {
+                #[allow(dead_code)]
+                type S = $crate::autodiff::Dual;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                let mut __idx = 0_usize;
+                $(
+                    let $arg = __args[__idx];
+                    #[allow(unused_assignments)]
+                    { __idx += 1; }
+                )+
+                $body
+            }
+            fn eval_jet2(&self, __args: &[$crate::autodiff::Jet2]) -> $crate::autodiff::Jet2 {
+                #[allow(dead_code)]
+                type S = $crate::autodiff::Jet2;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                let mut __idx = 0_usize;
+                $(
+                    let $arg = __args[__idx];
+                    #[allow(unused_assignments)]
+                    { __idx += 1; }
+                )+
+                $body
+            }
+        }
+        let deps: Vec<String> = vec![$($crate::params::ParamKey::as_param_name(&$dep).to_owned()),+];
+        $crate::params::Tie::expr(deps, InlineTieKernel)
+    }};
 }
 
 // ===========================================================================
@@ -1181,15 +1228,65 @@ impl ParamMapping {
     /// bound bijection at latent vector `phi` (used to maintain exact physical-space
     /// posterior densities during latent-space MCMC sampling).
     pub(crate) fn log_jacobian_det(&self, phi: &[f64]) -> f64 {
+        let mut dummy = [0.0_f64; 0];
+        self.log_jacobian_det_and_grad_opt(phi, Some(&mut dummy), false)
+    }
+
+    /// Overflow/underflow-free log-Jacobian determinant $\sum_k \ln |d\theta_k / d\phi_k|$
+    /// AND its exact gradient $\frac{\partial}{\partial \phi_k} \ln |d\theta_k / d\phi_k|$
+    /// for Hamiltonian Monte Carlo / NUTS in latent coordinates.
+    pub(crate) fn log_jacobian_det_and_grad(&self, phi: &[f64], grad_out: &mut [f64]) -> f64 {
+        self.log_jacobian_det_and_grad_opt(phi, Some(grad_out), true)
+    }
+
+    fn log_jacobian_det_and_grad_opt(
+        &self,
+        phi: &[f64],
+        mut grad_out: Option<&mut [f64]>,
+        write_grad: bool,
+    ) -> f64 {
+        let softplus = |z: f64| -> f64 {
+            if z > 37.0 {
+                z
+            } else if z < -37.0 {
+                z.exp()
+            } else {
+                z.exp().ln_1p()
+            }
+        };
         let mut acc = 0.0_f64;
         for (free_idx, &param_idx) in self.free_to_param.iter().enumerate() {
+            let p_val = phi[free_idx];
+            if !p_val.is_finite() {
+                return f64::NEG_INFINITY;
+            }
             if let ParamRole::Free { transform, .. } = self.roles[param_idx] {
-                let (_, d1, _) = transform.decode_jet2(phi[free_idx]);
-                let ad1 = d1.abs();
-                if ad1 <= 1e-300 {
-                    return f64::NEG_INFINITY;
+                let (lj, gj) = match transform {
+                    BoundTransform::Unconstrained => (0.0, 0.0),
+                    BoundTransform::Lower(_) => {
+                        // ln(sigmoid(p)) = -softplus(-p); d/dp = 1 - sigmoid(p) = sigmoid(-p)
+                        (-softplus(-p_val), sigmoid(-p_val))
+                    }
+                    BoundTransform::Upper(_) => {
+                        // ln(sigmoid(-p)) = -softplus(p); d/dp = -sigmoid(p)
+                        (-softplus(p_val), -sigmoid(p_val))
+                    }
+                    BoundTransform::Box { min, max } => {
+                        // ln((max - min) * s * (1 - s)) = ln(max - min) - softplus(-p) - softplus(p)
+                        // d/dp = 1 - 2 * sigmoid(p)
+                        let span_ln = (max - min).ln();
+                        (
+                            span_ln - softplus(-p_val) - softplus(p_val),
+                            2.0f64.mul_add(-sigmoid(p_val), 1.0),
+                        )
+                    }
+                };
+                acc += lj;
+                if write_grad
+                    && let Some(ref mut g) = grad_out
+                {
+                    g[free_idx] = gj;
                 }
-                acc += ad1.ln();
             }
         }
         acc

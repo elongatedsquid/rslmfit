@@ -10,9 +10,11 @@
 use serde::{Deserialize, Serialize};
 use statrs::distribution::{ChiSquared, ContinuousCDF, FisherSnedecor, Normal};
 
+use crate::autodiff::{Dual, Jet2};
+use crate::constraints::{AugmentedLagrangian, Constraint};
 use crate::error::{FitError, Result};
 use crate::objective::{Loss, Objective, Weights};
-use crate::params::{ParamKey, ParamRole};
+use crate::params::{NonlinearTie, ParamKey, ParamRole, Parameters, ScalarTieKernel, Tie};
 use crate::report::FitReport;
 use crate::solvers::{PoissonFisher, TrustRegionLm};
 
@@ -298,16 +300,17 @@ fn resolve_profile_threshold(
 }
 
 impl<X: Copy + Send + Sync + 'static> FitReport<X> {
-    fn eval_fixed_profile_delta(
+    fn eval_fixed_profile_delta_from(
         &self,
+        base_params: &Parameters,
         fixed_pairs: &[(&str, f64)],
         x: &[X],
         y: &[f64],
         options: &ProfileOptions,
-    ) -> Option<f64> {
+    ) -> Option<(f64, Parameters)> {
         let eff_loss = options.effective_loss(self.loss);
         let eff_obj = options.effective_objective(&self.objective);
-        let mut p_fixed = self.params.clone();
+        let mut p_fixed = base_params.clone();
         for &(name, val) in fixed_pairs {
             p_fixed.fix(name, val).ok()?;
         }
@@ -338,7 +341,10 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             } else {
                 crate::prior::eval_priors_cost(&self.priors, compiled.mapping(), &sc).ok()?
             };
-            return Some(2.0f64.mul_add(c_data + c_prior, -self.objective_cost).max(0.0));
+            return Some((
+                2.0f64.mul_add(c_data + c_prior, -self.objective_cost).max(0.0),
+                p_fixed,
+            ));
         }
         let builder = self
             .compiled
@@ -359,15 +365,43 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 .run()
                 .ok()?,
         };
-        Some((rep.objective_cost - self.objective_cost).max(0.0))
+        let mut next_warm = self.params.clone();
+        for pname in &self.param_names {
+            if let (Ok(v), Ok(entry)) = (rep.value(pname.as_str()), next_warm.get_mut(pname.as_str()))
+                && entry.vary
+                && entry.tie.is_none()
+            {
+                entry.value = v.clamp(entry.min, entry.max);
+            }
+        }
+        Some(((rep.objective_cost - self.objective_cost).max(0.0), next_warm))
     }
 
-    /// Compute an asymmetric 1D profile confidence interval for `key`.
+    fn eval_fixed_profile_delta(
+        &self,
+        fixed_pairs: &[(&str, f64)],
+        x: &[X],
+        y: &[f64],
+        options: &ProfileOptions,
+    ) -> Option<f64> {
+        self.eval_fixed_profile_delta_from(&self.params, fixed_pairs, x, y, options)
+            .map(|(d, _)| d)
+    }
+
+    /// Compute an asymmetric 1D profile confidence interval for `key` using
+    /// Venzon–Moolgavkar (1988) tangent predictor continuation and safeguarded
+    /// $\sqrt{\Delta S}$-secant refinement.
     ///
     /// Re-optimizes all other free parameters at each trial value of `key`
     /// until the profile statistic increases by the exact critical threshold $\Delta S$:
-    /// - `Objective::PoissonCash` or known-variance WLS: $\Delta S = \chi^2_k(p)$ (Wilks' theorem).
-    /// - Scaled unweighted OLS (`scale_covar = true`): $\Delta \chi^2 = k \cdot F_{k, \text{dof}}(p) \cdot s^2$.
+    /// - `Objective::PoissonCash`, `Objective::PoissonWStat`, or known-variance WLS:
+    ///   $\Delta S = \chi^2_1(p)$ (Wilks' theorem).
+    /// - Scaled unweighted OLS (`scale_covar = true`): $\Delta \chi^2 = F_{1, \text{dof}}(p) \cdot s^2$.
+    ///
+    /// # References
+    /// - Venzon, D. J., & Moolgavkar, S. H. (1988), *"A method for computing
+    ///   profile-likelihood-based confidence intervals"*, *J. R. Stat. Soc. Ser. C
+    ///   (Appl. Stat.)* 37(1), 87–94 (<https://doi.org/10.2307/2347496>).
     pub fn profile_confidence_interval(
         &self,
         key: impl ParamKey,
@@ -418,11 +452,46 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         let max_b = p_meta.max;
 
         let stderr = self.stderr(name)?.max(1e-5 * best.abs().max(1.0));
+        // Venzon & Moolgavkar (1988) first-order tangent d(eta)/d(psi) = Cov(eta, psi) / Var(psi)
+        let var_psi = self.covariance[(param_idx, param_idx)];
+        let tangent: Vec<f64> = if var_psi.is_finite() && var_psi > 1e-30 {
+            (0..self.param_names.len())
+                .map(|j| {
+                    if j == param_idx {
+                        1.0
+                    } else {
+                        self.covariance[(j, param_idx)] / var_psi
+                    }
+                })
+                .collect()
+        } else {
+            vec![0.0; self.param_names.len()]
+        };
+
+        let predict_warm = |anchor_val: f64, anchor_params: &Parameters, cand_val: f64| -> Parameters {
+            let d_psi = cand_val - anchor_val;
+            let mut pred = anchor_params.clone();
+            for (j, pname) in self.param_names.iter().enumerate() {
+                if j == param_idx || tangent[j] == 0.0 {
+                    continue;
+                }
+                if let Ok(entry) = pred.get_mut(pname.as_str())
+                    && entry.vary
+                    && entry.tie.is_none()
+                {
+                    entry.value = tangent[j].mul_add(d_psi, entry.value).clamp(entry.min, entry.max);
+                }
+            }
+            pred
+        };
 
         let find_bound = |dir: f64, limit: f64| -> (f64, bool) {
             let mut lo_v = best;
+            let mut lo_d = 0.0_f64;
+            let mut lo_params = self.params.clone();
             let mut step = stderr * step_mult;
             let mut hi_v = best;
+            let mut hi_d: Option<f64> = None;
             let mut bracketed = false;
 
             for _ in 0..16 {
@@ -434,15 +503,22 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                     false
                 };
 
-                if let Some(d) = self.eval_fixed_profile_delta(&[(name, cand)], x, y, options) {
+                let warm = predict_warm(lo_v, &lo_params, cand);
+                if let Some((d, solved_p)) =
+                    self.eval_fixed_profile_delta_from(&warm, &[(name, cand)], x, y, options)
+                {
                     if d >= delta_target {
                         hi_v = cand;
+                        hi_d = Some(d);
                         bracketed = true;
                         break;
                     }
                     lo_v = cand;
+                    lo_d = d;
+                    lo_params = solved_p;
                 } else {
                     hi_v = cand;
+                    hi_d = None;
                     bracketed = true;
                     break;
                 }
@@ -457,19 +533,42 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             }
 
             let tol = 1e-5 * stderr;
-            for _ in 0..28 {
+            let g_target = delta_target.max(0.0).sqrt();
+            for iter in 0..24 {
                 if (hi_v - lo_v).abs() <= tol {
                     break;
                 }
-                let mid = 0.5 * (lo_v + hi_v);
-                if let Some(d) = self.eval_fixed_profile_delta(&[(name, mid)], x, y, options) {
-                    if d >= delta_target {
-                        hi_v = mid;
+                // Safeguarded secant step in sqrt(Delta S) space (exact in 1 step on quadratic
+                // profiles), falling back to bisection every 4th step or when hi_d is infeasible.
+                let frac = if iter % 4 != 3
+                    && let Some(hd) = hi_d
+                {
+                    let g_lo = lo_d.max(0.0).sqrt();
+                    let g_hi = hd.max(0.0).sqrt();
+                    if g_hi > g_lo + 1e-14 {
+                        ((g_target - g_lo) / (g_hi - g_lo)).clamp(0.15, 0.85)
                     } else {
-                        lo_v = mid;
+                        0.5
                     }
                 } else {
-                    hi_v = mid;
+                    0.5
+                };
+                let trial = frac.mul_add(hi_v - lo_v, lo_v);
+                let warm = predict_warm(lo_v, &lo_params, trial);
+                if let Some((d, solved_p)) =
+                    self.eval_fixed_profile_delta_from(&warm, &[(name, trial)], x, y, options)
+                {
+                    if d >= delta_target {
+                        hi_v = trial;
+                        hi_d = Some(d);
+                    } else {
+                        lo_v = trial;
+                        lo_d = d;
+                        lo_params = solved_p;
+                    }
+                } else {
+                    hi_v = trial;
+                    hi_d = None;
                 }
             }
             (0.5 * (lo_v + hi_v), false)
@@ -480,6 +579,242 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
 
         Ok(ProfileInterval {
             param: name.to_owned(),
+            best,
+            lower,
+            upper,
+            sigma_level,
+            confidence,
+            critical_delta: delta_target,
+            lower_at_bound,
+            upper_at_bound,
+        })
+    }
+
+    /// Compute an exact asymmetric 1D profile-likelihood / profile-$\chi^2$ confidence interval
+    /// for an arbitrary linear or nonlinear **derived quantity** $g(\boldsymbol{\theta})$ defined
+    /// by `expr` (e.g. via [`crate::tie_expr!`]).
+    ///
+    /// Uses Chen & Jennrich (2002) Lagrange-projected continuation with Venzon–Moolgavkar (1988)
+    /// tangent warm-starting $\frac{\mathrm{d}\hat{\boldsymbol{\theta}}}{\mathrm{d}c} =
+    /// \frac{\boldsymbol{\Sigma}_\theta \nabla g}{\nabla g^T \boldsymbol{\Sigma}_\theta \nabla g}$
+    /// and [`AugmentedLagrangian`] equality-constrained re-optimization $g(\boldsymbol{\theta}) = c$.
+    ///
+    /// # References
+    /// - Chen, J.-S., & Jennrich, R. I. (2002), *"Simple accurate approximation of likelihood
+    ///   profiles"*, *J. Comput. Graph. Stat.* 11(3), 714–732
+    ///   (<https://doi.org/10.1198/106186002493>).
+    /// - Venzon, D. J., & Moolgavkar, S. H. (1988), *"A method for computing
+    ///   profile-likelihood-based confidence intervals"*, *J. R. Stat. Soc. Ser. C* 37(1),
+    ///   87–94 (<https://doi.org/10.2307/2347496>).
+    pub fn profile_derived_interval(
+        &self,
+        label: &str,
+        expr: &Tie,
+        x: &[X],
+        y: &[f64],
+        options: &ProfileOptions,
+    ) -> Result<ProfileInterval> {
+        if x.len() != y.len() {
+            return Err(FitError::LengthMismatch {
+                field: "y",
+                expected: x.len(),
+                got: y.len(),
+            });
+        }
+        if y.iter().any(|v| !v.is_finite()) {
+            return Err(FitError::NonFiniteInput("y"));
+        }
+        let eff_loss = options.effective_loss(self.loss);
+        let eff_obj = options.effective_objective(&self.objective);
+        eff_loss.validate()?;
+        eff_obj.validate(y.len())?;
+        let (confidence, sigma_level, delta_target, step_mult) = resolve_profile_threshold(
+            self.dof,
+            self.reduced_chisq,
+            self.scale_covar,
+            eff_obj,
+            options,
+            1,
+        )?;
+
+        let (best, grad) = eval_tie_value_and_grad(expr, &self.params, &self.param_names)?;
+        let n_total = self.param_names.len();
+        let mut sigma_g = vec![0.0_f64; n_total];
+        let mut var_g = 0.0_f64;
+        for i in 0..n_total {
+            let mut acc = 0.0_f64;
+            for j in 0..n_total {
+                if grad[j] != 0.0 {
+                    acc = self.covariance[(i, j)].mul_add(grad[j], acc);
+                }
+            }
+            sigma_g[i] = acc;
+            var_g = grad[i].mul_add(acc, var_g);
+        }
+        if !var_g.is_finite() || var_g <= 1e-30 {
+            return Err(FitError::InvalidConfig(
+                "profile_derived_interval requires a derived expression with positive variance depending on free parameters",
+            ));
+        }
+        let stderr = var_g.sqrt();
+        let inv_scale = 1.0 / stderr.max(1e-6 * best.abs().max(1.0));
+        let tangent: Vec<f64> = sigma_g.iter().map(|&sg| sg / var_g).collect();
+
+        let predict_warm = |anchor_c: f64, anchor_params: &Parameters, cand_c: f64| -> Parameters {
+            let dc = cand_c - anchor_c;
+            let mut pred = anchor_params.clone();
+            for (j, pname) in self.param_names.iter().enumerate() {
+                if tangent[j] == 0.0 {
+                    continue;
+                }
+                if let Ok(entry) = pred.get_mut(pname.as_str())
+                    && entry.vary
+                    && entry.tie.is_none()
+                {
+                    entry.value = tangent[j].mul_add(dc, entry.value).clamp(entry.min, entry.max);
+                }
+            }
+            nudge_exact_bound_free_params(&mut pred);
+            pred
+        };
+
+        let eval_at_c = |warm_p: &Parameters, cand_c: f64| -> Option<(f64, Parameters)> {
+            let eq_con = build_scaled_tie_eq_constraint(expr, cand_c, inv_scale);
+            let builder = self
+                .compiled
+                .source_model
+                .fit(warm_p, x, y)
+                .weights(options.weights.clone())
+                .loss(eff_loss)
+                .objective(eff_obj.clone())
+                .priors(self.priors.clone())
+                .scale_covar(self.scale_covar);
+            let rep = match eff_obj {
+                Objective::PoissonCash | Objective::PoissonWStat { .. } => builder
+                    .solver(
+                        AugmentedLagrangian::new(
+                            PoissonFisher::default().with_max_iter(100),
+                            vec![eq_con],
+                        )
+                        .with_tol(1e-5),
+                    )
+                    .run()
+                    .ok()?,
+                _ => builder
+                    .solver(
+                        AugmentedLagrangian::new(
+                            TrustRegionLm::default().with_max_iter(100),
+                            vec![eq_con],
+                        )
+                        .with_tol(1e-5),
+                    )
+                    .run()
+                    .ok()?,
+            };
+            let achieved = eval_tie_value(expr, &rep.params).ok()?;
+            if ((achieved - cand_c) * inv_scale).abs() > 1e-3 {
+                return None;
+            }
+            let mut next_warm = self.params.clone();
+            for pname in &self.param_names {
+                if let (Ok(v), Ok(entry)) =
+                    (rep.value(pname.as_str()), next_warm.get_mut(pname.as_str()))
+                    && entry.vary
+                    && entry.tie.is_none()
+                {
+                    entry.value = v.clamp(entry.min, entry.max);
+                }
+            }
+            Some(((rep.objective_cost - self.objective_cost).max(0.0), next_warm))
+        };
+
+        let find_dir = |dir: f64| -> (f64, bool) {
+            let mut lo_c = best;
+            let mut lo_d = 0.0_f64;
+            let mut lo_params = self.params.clone();
+            let mut step = stderr * step_mult;
+            let mut hi_c = best;
+            let mut hi_d: Option<f64> = None;
+            let mut bracketed = false;
+            let mut hit_infeasible = false;
+
+            for _ in 0..14 {
+                let cand = dir.mul_add(step, best);
+                let warm = predict_warm(lo_c, &lo_params, cand);
+                if let Some((d, solved_p)) = eval_at_c(&warm, cand) {
+                    if d >= delta_target {
+                        hi_c = cand;
+                        hi_d = Some(d);
+                        bracketed = true;
+                        break;
+                    }
+                    lo_c = cand;
+                    lo_d = d;
+                    lo_params = solved_p;
+                } else {
+                    hi_c = cand;
+                    hi_d = None;
+                    bracketed = true;
+                    hit_infeasible = true;
+                    break;
+                }
+                step *= 2.0;
+            }
+
+            if !bracketed {
+                return (lo_c, false);
+            }
+
+            let tol = 1e-4 * stderr;
+            let g_target = delta_target.max(0.0).sqrt();
+            let mut infeasible_wall = hit_infeasible;
+            for iter in 0..20 {
+                if (hi_c - lo_c).abs() <= tol {
+                    break;
+                }
+                let frac = if iter % 4 != 3
+                    && let Some(hd) = hi_d
+                {
+                    let g_lo = lo_d.max(0.0).sqrt();
+                    let g_hi = hd.max(0.0).sqrt();
+                    if g_hi > g_lo + 1e-14 {
+                        ((g_target - g_lo) / (g_hi - g_lo)).clamp(0.15, 0.85)
+                    } else {
+                        0.5
+                    }
+                } else {
+                    0.5
+                };
+                let trial = frac.mul_add(hi_c - lo_c, lo_c);
+                let warm = predict_warm(lo_c, &lo_params, trial);
+                if let Some((d, solved_p)) = eval_at_c(&warm, trial) {
+                    if d >= delta_target {
+                        hi_c = trial;
+                        hi_d = Some(d);
+                        infeasible_wall = false;
+                    } else {
+                        lo_c = trial;
+                        lo_d = d;
+                        lo_params = solved_p;
+                    }
+                } else {
+                    hi_c = trial;
+                    hi_d = None;
+                    infeasible_wall = true;
+                }
+            }
+            if infeasible_wall && hi_d.is_none() {
+                (lo_c, true)
+            } else {
+                (0.5 * (lo_c + hi_c), false)
+            }
+        };
+
+        let (lower, lower_at_bound) = find_dir(-1.0);
+        let (upper, upper_at_bound) = find_dir(1.0);
+
+        Ok(ProfileInterval {
+            param: label.to_owned(),
             best,
             lower,
             upper,
@@ -742,5 +1077,217 @@ pub(crate) fn nudge_exact_bound_free_params(params: &mut crate::params::Paramete
             }
             _ => {}
         }
+    }
+}
+
+fn eval_tie_value(expr: &Tie, params: &Parameters) -> Result<f64> {
+    match expr {
+        Tie::Alias(target) => params.value(target.as_str()),
+        Tie::Scale { target, factor } => Ok(factor * params.value(target.as_str())?),
+        Tie::Affine {
+            target,
+            scale,
+            offset,
+        } => Ok(scale.mul_add(params.value(target.as_str())?, *offset)),
+        Tie::LinearComb { terms, offset } => {
+            let mut v = *offset;
+            for (name, coeff) in terms {
+                v = coeff.mul_add(params.value(name.as_str())?, v);
+            }
+            Ok(v)
+        }
+        Tie::Expr(nl) => {
+            let mut vals = Vec::with_capacity(nl.inputs.len());
+            for name in &nl.inputs {
+                vals.push(params.value(name.as_str())?);
+            }
+            let v = nl.kernel.eval_f64(&vals);
+            if v.is_finite() {
+                Ok(v)
+            } else {
+                Err(FitError::NonFiniteEvaluation)
+            }
+        }
+    }
+}
+
+fn eval_tie_value_and_grad(
+    expr: &Tie,
+    params: &Parameters,
+    param_names: &[String],
+) -> Result<(f64, Vec<f64>)> {
+    let idx_of = |name: &str| -> Result<usize> {
+        param_names
+            .iter()
+            .position(|n| n == name)
+            .ok_or_else(|| FitError::UnknownParameter(name.to_owned()))
+    };
+    let n_total = param_names.len();
+    let mut grad = vec![0.0_f64; n_total];
+    let val = match expr {
+        Tie::Alias(target) => {
+            let idx = idx_of(target)?;
+            grad[idx] = 1.0;
+            params.value(target.as_str())?
+        }
+        Tie::Scale { target, factor } => {
+            let idx = idx_of(target)?;
+            grad[idx] = *factor;
+            factor * params.value(target.as_str())?
+        }
+        Tie::Affine {
+            target,
+            scale,
+            offset,
+        } => {
+            let idx = idx_of(target)?;
+            grad[idx] = *scale;
+            scale.mul_add(params.value(target.as_str())?, *offset)
+        }
+        Tie::LinearComb { terms, offset } => {
+            let mut v = *offset;
+            for (name, coeff) in terms {
+                let idx = idx_of(name)?;
+                grad[idx] += coeff;
+                v = coeff.mul_add(params.value(name.as_str())?, v);
+            }
+            v
+        }
+        Tie::Expr(nl) => {
+            let k = nl.inputs.len();
+            let mut indices = Vec::with_capacity(k);
+            let mut vals = Vec::with_capacity(k);
+            for name in &nl.inputs {
+                indices.push(idx_of(name)?);
+                vals.push(params.value(name.as_str())?);
+            }
+            let v = nl.kernel.eval_f64(&vals);
+            if !v.is_finite() {
+                return Err(FitError::NonFiniteEvaluation);
+            }
+            let mut dual_in: Vec<Dual> = vals.iter().map(|&u| Dual::constant(u)).collect();
+            for j in 0..k {
+                dual_in[j] = Dual::variable(vals[j]);
+                let out = nl.kernel.eval_dual(&dual_in);
+                if !out.eps.is_finite() {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                grad[indices[j]] += out.eps;
+                dual_in[j] = Dual::constant(vals[j]);
+            }
+            v
+        }
+    };
+    if !val.is_finite() {
+        return Err(FitError::NonFiniteEvaluation);
+    }
+    Ok((val, grad))
+}
+
+#[derive(Debug)]
+struct ScaledLinearEqKernel {
+    coeffs: Vec<f64>,
+    shift: f64,
+    inv_scale: f64,
+}
+
+impl ScalarTieKernel for ScaledLinearEqKernel {
+    fn eval_f64(&self, args: &[f64]) -> f64 {
+        let mut acc = self.shift;
+        for (&a, &c) in args.iter().zip(self.coeffs.iter()) {
+            acc = c.mul_add(a, acc);
+        }
+        acc * self.inv_scale
+    }
+
+    fn eval_dual(&self, args: &[Dual]) -> Dual {
+        let mut acc = Dual::constant(self.shift);
+        for (&a, &c) in args.iter().zip(self.coeffs.iter()) {
+            acc += a * Dual::constant(c);
+        }
+        acc * Dual::constant(self.inv_scale)
+    }
+
+    fn eval_jet2(&self, args: &[Jet2]) -> Jet2 {
+        let mut acc = Jet2::constant(self.shift);
+        for (&a, &c) in args.iter().zip(self.coeffs.iter()) {
+            acc += a * Jet2::constant(c);
+        }
+        acc * Jet2::constant(self.inv_scale)
+    }
+}
+
+#[derive(Debug)]
+struct ScaledExprEqKernel {
+    inner: NonlinearTie,
+    target: f64,
+    inv_scale: f64,
+}
+
+impl ScalarTieKernel for ScaledExprEqKernel {
+    fn eval_f64(&self, args: &[f64]) -> f64 {
+        (self.inner.kernel.eval_f64(args) - self.target) * self.inv_scale
+    }
+
+    fn eval_dual(&self, args: &[Dual]) -> Dual {
+        (self.inner.kernel.eval_dual(args) - Dual::constant(self.target))
+            * Dual::constant(self.inv_scale)
+    }
+
+    fn eval_jet2(&self, args: &[Jet2]) -> Jet2 {
+        (self.inner.kernel.eval_jet2(args) - Jet2::constant(self.target))
+            * Jet2::constant(self.inv_scale)
+    }
+}
+
+fn build_scaled_tie_eq_constraint(expr: &Tie, target_val: f64, inv_scale: f64) -> Constraint {
+    match expr {
+        Tie::Alias(target) => Constraint::eq(
+            vec![target.clone()],
+            ScaledLinearEqKernel {
+                coeffs: vec![1.0],
+                shift: -target_val,
+                inv_scale,
+            },
+        ),
+        Tie::Scale { target, factor } => Constraint::eq(
+            vec![target.clone()],
+            ScaledLinearEqKernel {
+                coeffs: vec![*factor],
+                shift: -target_val,
+                inv_scale,
+            },
+        ),
+        Tie::Affine {
+            target,
+            scale,
+            offset,
+        } => Constraint::eq(
+            vec![target.clone()],
+            ScaledLinearEqKernel {
+                coeffs: vec![*scale],
+                shift: offset - target_val,
+                inv_scale,
+            },
+        ),
+        Tie::LinearComb { terms, offset } => Constraint::eq(
+            terms
+                .iter()
+                .map(|(n, _)| n.clone())
+                .collect::<Vec<String>>(),
+            ScaledLinearEqKernel {
+                coeffs: terms.iter().map(|(_, c)| *c).collect(),
+                shift: offset - target_val,
+                inv_scale,
+            },
+        ),
+        Tie::Expr(nl) => Constraint::eq(
+            nl.inputs.clone(),
+            ScaledExprEqKernel {
+                inner: nl.clone(),
+                target: target_val,
+                inv_scale,
+            },
+        ),
     }
 }
