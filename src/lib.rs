@@ -105,6 +105,7 @@ pub mod bootstrap;
 pub mod component;
 pub mod confidence;
 pub mod constraints;
+pub mod deconv2d;
 pub mod error;
 pub mod expr;
 pub mod global;
@@ -117,6 +118,7 @@ pub mod objective;
 pub mod ode;
 pub mod odr;
 pub mod params;
+pub mod pde;
 pub mod prior;
 pub mod report;
 pub mod smoothing;
@@ -136,6 +138,10 @@ pub use confidence::{
     ConfidenceContour2D, ProfileContourGrid2D, ProfileInterval, ProfileOptions,
 };
 pub use constraints::{AugmentedLagrangian, Constraint};
+pub use deconv2d::{
+    Deconv2DReport, EdgePadding, FistaDeconvConfig, RlDeconvConfig, fista_deconv_2d,
+    richardson_lucy_2d, wiener_deconv_2d,
+};
 pub use error::{FitError, Result};
 pub use expr::{BinaryOp, GaussOrder, Model, bin_intervals, bin_intervals_2d};
 pub use global::{GlobalDataset, GlobalFit, GlobalFitReport};
@@ -149,6 +155,10 @@ pub use objective::{Loss, Objective, Weights};
 pub use ode::{OdeComponent, OdeConfig, OdeMethod, OdeSystem};
 pub use odr::{OdrBuilder, OdrMethod, OdrReport};
 pub use params::{DerivedId, ParamId, ParamKey, ParamMapping, Parameter, Parameters, Tie};
+pub use pde::{
+    Pde1DComponent, Pde1DConfig, Pde1DSystem, Pde2DComponent, Pde2DConfig, Pde2DSystem,
+    PdeBoundary,
+};
 pub use prior::{GridAxis, Prior};
 pub use report::{
     DerivedValue, FTestResult, FitDiagnostics, FitReport, FitSummary, KaastraGof, LrtResult,
