@@ -7,11 +7,11 @@ Every module, compiler layer, solver backend, statistical inference engine, and 
 | Subsystem | Architecture Map |
 |---|---|
 | Parameters, Ties, Constraints & Priors | [params-constraints-priors.md](architecture/params-constraints-priors.md) — `params`, `constraints`, `prior`, `error` |
-| Autodiff, ODEs, Operators & Bytecode Tape | [autodiff-and-tape.md](architecture/autodiff-and-tape.md) — `special`, `autodiff`, `component`, `ode`, `expr`, `tape` |
-| Models, Baselines, Multi-Output, Global & ODR | [models-multioutput-global.md](architecture/models-multioutput-global.md) — 11 `models/*`, `baseline`, `ode`, `multi_output`, `global`, `odr` |
+| Autodiff, ODEs/PDEs, Operators & Bytecode Tape | [autodiff-and-tape.md](architecture/autodiff-and-tape.md) — `special`, `autodiff`, `component`, `ode`, `pde`, `expr`, `tape` |
+| Models, Baselines, 2D Deconv, GPs, Global & ODR | [models-multioutput-global.md](architecture/models-multioutput-global.md) — 11 `models/*`, `baseline`, `ode`, `pde`, `deconv2d`, `gp`, `multi_output`, `global`, `odr` |
 | Objectives, Auto-Smoothing & 12 Solver Backends | [objectives-and-solvers.md](architecture/objectives-and-solvers.md) — `objective`, `smoothing`, `solver`, `solvers/common`, 12 solvers |
 | Inference, Profile Likelihood, MCMC/NUTS & Selection | [inference-sampling-selection.md](architecture/inference-sampling-selection.md) — `report`, `confidence`, `bootstrap`, `mcmc`, `nuts`, `model_selection` |
-| Batch Execution & Test Suites | [batch-and-tests.md](architecture/batch-and-tests.md) — `batch` (`rayon` thread-local `EvalScratch`) & 30 integration suites |
+| Batch Execution & Test Suites | [batch-and-tests.md](architecture/batch-and-tests.md) — `batch` (`rayon` thread-local `EvalScratch`) & 33 integration suites |
 
 ## End-to-End Runtime Execution Flows
 
@@ -20,7 +20,7 @@ Every module, compiler layer, solver backend, statistical inference engine, and 
 | **Compose → Compile → Solve → Report** | [compose-compile-solve.md](architecture/flows/compose-compile-solve.md) — DAG flattening, topological `ParamMapping`, zero-alloc `EvalScratch`, SVD covariance |
 | **Solver Dispatch, Auto-Smoothing, Meta-Solvers & Constraints** | [solver-dispatch-and-meta.md](architecture/flows/solver-dispatch-and-meta.md) — `FitBuilder` defaults, `fit_auto_smooth`, `VarPro` fallback, `NnlsLasso`, `AugmentedLagrangian`, `MultiStart`, `BasinHopping`, `DifferentialEvolution` |
 | **Uncertainty, Derived Profiles, Bootstrap, MCMC/NUTS & CV** | [uncertainty-and-sampling.md](architecture/flows/uncertainty-and-sampling.md) — 1D/2D & derived profile likelihood, 5 bootstrap modes, Goodman-Weare MCMC, dynamic NUTS HMC, K-Fold/LOO CV |
-| **Specialized Fits (Global · Multi-Output · ODR · Batch)** | [specialized-fits.md](architecture/flows/specialized-fits.md) — Shared/local datasets + local priors, `ChannelLeaf`, `ExactOdr`/`EffectiveVariance`, `rayon::map_init` |
+| **Specialized Fits (Global · Multi-Output · ODR · Batch · 2D Deconv · GP/Kriging)** | [specialized-fits.md](architecture/flows/specialized-fits.md) — Shared/local datasets + local priors, `ChannelLeaf`, `ExactOdr`/`EffectiveVariance`, `rayon::map_init`, 2D PSF restoration, Universal Kriging & `FITC` GPs |
 
 ---
 
@@ -28,11 +28,11 @@ Every module, compiler layer, solver backend, statistical inference engine, and 
 
 ```mermaid
 flowchart TD
-    subgraph API["1. Modeling, Baselines, ODEs & Parameterization"]
-        MOD["models/* (11 families incl. Hypermet & BSpline) + baseline.rs (snip · arpls) + ode.rs (OdeComponent / ode_component!) + PCHIP FixedCurve"]
-        EXPR["expr.rs (Model DAG: + - * / scalar ops · convolve / convolve_grid FFT · integrate_bins · warp_x · sum)"]
+    subgraph API["1. Modeling, Baselines, ODEs/PDEs, GPs & Parameterization"]
+        MOD["models/* (11 families incl. Hypermet · BSpline · TensorBSpline2D) + baseline.rs + ode.rs + pde.rs (Pde1D & Pde2D) + gp.rs (FixedGpComponent) + PCHIP FixedCurve"]
+        EXPR["expr.rs (Model DAG: + - * / scalar ops · 1D & 2D convolve / convolve_grid FFT · 1D & 2D integrate_bins · warp_x · sum)"]
         PAR["params.rs (Parameters · Tie / tie_expr! · BoundTransform · ParamMapping + log_jacobian_det_and_grad)"]
-        CON["prior.rs (serializable Prior variants / prior_expr!) + constraints.rs (Constraint / constraint_expr! · AugmentedLagrangian)"]
+        CON["prior.rs (serializable Prior variants incl. SmoothnessL2 & SmoothnessGrid2D / prior_expr!) + constraints.rs (Constraint · AugmentedLagrangian)"]
     end
 
     subgraph COMP["2. Zero-Allocation Compilation & Differentiation"]
@@ -48,11 +48,13 @@ flowchart TD
         SLVS["solvers/* (TrustRegionLm · Trf · PoissonFisher · SparseLm · NnlsLasso · VarPro · Lbfgs · LbfgsB · NelderMead · DiffEvol · MultiStart · BasinHopping)"]
     end
 
-    subgraph SPECIAL["4. Multi-Dataset, Multi-Output, ODR & Batch Wrappers"]
+    subgraph SPECIAL["4. Multi-Dataset, Multi-Output, ODR, 2D Deconv, GPs & Batch"]
         MULTI["multi_output.rs (MultiOutputModel · ComplexModel · ChannelLeaf)"]
         GLOB["global.rs (GlobalFit · GlobalDataset · shared + local params & local priors · Schur complement)"]
         ODR["odr.rs (OdrBuilder · ExactOdr 2x2 cov_xy · EffectiveVariance)"]
         BAT["batch.rs (fit_batch · fit_batch_heterogeneous · rayon thread-local EvalScratch)"]
+        DECONV["deconv2d.rs (richardson_lucy_2d RL/RL-TV · fista_deconv_2d L1/TV · wiener_deconv_2d · radix2_fft_2d)"]
+        GPMOD["gp.rs (GaussianProcess · GpKernel algebra · Universal Kriging · FITC sparse GP · analytic_loo_cv · fit_semiparametric GLS)"]
     end
 
     subgraph INFER["5. Reports, Uncertainty, Sampling & Model Selection"]
@@ -83,6 +85,8 @@ flowchart TD
     TAPE --> GLOB --> COM
     TAPE --> ODR --> SLVS
     TAPE --> BAT --> SLVS
+    EXPR --> DECONV
+    TAPE --> GPMOD --> FBLD
 
     REP --> CONF --> FBLD
     REP --> BOOT --> SLVS

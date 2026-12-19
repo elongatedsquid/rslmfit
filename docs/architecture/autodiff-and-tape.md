@@ -1,6 +1,6 @@
-# Autodiff, Special Math, ODEs, Operators & Bytecode Tape — Subsystem Map
+# Autodiff, Special Math, ODEs/PDEs, Operators & Bytecode Tape — Subsystem Map
 
-Covers `special.rs`, `autodiff.rs`, `component.rs`, `ode.rs`, `expr.rs`, and `tape.rs`: how algebraic model trees, ODE sensitivity integrators, and integral/warping operators compile into a `Send + Sync` flat bytecode tape paired with a zero-allocation `EvalScratch` slab.
+Covers `special.rs`, `autodiff.rs`, `component.rs`, `ode.rs`, `pde.rs`, `gp.rs` (`FixedGpComponent`), `expr.rs`, and `tape.rs`: how algebraic model trees, ODE and 1D/2D spatial PDE sensitivity integrators, GP posterior components, and 1D/2D integral/convolution/warping operators compile into a `Send + Sync` flat bytecode tape paired with a zero-allocation `EvalScratch` slab.
 
 ```mermaid
 flowchart TD
@@ -11,18 +11,19 @@ flowchart TD
         JET2["Jet2 (2nd-order directional jet for geodesic acceleration)"]
     end
 
-    subgraph COMP["Component Traits, ODEs & Adapters (component.rs · ode.rs)"]
+    subgraph COMP["Component Traits, ODEs, Spatial PDEs & Adapters (component.rs · ode.rs · pde.rs · gp.rs)"]
         SPEC["ParamSpec · DerivedSpec · BoundDerivedSpec · ParamLinearity (Linear vs Nonlinear for VarPro)"]
-        CT["Component trait (eval_f64 · eval_dual · eval_jet2 · eval_x_deriv_into · param_specs · bound_derived_specs)"]
+        CT["Component trait (eval_into · eval_and_jacobian_into · eval_jet2_into · eval_x_deriv_into · param_specs · bound_derived_specs)"]
         AK["AnalyticKernel trait + DualComponent adapter (auto-generates Dual & Jet2)"]
-        FD["FdComponent + FdMode (Forward / Central / Ridders FD) + PCHIP FixedCurve::from_xy (Extrapolation)"]
-        ODE["ode.rs :: OdeSystem + OdeComponent / ode_component! (OdeMethod Dopri5 & L-stable StiffTrBdf2 · Dual & Jet2 sensitivities)"]
+        FD["FdComponent + FdMode (Forward / Central / Ridders FD) + PCHIP FixedCurve::from_xy + FixedGpComponent"]
+        ODE["ode.rs :: OdeSystem + OdeComponent / ode_component! (Dopri5 & L-stable StiffTrBdf2 · Dual & Jet2 sensitivities)"]
+        PDE["pde.rs :: Pde1DSystem / Pde1DComponent (Rannacher Crank-Nicolson) & Pde2DSystem / Pde2DComponent (Peaceman-Rachford ADI) · Dual & Jet2"]
         MD["MapDomain (domain coordinate adapter X -> U)"]
     end
 
-    subgraph DAG["Algebraic Expression DAG (expr.rs)"]
-        NODE["ExprNode (Leaf Component · Neg · BinaryOp + - * / · Convolve1D quadrature & radix-2 FFT · BinIntegrate1D Gauss-Legendre · WarpX)"]
-        MODEL["Model (operators + - * / f64 ops · convolve / convolve_grid · integrate_bins · warp_x · sum · memoized collect_leaves · compile · fit)"]
+    subgraph DAG["Algebraic Expression DAG & 1D/2D Operators (expr.rs)"]
+        NODE["ExprNode (Leaf Component · Neg · BinaryOp + - * / · Convolve1D & Convolve2D radix-2 FFT · IntegrateBins & IntegrateBins2D Gauss-Legendre · WarpX)"]
+        MODEL["Model (operators + - * / f64 ops · convolve & convolve_2d · convolve_grid & convolve_grid_2d · integrate_bins & integrate_bins_2d · warp_x · sum · collect_leaves · compile · fit)"]
     end
 
     subgraph TAPE["Compiled Bytecode Tape (tape.rs)"]
@@ -44,6 +45,9 @@ flowchart TD
     ODE --> CT
     DUAL --> ODE
     JET2 --> ODE
+    PDE --> CT
+    DUAL --> PDE
+    JET2 --> PDE
     MD --> CT
 
     CT --> NODE --> MODEL

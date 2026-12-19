@@ -3,23 +3,32 @@
 //! Composable nonlinear model-fitting and optimization library in pure Rust
 //! (`lmfit`-inspired), featuring a zero-allocation compiled bytecode tape
 //! evaluator with DAG common subexpression elimination, built-in forward-mode
-//! autodiff ([`Dual`] & [`Jet2`]), ODE forward-sensitivity integration
-//! ([`OdeComponent`]), exact Poisson Cash / Wachter–Cash $W$-stat and
-//! generalized likelihood fitting, automatic REML/GCV/AICc smoothing
-//! ([`FitBuilder::fit_auto_smooth`]), and twelve pluggable optimization
-//! backends.
+//! autodiff ([`Dual`] & [`Jet2`]), ODE and 1D/2D spatial PDE forward-sensitivity
+//! integration ([`OdeComponent`], [`Pde1DComponent`], [`Pde2DComponent`]), 1D &
+//! 2D FFT convolution / finite-bin integration / 2D PSF image restoration
+//! ([`deconv2d`]), non-parametric Gaussian Processes / Universal Kriging /
+//! `FITC` sparse GPs ([`GaussianProcess`]), exact Poisson Cash / Wachter–Cash
+//! $W$-stat and generalized likelihood fitting, automatic REML/GCV/AICc
+//! smoothing ([`FitBuilder::fit_auto_smooth`]), and twelve pluggable
+//! optimization backends.
 //!
 //! ## Architecture
 //!
-//! 1. **Compose**: Build a [`Model`] from 11 built-in [`models`] families,
+//! 1. **Compose**: Build a [`Model`] from 11 built-in [`models`] families
+//!    (including 1D `BSpline` and 2D anisotropic `TensorBSpline2D`),
 //!    Dormand–Prince or stiff `TR-BDF2` [`OdeComponent`] dynamical systems
-//!    (`ode_component!`, [`OdeMethod`]), [`baseline`] estimators
+//!    (`ode_component!`, [`OdeMethod`]), Rannacher Crank–Nicolson 1D and
+//!    Peaceman–Rachford ADI 2D spatial PDEs ([`Pde1DComponent`],
+//!    [`Pde2DComponent`], `pde_1d_component!`, `pde_2d_component!`),
+//!    [`FixedGpComponent`] GP posteriors, [`baseline`] estimators
 //!    ([`baseline::snip`], [`baseline::arpls`]), or custom [`Component`] /
 //!    [`DualComponent`] / [`FdComponent`] / PCHIP [`FixedCurve`] leaves using
 //!    standard Rust operators (`+`, `-`, `*`, `/`, `+=`, `Iterator::sum`, scalar
-//!    ops, 1D quadrature or $O(M \log M)$ FFT convolution [`Model::convolve`] /
-//!    [`Model::convolve_grid`], finite-bin integration [`Model::integrate_bins`],
-//!    and coordinate warping [`Model::warp_x`]).
+//!    ops, 1D & 2D quadrature or radix-2 FFT convolution [`Model::convolve`] /
+//!    [`Model::convolve_grid`] / [`Model::convolve_2d`] /
+//!    [`Model::convolve_grid_2d`], 1D & 2D finite-bin/pixel integration
+//!    [`Model::integrate_bins`] / [`Model::integrate_bins_2d`], and coordinate
+//!    warping [`Model::warp_x`]).
 //! 2. **Parameterize**: Configure initial values, box bounds, fixed parameters,
 //!    linear or differentiable nonlinear [`Tie`] constraints (`tie_expr!`),
 //!    serializable MAP [`Prior`]s (`prior_expr!`), and general nonlinear

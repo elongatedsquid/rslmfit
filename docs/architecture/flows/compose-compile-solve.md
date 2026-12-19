@@ -13,7 +13,7 @@ sequenceDiagram
     participant COM as solvers/common.rs
 
     Note over USER,COM: 1. Compose & Parameterize
-    USER->>MOD: Combine Components / OdeComponent (+ - * / sum · convolve_grid · integrate_bins · warp_x)
+    USER->>MOD: Combine Components / OdeComponent / Pde1D & Pde2D / FixedGpComponent (+ - * / sum · 1D & 2D convolve_grid · 1D & 2D integrate_bins · warp_x)
     USER->>PARAMS: model.make_params() · set values, bounds, vary, Tie constraints
     USER->>BLD: model.fit(&params, &x, &y).weights(...).objective(...).priors(...).callback(...).solver(...)
 

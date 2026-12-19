@@ -13,7 +13,7 @@ flowchart TD
     end
 
     subgraph PRIORS["Priors & Regularization (prior.rs)"]
-        PR["Prior (serializable Gaussian · HalfNormal · LogNormal · StudentT · Laplace · Uniform · SmoothnessL2 · Custom / prior_expr!)"]
+        PR["Prior (serializable Gaussian · HalfNormal · LogNormal · StudentT · Laplace · Uniform · SmoothnessL2 · SmoothnessGrid2D + GridAxis · Custom / prior_expr!)"]
         PREVAL["Prior::validate · eval_priors_cost · add_priors_cost_and_grad · add_priors_normal_equations (IRLS) · add_priors_covariance_hessian"]
     end
 

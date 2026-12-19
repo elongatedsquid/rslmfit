@@ -6,7 +6,7 @@ Shows how `FitBuilder` selects default backends, how `FitBuilder::fit_auto_smoot
 flowchart TD
     START["FitBuilder::run() or fit_auto_smooth(AutoSmoothConfig)"]
     SMOOTH{"fit_auto_smooth?"}
-    SM_LOOP["Outer Fellner-Schall REML / Nelder-Mead GCV or AICc loop updating Prior::SmoothnessL2 / Gaussian scales"]
+    SM_LOOP["Outer Fellner-Schall REML / Nelder-Mead GCV or AICc loop updating Prior::SmoothnessL2 / SmoothnessGrid2D / Gaussian scales"]
     EXP{"Explicit solver set?"}
     OBJ_CHK{"Objective == PoissonCash or PoissonWStat?"}
 
