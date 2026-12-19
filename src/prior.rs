@@ -99,6 +99,19 @@ macro_rules! prior_expr {
     }};
 }
 
+/// Axis direction for a 2D tensor-grid finite-difference roughness penalty
+/// ([`Prior::SmoothnessGrid2D`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum GridAxis {
+    /// Differences along horizontal $x$ index (`0..nx`) for each fixed $y$ row (`0..ny`),
+    /// assuming row-major layout `idx = iy * nx + ix`.
+    X,
+    /// Differences along vertical $y$ index (`0..ny`) for each fixed $x$ column (`0..nx`),
+    /// assuming row-major layout `idx = iy * nx + ix`.
+    Y,
+}
+
 /// Differentiable negative log-prior / regularization penalty $U(\theta)$ added to
 /// the scalar minimization objective ($\text{cost} \leftarrow \text{cost} + U(\theta)$).
 #[derive(Debug, Clone)]
@@ -176,6 +189,25 @@ pub enum Prior {
         /// Penalty weight $\lambda \ge 0$.
         lambda: f64,
     },
+    /// 2D tensor-grid finite-difference smoothness penalty (Eilers & Marx 2003; Wood 2006)
+    /// summing 1st- or 2nd-order differences across all rows (`GridAxis::X`) or all columns
+    /// (`GridAxis::Y`) of a row-major `ny x nx` parameter grid under a single directional
+    /// smoothing parameter $\lambda \ge 0$ (optimized automatically by
+    /// [`FitBuilder::fit_auto_smooth`](crate::solver::FitBuilder::fit_auto_smooth)).
+    SmoothnessGrid2D {
+        /// Row-major (`ny` rows of `nx` columns, length `nx * ny`) parameter names.
+        params: Vec<String>,
+        /// Grid column count along $x$.
+        nx: usize,
+        /// Grid row count along $y$.
+        ny: usize,
+        /// Difference direction (`GridAxis::X` or `GridAxis::Y`).
+        axis: GridAxis,
+        /// Difference order (`1` or `2`).
+        order: usize,
+        /// Directional roughness weight $\lambda \ge 0$.
+        lambda: f64,
+    },
     /// Arbitrary differentiable negative log-prior $U(\theta)$ evaluated over `f64`, `Dual`, and `Jet2`.
     Custom(NonlinearTie),
 }
@@ -215,6 +247,14 @@ enum SerializablePrior {
     },
     SmoothnessL2 {
         params: Vec<String>,
+        order: usize,
+        lambda: f64,
+    },
+    SmoothnessGrid2D {
+        params: Vec<String>,
+        nx: usize,
+        ny: usize,
+        axis: GridAxis,
         order: usize,
         lambda: f64,
     },
@@ -268,6 +308,21 @@ impl Serialize for Prior {
                 order: *order,
                 lambda: *lambda,
             },
+            Self::SmoothnessGrid2D {
+                params,
+                nx,
+                ny,
+                axis,
+                order,
+                lambda,
+            } => SerializablePrior::SmoothnessGrid2D {
+                params: params.clone(),
+                nx: *nx,
+                ny: *ny,
+                axis: *axis,
+                order: *order,
+                lambda: *lambda,
+            },
             Self::Custom(_) => {
                 return Err(serde::ser::Error::custom(
                     "Prior::Custom closures cannot be serialized",
@@ -316,6 +371,21 @@ impl<'de> Deserialize<'de> for Prior {
                 order,
                 lambda,
             },
+            SerializablePrior::SmoothnessGrid2D {
+                params,
+                nx,
+                ny,
+                axis,
+                order,
+                lambda,
+            } => Self::SmoothnessGrid2D {
+                params,
+                nx,
+                ny,
+                axis,
+                order,
+                lambda,
+            },
         })
     }
 }
@@ -342,6 +412,29 @@ impl Prior {
                 .into_iter()
                 .map(|k| k.as_param_name().to_owned())
                 .collect(),
+            order,
+            lambda,
+        }
+    }
+
+    /// Construct a 2D tensor-grid directional L2 smoothness penalty (`GridAxis::X` or `GridAxis::Y`,
+    /// order `1` or `2`) over a row-major `ny x nx` parameter grid (Eilers & Marx 2003; Wood 2006).
+    pub fn smoothness_grid_2d<K: ParamKey>(
+        params: impl IntoIterator<Item = K>,
+        nx: usize,
+        ny: usize,
+        axis: GridAxis,
+        order: usize,
+        lambda: f64,
+    ) -> Self {
+        Self::SmoothnessGrid2D {
+            params: params
+                .into_iter()
+                .map(|k| k.as_param_name().to_owned())
+                .collect(),
+            nx,
+            ny,
+            axis,
             order,
             lambda,
         }
@@ -518,6 +611,45 @@ impl Prior {
                     check_param(name)?;
                 }
             }
+            Self::SmoothnessGrid2D {
+                params,
+                nx,
+                ny,
+                axis,
+                order,
+                lambda,
+            } => {
+                if !lambda.is_finite() {
+                    return Err(FitError::NonFiniteInput("prior smoothness_grid_2d lambda"));
+                }
+                if *lambda < 0.0 {
+                    return Err(FitError::InvalidConfig(
+                        "Prior::SmoothnessGrid2D lambda must be non-negative",
+                    ));
+                }
+                if *order != 1 && *order != 2 {
+                    return Err(FitError::InvalidConfig(
+                        "Prior::SmoothnessGrid2D order must be 1 or 2",
+                    ));
+                }
+                if *nx == 0 || *ny == 0 || params.len() != nx.saturating_mul(*ny) {
+                    return Err(FitError::InvalidConfig(
+                        "Prior::SmoothnessGrid2D requires params.len() == nx * ny with nx, ny >= 1",
+                    ));
+                }
+                let line_len = match axis {
+                    GridAxis::X => *nx,
+                    GridAxis::Y => *ny,
+                };
+                if line_len <= *order {
+                    return Err(FitError::InvalidConfig(
+                        "Prior::SmoothnessGrid2D axis dimension must exceed difference order",
+                    ));
+                }
+                for name in params {
+                    check_param(name)?;
+                }
+            }
             Self::Custom(nl) => {
                 for name in &nl.inputs {
                     check_param(name)?;
@@ -525,6 +657,58 @@ impl Prior {
             }
         }
         Ok(())
+    }
+}
+
+/// Extract 1D ordered parameter-index lines along `axis` from a row-major `ny x nx` grid.
+pub(crate) fn extract_grid_2d_index_lines(
+    params: &[String],
+    nx: usize,
+    ny: usize,
+    axis: GridAxis,
+    mapping: &ParamMapping,
+) -> Result<Vec<Vec<usize>>> {
+    if nx == 0 || ny == 0 || params.len() != nx.saturating_mul(ny) {
+        return Err(FitError::InvalidConfig(
+            "Prior::SmoothnessGrid2D requires params.len() == nx * ny",
+        ));
+    }
+    let flat: Vec<usize> = params
+        .iter()
+        .map(|n| {
+            mapping
+                .index_of(n)
+                .ok_or_else(|| FitError::UnknownParameter(n.clone()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let lines = match axis {
+        GridAxis::X => (0..ny)
+            .map(|iy| flat[iy * nx..(iy + 1) * nx].to_vec())
+            .collect(),
+        GridAxis::Y => (0..nx)
+            .map(|ix| (0..ny).map(|iy| flat[iy * nx + ix]).collect())
+            .collect(),
+    };
+    Ok(lines)
+}
+
+#[inline]
+const fn grid_2d_diff_rows(nx: usize, ny: usize, axis: GridAxis, order: usize) -> usize {
+    match axis {
+        GridAxis::X => {
+            if nx > order {
+                ny.saturating_mul(nx - order)
+            } else {
+                0
+            }
+        }
+        GridAxis::Y => {
+            if ny > order {
+                nx.saturating_mul(ny - order)
+            } else {
+                0
+            }
+        }
     }
 }
 
@@ -634,6 +818,42 @@ pub(crate) fn eval_priors_cost(
                         return Err(FitError::InvalidConfig(
                             "Prior::SmoothnessL2 order must be 1 or 2",
                         ));
+                    }
+                }
+                total = (0.5 * lambda).mul_add(sum_sq, total);
+            }
+            Prior::SmoothnessGrid2D {
+                params,
+                nx,
+                ny,
+                axis,
+                order,
+                lambda,
+            } => {
+                if *lambda == 0.0 {
+                    continue;
+                }
+                let lines = extract_grid_2d_index_lines(params, *nx, *ny, *axis, mapping)?;
+                let mut sum_sq = 0.0_f64;
+                for idxs in &lines {
+                    match *order {
+                        1 => {
+                            for w in idxs.windows(2) {
+                                let d = theta[w[1]] - theta[w[0]];
+                                sum_sq = d.mul_add(d, sum_sq);
+                            }
+                        }
+                        2 => {
+                            for w in idxs.windows(3) {
+                                let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                                sum_sq = d.mul_add(d, sum_sq);
+                            }
+                        }
+                        _ => {
+                            return Err(FitError::InvalidConfig(
+                                "Prior::SmoothnessGrid2D order must be 1 or 2",
+                            ));
+                        }
                     }
                 }
                 total = (0.5 * lambda).mul_add(sum_sq, total);
@@ -812,6 +1032,55 @@ pub(crate) fn add_priors_cost_and_grad(
                         return Err(FitError::InvalidConfig(
                             "Prior::SmoothnessL2 order must be 1 or 2",
                         ));
+                    }
+                }
+                total = (0.5 * lambda).mul_add(sum_sq, total);
+            }
+            Prior::SmoothnessGrid2D {
+                params,
+                nx,
+                ny,
+                axis,
+                order,
+                lambda,
+            } => {
+                if *lambda == 0.0 {
+                    continue;
+                }
+                let lines = extract_grid_2d_index_lines(params, *nx, *ny, *axis, mapping)?;
+                let mut sum_sq = 0.0_f64;
+                for idxs in &lines {
+                    match *order {
+                        1 => {
+                            for w in idxs.windows(2) {
+                                let d = theta[w[1]] - theta[w[0]];
+                                sum_sq = d.mul_add(d, sum_sq);
+                                let ld = lambda * d;
+                                for (f, g) in grad_out.iter_mut().enumerate() {
+                                    let dm = m_jac[f * n_total + w[1]] - m_jac[f * n_total + w[0]];
+                                    *g = ld.mul_add(dm, *g);
+                                }
+                            }
+                        }
+                        2 => {
+                            for w in idxs.windows(3) {
+                                let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                                sum_sq = d.mul_add(d, sum_sq);
+                                let ld = lambda * d;
+                                for (f, g) in grad_out.iter_mut().enumerate() {
+                                    let dm = (-2.0_f64).mul_add(
+                                        m_jac[f * n_total + w[1]],
+                                        m_jac[f * n_total + w[2]] + m_jac[f * n_total + w[0]],
+                                    );
+                                    *g = ld.mul_add(dm, *g);
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err(FitError::InvalidConfig(
+                                "Prior::SmoothnessGrid2D order must be 1 or 2",
+                            ));
+                        }
                     }
                 }
                 total = (0.5 * lambda).mul_add(sum_sq, total);
@@ -1093,6 +1362,70 @@ fn add_priors_normal_equations_inner(
                     }
                 }
             }
+            Prior::SmoothnessGrid2D {
+                params,
+                nx,
+                ny,
+                axis,
+                order,
+                lambda,
+            } => {
+                if *lambda == 0.0 {
+                    continue;
+                }
+                let sqrt_l = lambda.sqrt();
+                let lines = extract_grid_2d_index_lines(params, *nx, *ny, *axis, mapping)?;
+                let mut row_j = vec![0.0_f64; p];
+                for idxs in &lines {
+                    match *order {
+                        1 => {
+                            for w in idxs.windows(2) {
+                                let r = -sqrt_l * (theta[w[1]] - theta[w[0]]);
+                                total = 0.5f64.mul_add(r * r, total);
+                                for (c, slot) in row_j.iter_mut().enumerate() {
+                                    *slot = sqrt_l
+                                        * (m_jac[c * n_total + w[1]] - m_jac[c * n_total + w[0]]);
+                                }
+                                for c in 0..p {
+                                    rhs[c] = row_j[c].mul_add(r, rhs[c]);
+                                    for k in c..p {
+                                        let v = row_j[c].mul_add(row_j[k], h_mat[(c, k)]);
+                                        h_mat[(c, k)] = v;
+                                        h_mat[(k, c)] = v;
+                                    }
+                                }
+                            }
+                        }
+                        2 => {
+                            for w in idxs.windows(3) {
+                                let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                                let r = -sqrt_l * d;
+                                total = 0.5f64.mul_add(r * r, total);
+                                for (c, slot) in row_j.iter_mut().enumerate() {
+                                    *slot = sqrt_l
+                                        * (-2.0_f64).mul_add(
+                                            m_jac[c * n_total + w[1]],
+                                            m_jac[c * n_total + w[2]] + m_jac[c * n_total + w[0]],
+                                        );
+                                }
+                                for c in 0..p {
+                                    rhs[c] = row_j[c].mul_add(r, rhs[c]);
+                                    for k in c..p {
+                                        let v = row_j[c].mul_add(row_j[k], h_mat[(c, k)]);
+                                        h_mat[(c, k)] = v;
+                                        h_mat[(k, c)] = v;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err(FitError::InvalidConfig(
+                                "Prior::SmoothnessGrid2D order must be 1 or 2",
+                            ));
+                        }
+                    }
+                }
+            }
             Prior::Custom(nl) => {
                 // Exact gradient + full p x p Jet2-polarized Hessian (PSD-projected)
                 let idxs: Vec<usize> = nl
@@ -1180,6 +1513,16 @@ pub(crate) fn count_quadratic_prior_rows(priors: &[Prior]) -> usize {
             } if *lambda > 0.0 && params.len() > *order => {
                 rows += params.len() - order;
             }
+            Prior::SmoothnessGrid2D {
+                params,
+                nx,
+                ny,
+                axis,
+                order,
+                lambda,
+            } if *lambda > 0.0 && params.len() == nx.saturating_mul(*ny) => {
+                rows += grid_2d_diff_rows(*nx, *ny, *axis, *order);
+            }
             _ => {}
         }
     }
@@ -1205,6 +1548,16 @@ pub(crate) fn count_effective_prior_terms(priors: &[Prior]) -> usize {
                 lambda,
             } if *lambda > 0.0 && params.len() > *order => {
                 terms += params.len() - order;
+            }
+            Prior::SmoothnessGrid2D {
+                params,
+                nx,
+                ny,
+                axis,
+                order,
+                lambda,
+            } if *lambda > 0.0 && params.len() == nx.saturating_mul(*ny) => {
+                terms += grid_2d_diff_rows(*nx, *ny, *axis, *order);
             }
             _ => {}
         }
@@ -1311,6 +1664,57 @@ pub(crate) fn append_quadratic_prior_rows(
                         return Err(FitError::InvalidConfig(
                             "Prior::SmoothnessL2 order must be 1 or 2",
                         ));
+                    }
+                }
+            }
+            Prior::SmoothnessGrid2D {
+                params,
+                nx,
+                ny,
+                axis,
+                order,
+                lambda,
+            } => {
+                if *lambda == 0.0 {
+                    continue;
+                }
+                let sqrt_l = lambda.sqrt();
+                let lines = extract_grid_2d_index_lines(params, *nx, *ny, *axis, mapping)?;
+                for idxs in &lines {
+                    match *order {
+                        1 => {
+                            for w in idxs.windows(2) {
+                                let r = -sqrt_l * (theta[w[1]] - theta[w[0]]);
+                                rw_vec[row] = r;
+                                for c in 0..p {
+                                    jw_mat[(row, c)] = sqrt_l
+                                        * (m_jac[c * n_total + w[1]] - m_jac[c * n_total + w[0]]);
+                                }
+                                total = 0.5f64.mul_add(r * r, total);
+                                row += 1;
+                            }
+                        }
+                        2 => {
+                            for w in idxs.windows(3) {
+                                let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                                let r = -sqrt_l * d;
+                                rw_vec[row] = r;
+                                for c in 0..p {
+                                    jw_mat[(row, c)] = sqrt_l
+                                        * (-2.0_f64).mul_add(
+                                            m_jac[c * n_total + w[1]],
+                                            m_jac[c * n_total + w[2]] + m_jac[c * n_total + w[0]],
+                                        );
+                                }
+                                total = 0.5f64.mul_add(r * r, total);
+                                row += 1;
+                            }
+                        }
+                        _ => {
+                            return Err(FitError::InvalidConfig(
+                                "Prior::SmoothnessGrid2D order must be 1 or 2",
+                            ));
+                        }
                     }
                 }
             }

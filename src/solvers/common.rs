@@ -917,7 +917,10 @@ pub fn priors_are_quadratic(priors: &[Prior]) -> bool {
     priors.iter().all(|p| {
         matches!(
             p,
-            Prior::Gaussian { .. } | Prior::HalfNormal { .. } | Prior::SmoothnessL2 { .. }
+            Prior::Gaussian { .. }
+                | Prior::HalfNormal { .. }
+                | Prior::SmoothnessL2 { .. }
+                | Prior::SmoothnessGrid2D { .. }
         )
     })
 }

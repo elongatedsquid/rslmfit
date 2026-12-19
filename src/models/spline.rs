@@ -620,3 +620,407 @@ impl Component<f64> for BSpline {
 }
 
 impl_model_ops!(BSpline);
+
+fn coeff_2d_name(ix: usize, iy: usize) -> &'static str {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(usize, usize), &'static str>>> = OnceLock::new();
+    let mutex = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&s) = guard.get(&(ix, iy)) {
+        return s;
+    }
+    let leaked: &'static str = Box::leak(format!("c{iy}_{ix}").into_boxed_str());
+    guard.insert((ix, iy), leaked);
+    leaked
+}
+
+/// Two-dimensional arbitrary-degree tensor-product B-spline surface and anisotropic
+/// penalized P-spline component
+/// $S(x, y) = \sum_{j=0}^{K_y - 1} \sum_{i=0}^{K_x - 1} c_{j,i} B_{i, d_x}(x) B_{j, d_y}(y)$.
+///
+/// All $K_x \times K_y$ control weights are declared [`ParamLinearity::Linear`], enabling
+/// exact variable-projection elimination via [`crate::VarPro`], sparse normal-equation
+/// assembly via [`crate::SparseLm`], and automatic anisotropic $(\hat{\lambda}_x, \hat{\lambda}_y)$
+/// REML / GCV / AICc selection via [`TensorBSpline2D::smoothness_priors`] +
+/// [`crate::FitBuilder::fit_auto_smooth`].
+///
+/// # References
+/// - Eilers, P. H. C., & Marx, B. D. (2003), *"Multivariate calibration with temperature
+///   interaction using two-dimensional penalized signal regression"*, *Chemometrics Intell.
+///   Lab. Syst.* 66(2), 159–174 (<https://doi.org/10.1016/S0169-7439(03)00029-7>).
+/// - Wood, S. N. (2006), *"Low-rank scale-invariant tensor product smooths for generalized
+///   additive mixed models"*, *Biometrics* 62(4), 1025–1036
+///   (<https://doi.org/10.1111/j.1541-0420.2006.00574.x>).
+#[derive(Debug, Clone)]
+pub struct TensorBSpline2D {
+    prefix: String,
+    axis_x: BSpline,
+    axis_y: BSpline,
+    specs: Vec<ParamSpec>,
+}
+
+impl TensorBSpline2D {
+    /// Construct a 2D tensor-product B-spline from explicit knot vectors and degrees along $x$ and $y$.
+    pub fn new(
+        prefix: impl Into<String>,
+        knots_x: Vec<f64>,
+        degree_x: usize,
+        knots_y: Vec<f64>,
+        degree_y: usize,
+    ) -> Result<Self> {
+        let prefix = prefix.into();
+        let axis_x = BSpline::new("", knots_x, degree_x)?;
+        let axis_y = BSpline::new("", knots_y, degree_y)?;
+        let nx = axis_x.n_basis;
+        let ny = axis_y.n_basis;
+        let mut specs = Vec::with_capacity(nx * ny);
+        for iy in 0..ny {
+            for ix in 0..nx {
+                specs.push(ParamSpec::new(
+                    coeff_2d_name(ix, iy),
+                    0.0,
+                    ParamLinearity::Linear,
+                ));
+            }
+        }
+        Ok(Self {
+            prefix,
+            axis_x,
+            axis_y,
+            specs,
+        })
+    }
+
+    /// Construct a clamped uniform 2D tensor-product B-spline over `[x_min, x_max] x [y_min, y_max]`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "2D uniform tensor B-spline naturally takes prefix, x bounds/count/degree, and y bounds/count/degree"
+    )]
+    pub fn uniform(
+        prefix: impl Into<String>,
+        x_min: f64,
+        x_max: f64,
+        nx: usize,
+        degree_x: usize,
+        y_min: f64,
+        y_max: f64,
+        ny: usize,
+        degree_y: usize,
+    ) -> Result<Self> {
+        let prefix = prefix.into();
+        let axis_x = BSpline::uniform("", x_min, x_max, nx, degree_x)?;
+        let axis_y = BSpline::uniform("", y_min, y_max, ny, degree_y)?;
+        let mut specs = Vec::with_capacity(nx * ny);
+        for iy in 0..ny {
+            for ix in 0..nx {
+                specs.push(ParamSpec::new(
+                    coeff_2d_name(ix, iy),
+                    0.0,
+                    ParamLinearity::Linear,
+                ));
+            }
+        }
+        Ok(Self {
+            prefix,
+            axis_x,
+            axis_y,
+            specs,
+        })
+    }
+
+    /// Shorthand for a clamped bicubic (`degree_x = 3, degree_y = 3`) uniform 2D tensor B-spline.
+    pub fn cubic_uniform(
+        prefix: impl Into<String>,
+        x_min: f64,
+        x_max: f64,
+        nx: usize,
+        y_min: f64,
+        y_max: f64,
+        ny: usize,
+    ) -> Result<Self> {
+        Self::uniform(prefix, x_min, x_max, nx, 3, y_min, y_max, ny, 3)
+    }
+
+    /// Configure out-of-domain evaluation behavior ([`BoundaryMode::Zero`] or [`BoundaryMode::Clamp`])
+    /// along both axes.
+    #[must_use]
+    pub fn with_boundary_mode(mut self, mode: BoundaryMode) -> Self {
+        self.axis_x = self.axis_x.with_boundary_mode(mode);
+        self.axis_y = self.axis_y.with_boundary_mode(mode);
+        self
+    }
+
+    /// Number of basis functions along $x$.
+    #[inline]
+    pub const fn nx(&self) -> usize {
+        self.axis_x.n_basis
+    }
+
+    /// Number of basis functions along $y$.
+    #[inline]
+    pub const fn ny(&self) -> usize {
+        self.axis_y.n_basis
+    }
+
+    /// Total number of 2D tensor control weights (`nx * ny`).
+    #[inline]
+    pub const fn n_basis(&self) -> usize {
+        self.axis_x.n_basis * self.axis_y.n_basis
+    }
+
+    /// Polynomial degree along $x$.
+    #[inline]
+    pub const fn degree_x(&self) -> usize {
+        self.axis_x.degree
+    }
+
+    /// Polynomial degree along $y$.
+    #[inline]
+    pub const fn degree_y(&self) -> usize {
+        self.axis_y.degree
+    }
+
+    /// Fallibly return the parameter handle for control weight `(ix, iy)`.
+    pub fn try_coeff(&self, ix: usize, iy: usize) -> Option<ParamId> {
+        (ix < self.nx() && iy < self.ny()).then(|| self.param_id(coeff_2d_name(ix, iy)))
+    }
+
+    /// Parameter handle for control weight `(ix, iy)` (`0 <= ix < nx`, `0 <= iy < ny`).
+    ///
+    /// # Panics
+    /// Panics if `ix >= nx` or `iy >= ny`.
+    pub fn coeff(&self, ix: usize, iy: usize) -> ParamId {
+        self.try_coeff(ix, iy).unwrap_or_else(|| {
+            panic!(
+                "TensorBSpline2D::coeff({ix}, {iy}) out of bounds for {}x{}",
+                self.nx(),
+                self.ny()
+            )
+        })
+    }
+
+    /// Ordered row-major (`iy * nx + ix`) parameter handles for all `nx * ny` control weights.
+    pub fn coeffs_row_major(&self) -> Vec<ParamId> {
+        let mut out = Vec::with_capacity(self.n_basis());
+        for iy in 0..self.ny() {
+            for ix in 0..self.nx() {
+                out.push(self.coeff(ix, iy));
+            }
+        }
+        out
+    }
+
+    /// Construct anisotropic $x$- and $y$-axis [`crate::Prior::SmoothnessGrid2D`] penalties
+    /// (Eilers & Marx 2003; Wood 2006) compatible with [`crate::FitBuilder::priors`] and
+    /// [`crate::FitBuilder::fit_auto_smooth`].
+    pub fn smoothness_priors(
+        &self,
+        order: usize,
+        lambda_x: f64,
+        lambda_y: f64,
+    ) -> [crate::Prior; 2] {
+        let coeffs = self.coeffs_row_major();
+        let nx = self.nx();
+        let ny = self.ny();
+        [
+            crate::Prior::smoothness_grid_2d(
+                coeffs.clone(),
+                nx,
+                ny,
+                crate::prior::GridAxis::X,
+                order,
+                lambda_x,
+            ),
+            crate::Prior::smoothness_grid_2d(
+                coeffs,
+                nx,
+                ny,
+                crate::prior::GridAxis::Y,
+                order,
+                lambda_y,
+            ),
+        ]
+    }
+}
+
+impl Component<[f64; 2]> for TensorBSpline2D {
+    fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    fn kind_name(&self) -> &'static str {
+        "TensorBSpline2D"
+    }
+
+    fn param_specs(&self) -> &[ParamSpec] {
+        &self.specs
+    }
+
+    fn guess(&self, xy: &[[f64; 2]], z: &[f64], params: &mut Parameters) {
+        if xy.is_empty() || xy.len() != z.len() {
+            return;
+        }
+        let m = xy.len();
+        let nx = self.nx();
+        let ny = self.ny();
+        let k = nx * ny;
+        let mut design = DMatrix::<f64>::zeros(m, k);
+        let mut bx = vec![0.0_f64; nx];
+        let mut by = vec![0.0_f64; ny];
+        for (i, &[xi, yi]) in xy.iter().enumerate() {
+            self.axis_x.eval_basis(xi, &mut bx);
+            self.axis_y.eval_basis(yi, &mut by);
+            for (iy, &vy) in by.iter().enumerate() {
+                if vy == 0.0 {
+                    continue;
+                }
+                let row_off = iy * nx;
+                for (ix, &vx) in bx.iter().enumerate() {
+                    if vx != 0.0 {
+                        design[(i, row_off + ix)] = vx * vy;
+                    }
+                }
+            }
+        }
+        if let Some(coeffs) = ols_svd_solve(design, z) {
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    drop(params.set(self.coeff(ix, iy), coeffs[iy * nx + ix]));
+                }
+            }
+        }
+    }
+
+    fn eval_into(&self, xy: &[[f64; 2]], p: &[f64], out: &mut [f64]) {
+        let dx = self.axis_x.degree;
+        let dy = self.axis_y.degree;
+        let nx = self.nx();
+        let mut bx = vec![0.0_f64; dx + 1];
+        let mut lx = vec![0.0_f64; dx + 1];
+        let mut rx = vec![0.0_f64; dx + 1];
+        let mut by = vec![0.0_f64; dy + 1];
+        let mut ly = vec![0.0_f64; dy + 1];
+        let mut ry = vec![0.0_f64; dy + 1];
+
+        for (i, &[xi, yi]) in xy.iter().enumerate() {
+            let (Some((sx, xe)), Some((sy, ye))) =
+                (self.axis_x.find_span(xi), self.axis_y.find_span(yi))
+            else {
+                out[i] = 0.0;
+                continue;
+            };
+            self.axis_x
+                .eval_nonzero_basis(xe, sx, &mut bx, &mut lx, &mut rx);
+            self.axis_y
+                .eval_nonzero_basis(ye, sy, &mut by, &mut ly, &mut ry);
+            let x0 = sx - dx;
+            let y0 = sy - dy;
+            let mut sum = 0.0_f64;
+            for (ry_i, &b_y) in by.iter().enumerate() {
+                let row_off = (y0 + ry_i) * nx + x0;
+                let mut row_sum = 0.0_f64;
+                for (rx_i, &b_x) in bx.iter().enumerate() {
+                    row_sum = p[row_off + rx_i].mul_add(b_x, row_sum);
+                }
+                sum = b_y.mul_add(row_sum, sum);
+            }
+            out[i] = sum;
+        }
+    }
+
+    fn eval_and_jacobian_into(
+        &self,
+        xy: &[[f64; 2]],
+        p: &[f64],
+        out: &mut [f64],
+        jac_col_major: &mut [f64],
+    ) -> bool {
+        let m = xy.len();
+        let dx = self.axis_x.degree;
+        let dy = self.axis_y.degree;
+        let nx = self.nx();
+        let n_tot = self.n_basis();
+        jac_col_major[..m * n_tot].fill(0.0);
+
+        let mut bx = vec![0.0_f64; dx + 1];
+        let mut lx = vec![0.0_f64; dx + 1];
+        let mut rx = vec![0.0_f64; dx + 1];
+        let mut by = vec![0.0_f64; dy + 1];
+        let mut ly = vec![0.0_f64; dy + 1];
+        let mut ry = vec![0.0_f64; dy + 1];
+
+        for (i, &[xi, yi]) in xy.iter().enumerate() {
+            let (Some((sx, xe)), Some((sy, ye))) =
+                (self.axis_x.find_span(xi), self.axis_y.find_span(yi))
+            else {
+                out[i] = 0.0;
+                continue;
+            };
+            self.axis_x
+                .eval_nonzero_basis(xe, sx, &mut bx, &mut lx, &mut rx);
+            self.axis_y
+                .eval_nonzero_basis(ye, sy, &mut by, &mut ly, &mut ry);
+            let x0 = sx - dx;
+            let y0 = sy - dy;
+            let mut sum = 0.0_f64;
+            for (ry_i, &b_y) in by.iter().enumerate() {
+                let row_off = (y0 + ry_i) * nx + x0;
+                for (rx_i, &b_x) in bx.iter().enumerate() {
+                    let col = row_off + rx_i;
+                    let w = b_x * b_y;
+                    jac_col_major[col * m + i] = w;
+                    sum = p[col].mul_add(w, sum);
+                }
+            }
+            out[i] = sum;
+        }
+        true
+    }
+
+    fn eval_jet2_into(&self, xy: &[[f64; 2]], local_jets: &[Jet2], out: &mut [Jet2]) -> bool {
+        let dx = self.axis_x.degree;
+        let dy = self.axis_y.degree;
+        let nx = self.nx();
+        let mut bx = vec![0.0_f64; dx + 1];
+        let mut lx = vec![0.0_f64; dx + 1];
+        let mut rx = vec![0.0_f64; dx + 1];
+        let mut by = vec![0.0_f64; dy + 1];
+        let mut ly = vec![0.0_f64; dy + 1];
+        let mut ry = vec![0.0_f64; dy + 1];
+
+        for (i, &[xi, yi]) in xy.iter().enumerate() {
+            let (Some((sx, xe)), Some((sy, ye))) =
+                (self.axis_x.find_span(xi), self.axis_y.find_span(yi))
+            else {
+                out[i] = Jet2::constant(0.0);
+                continue;
+            };
+            self.axis_x
+                .eval_nonzero_basis(xe, sx, &mut bx, &mut lx, &mut rx);
+            self.axis_y
+                .eval_nonzero_basis(ye, sy, &mut by, &mut ly, &mut ry);
+            let x0 = sx - dx;
+            let y0 = sy - dy;
+            let mut v = 0.0_f64;
+            let mut d1 = 0.0_f64;
+            let mut d2 = 0.0_f64;
+            for (ry_i, &b_y) in by.iter().enumerate() {
+                let row_off = (y0 + ry_i) * nx + x0;
+                for (rx_i, &b_x) in bx.iter().enumerate() {
+                    let w = b_x * b_y;
+                    let jet = local_jets[row_off + rx_i];
+                    v = jet.val.mul_add(w, v);
+                    d1 = jet.d1.mul_add(w, d1);
+                    d2 = jet.d2.mul_add(w, d2);
+                }
+            }
+            out[i] = Jet2::new(v, d1, d2);
+        }
+        true
+    }
+}
+
+impl_model_ops!(TensorBSpline2D, [f64; 2]);

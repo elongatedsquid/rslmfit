@@ -151,10 +151,10 @@ pub struct AutoSmoothReport<X: Copy + Send + Sync + 'static = f64> {
     pub outer_iters: usize,
 }
 
-/// Metadata for a single `Prior::SmoothnessL2` term inside `priors`.
+/// Metadata for a single `Prior::SmoothnessL2` or `Prior::SmoothnessGrid2D` term inside `priors`.
 struct SmoothTermSpec {
     prior_idx: usize,
-    param_indices: Vec<usize>,
+    lines: Vec<Vec<usize>>,
     order: usize,
 }
 
@@ -168,31 +168,40 @@ impl SmoothTermSpec {
         n_total: usize,
         p: usize,
     ) -> (DMatrix<f64>, f64, f64) {
-        let n_rows = self.param_indices.len().saturating_sub(self.order);
+        let n_rows: usize = self
+            .lines
+            .iter()
+            .map(|line| line.len().saturating_sub(self.order))
+            .sum();
         let mut b_mat = DMatrix::<f64>::zeros(n_rows, p);
         let mut quad = 0.0_f64;
+        let mut r = 0_usize;
 
-        match self.order {
-            1 => {
-                for (r, w) in self.param_indices.windows(2).enumerate() {
-                    let d = theta[w[1]] - theta[w[0]];
-                    quad = d.mul_add(d, quad);
-                    for c in 0..p {
-                        let off = c * n_total;
-                        b_mat[(r, c)] = m_jac[off + w[1]] - m_jac[off + w[0]];
+        for line in &self.lines {
+            match self.order {
+                1 => {
+                    for w in line.windows(2) {
+                        let d = theta[w[1]] - theta[w[0]];
+                        quad = d.mul_add(d, quad);
+                        for c in 0..p {
+                            let off = c * n_total;
+                            b_mat[(r, c)] = m_jac[off + w[1]] - m_jac[off + w[0]];
+                        }
+                        r += 1;
                     }
                 }
-            }
-            _ => {
-                for (r, w) in self.param_indices.windows(3).enumerate() {
-                    let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
-                    quad = d.mul_add(d, quad);
-                    for c in 0..p {
-                        let off = c * n_total;
-                        b_mat[(r, c)] = (-2.0_f64).mul_add(
-                            m_jac[off + w[1]],
-                            m_jac[off + w[2]] + m_jac[off + w[0]],
-                        );
+                _ => {
+                    for w in line.windows(3) {
+                        let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                        quad = d.mul_add(d, quad);
+                        for c in 0..p {
+                            let off = c * n_total;
+                            b_mat[(r, c)] = (-2.0_f64).mul_add(
+                                m_jac[off + w[1]],
+                                m_jac[off + w[2]] + m_jac[off + w[0]],
+                            );
+                        }
+                        r += 1;
                     }
                 }
             }
@@ -465,38 +474,68 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
     let mut terms = Vec::new();
     let mut lambdas = Vec::new();
     for (idx, prior) in priors.iter_mut().enumerate() {
-        if let Prior::SmoothnessL2 {
-            params,
-            order,
-            lambda,
-        } = prior
-        {
-            let param_indices = params
-                .iter()
-                .map(|n| {
-                    base_compiled
-                        .mapping()
-                        .index_of(n)
-                        .ok_or_else(|| FitError::UnknownParameter(n.clone()))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let init_lam = if *lambda > 0.0 {
-                lambda.clamp(config.min_lambda, config.max_lambda)
-            } else {
-                (config.min_lambda * config.max_lambda).sqrt()
-            };
-            *lambda = init_lam;
-            terms.push(SmoothTermSpec {
-                prior_idx: idx,
-                param_indices,
-                order: *order,
-            });
-            lambdas.push(init_lam);
+        match prior {
+            Prior::SmoothnessL2 {
+                params,
+                order,
+                lambda,
+            } => {
+                let param_indices = params
+                    .iter()
+                    .map(|n| {
+                        base_compiled
+                            .mapping()
+                            .index_of(n)
+                            .ok_or_else(|| FitError::UnknownParameter(n.clone()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let init_lam = if *lambda > 0.0 {
+                    lambda.clamp(config.min_lambda, config.max_lambda)
+                } else {
+                    (config.min_lambda * config.max_lambda).sqrt()
+                };
+                *lambda = init_lam;
+                terms.push(SmoothTermSpec {
+                    prior_idx: idx,
+                    lines: vec![param_indices],
+                    order: *order,
+                });
+                lambdas.push(init_lam);
+            }
+            Prior::SmoothnessGrid2D {
+                params,
+                nx,
+                ny,
+                axis,
+                order,
+                lambda,
+            } => {
+                let lines = crate::prior::extract_grid_2d_index_lines(
+                    params,
+                    *nx,
+                    *ny,
+                    *axis,
+                    base_compiled.mapping(),
+                )?;
+                let init_lam = if *lambda > 0.0 {
+                    lambda.clamp(config.min_lambda, config.max_lambda)
+                } else {
+                    (config.min_lambda * config.max_lambda).sqrt()
+                };
+                *lambda = init_lam;
+                terms.push(SmoothTermSpec {
+                    prior_idx: idx,
+                    lines,
+                    order: *order,
+                });
+                lambdas.push(init_lam);
+            }
+            _ => {}
         }
     }
     if terms.is_empty() {
         return Err(FitError::InvalidConfig(
-            "fit_auto_smooth requires at least one Prior::SmoothnessL2 attached to FitBuilder",
+            "fit_auto_smooth requires at least one Prior::SmoothnessL2 or Prior::SmoothnessGrid2D attached to FitBuilder",
         ));
     }
 
@@ -538,8 +577,12 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                     work_priors: &mut [Prior]|
      -> Result<FitReport<X>> {
         for (term, &lam) in terms.iter().zip(trial_lambdas.iter()) {
-            if let Prior::SmoothnessL2 { lambda, .. } = &mut work_priors[term.prior_idx] {
-                *lambda = lam;
+            match &mut work_priors[term.prior_idx] {
+                Prior::SmoothnessL2 { lambda, .. }
+                | Prior::SmoothnessGrid2D { lambda, .. } => {
+                    *lambda = lam;
+                }
+                _ => {}
             }
         }
         let compiled = builder.model.compile(warm_params)?;

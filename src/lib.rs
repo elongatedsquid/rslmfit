@@ -137,7 +137,7 @@ pub use confidence::{
 };
 pub use constraints::{AugmentedLagrangian, Constraint};
 pub use error::{FitError, Result};
-pub use expr::{BinaryOp, GaussOrder, Model, bin_intervals};
+pub use expr::{BinaryOp, GaussOrder, Model, bin_intervals, bin_intervals_2d};
 pub use global::{GlobalDataset, GlobalFit, GlobalFitReport};
 pub use mcmc::{EnsembleSampler, McmcChain, McmcConfig, McmcParamSummary};
 pub use model_selection::{
@@ -149,7 +149,7 @@ pub use objective::{Loss, Objective, Weights};
 pub use ode::{OdeComponent, OdeConfig, OdeMethod, OdeSystem};
 pub use odr::{OdrBuilder, OdrMethod, OdrReport};
 pub use params::{DerivedId, ParamId, ParamKey, ParamMapping, Parameter, Parameters, Tie};
-pub use prior::Prior;
+pub use prior::{GridAxis, Prior};
 pub use report::{
     DerivedValue, FTestResult, FitDiagnostics, FitReport, FitSummary, KaastraGof, LrtResult,
     SandwichKind, TerminationReason,

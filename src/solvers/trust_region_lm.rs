@@ -855,7 +855,9 @@ fn priors_have_zero_latent_d2(priors: &[Prior], mapping: &ParamMapping) -> bool 
     };
     priors.iter().all(|pr| match pr {
         Prior::Gaussian { param, .. } | Prior::HalfNormal { param, .. } => is_affine_param(param),
-        Prior::SmoothnessL2 { params, .. } => params.iter().all(|n| is_affine_param(n)),
+        Prior::SmoothnessL2 { params, .. } | Prior::SmoothnessGrid2D { params, .. } => {
+            params.iter().all(|n| is_affine_param(n))
+        }
         _ => false,
     })
 }

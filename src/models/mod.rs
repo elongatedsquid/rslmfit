@@ -22,6 +22,6 @@ pub use polynomial::{Chebyshev, Constant, Linear, Polynomial, Quadratic};
 pub use spectroscopy::{
     CrystalBall, DoniachSunjic, Fano, Hypermet, Moffat, PearsonVII, StudentsTPeak,
 };
-pub use spline::{BSpline, BoundaryMode};
+pub use spline::{BSpline, BoundaryMode, TensorBSpline2D};
 pub use step::{ErfcStep, LogisticStep};
 pub use voigt::Voigt;

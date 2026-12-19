@@ -480,7 +480,7 @@ fn spec_table_for_model<X: Copy + Send + Sync + 'static>(
 }
 
 /// In-place Cooley–Tukey radix-2 complex FFT (`n` must be a power of two $\ge 2$).
-fn radix2_fft(buf: &mut [(f64, f64)], inverse: bool) {
+pub(crate) fn radix2_fft(buf: &mut [(f64, f64)], inverse: bool) {
     let n = buf.len();
     if n <= 1 {
         return;
@@ -527,6 +527,31 @@ fn radix2_fft(buf: &mut [(f64, f64)], inverse: bool) {
         for (re, im) in buf.iter_mut() {
             *re *= inv_n;
             *im *= inv_n;
+        }
+    }
+}
+
+/// In-place separable 2D Cooley–Tukey radix-2 complex FFT on a row-major `n_rows x n_cols` buffer
+/// (`n_rows` and `n_cols` must each be a power of two $\ge 2$).
+pub(crate) fn radix2_fft_2d(
+    buf: &mut [(f64, f64)],
+    n_rows: usize,
+    n_cols: usize,
+    inverse: bool,
+    col_scratch: &mut Vec<(f64, f64)>,
+) {
+    debug_assert_eq!(buf.len(), n_rows * n_cols);
+    for r in 0..n_rows {
+        radix2_fft(&mut buf[r * n_cols..(r + 1) * n_cols], inverse);
+    }
+    col_scratch.resize(n_rows, (0.0, 0.0));
+    for c in 0..n_cols {
+        for r in 0..n_rows {
+            col_scratch[r] = buf[r * n_cols + c];
+        }
+        radix2_fft(&mut col_scratch[..n_rows], inverse);
+        for r in 0..n_rows {
+            buf[r * n_cols + c] = col_scratch[r];
         }
     }
 }
@@ -1972,6 +1997,1284 @@ impl Model<f64> {
         coord_model: Model<X>,
     ) -> Result<Model<X>> {
         let comp = WarpX::new(self, coord_model)?;
+        Ok(Model::leaf(comp))
+    }
+}
+
+// ===========================================================================
+// 2D Spatial Operators: 2D FFT PSF Convolution & 2D Gauss–Legendre Pixel Integration
+// ===========================================================================
+
+fn build_1d_quad_grid_and_weights(half_width: f64, n_points: usize) -> (f64, Vec<f64>, Vec<f64>) {
+    let du = (2.0 * half_width) / ((n_points - 1) as f64);
+    let grid: Vec<f64> = (0..n_points)
+        .map(|q| du.mul_add(q as f64, -half_width))
+        .collect();
+    let mut weights = vec![du; n_points];
+    if n_points % 2 == 1 {
+        for (q, w) in weights.iter_mut().enumerate() {
+            *w = if q == 0 || q == n_points - 1 {
+                du / 3.0
+            } else if q % 2 == 1 {
+                4.0 * du / 3.0
+            } else {
+                2.0 * du / 3.0
+            };
+        }
+    } else {
+        weights[0] = 0.5 * du;
+        weights[n_points - 1] = 0.5 * du;
+    }
+    (du, grid, weights)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UniformGrid2DSpec {
+    nx: usize,
+    ny: usize,
+    rx: usize,
+    ry: usize,
+    x0: f64,
+    y0: f64,
+    row_major: bool,
+}
+
+/// Detect whether `xy` forms a row-major (`y` outer, `x` inner) or column-major (`x` outer, `y` inner)
+/// uniform 2D grid with spacing `(dx, dy) = (rx * du, ry * dv)` for integer `rx, ry in 1..=8`.
+fn detect_uniform_grid_2d(xy: &[[f64; 2]], du: f64, dv: f64) -> Option<UniformGrid2DSpec> {
+    let m = xy.len();
+    if m < 4 || !du.is_finite() || du <= 0.0 || !dv.is_finite() || dv <= 0.0 {
+        return None;
+    }
+    let [x0, y0] = xy[0];
+    if !x0.is_finite() || !y0.is_finite() {
+        return None;
+    }
+
+    // Check row-major first: y constant on first row, x advances by dx > 0
+    if (xy[1][1] - y0).abs() <= 1e-11 * dv.max(1.0) && xy[1][0] > x0 {
+        let dx = xy[1][0] - x0;
+        let rx_f = (dx / du).round();
+        if (1.0..=8.0).contains(&rx_f) && ((dx / du) - rx_f).abs() <= 1e-9 * rx_f {
+            let tol_x = 1e-9 * dx;
+            let mut nx = 1_usize;
+            while nx < m && (xy[nx][1] - y0).abs() <= 1e-9 * dv.max(dx) {
+                if (xy[nx][0] - dx.mul_add(nx as f64, x0)).abs() > tol_x {
+                    nx = 0;
+                    break;
+                }
+                nx += 1;
+            }
+            if nx >= 2 && m.is_multiple_of(nx) {
+                let ny = m / nx;
+                if ny >= 2 {
+                    let dy = xy[nx][1] - y0;
+                    let ry_f = (dy / dv).round();
+                    if dy > 0.0
+                        && (1.0..=8.0).contains(&ry_f)
+                        && ((dy / dv) - ry_f).abs() <= 1e-9 * ry_f
+                    {
+                        let tol_y = 1e-9 * dy;
+                        let mut ok = true;
+                        'outer_rm: for iy in 0..ny {
+                            let y_exp = dy.mul_add(iy as f64, y0);
+                            for ix in 0..nx {
+                                let [px, py] = xy[iy * nx + ix];
+                                if (px - dx.mul_add(ix as f64, x0)).abs() > tol_x
+                                    || (py - y_exp).abs() > tol_y
+                                {
+                                    ok = false;
+                                    break 'outer_rm;
+                                }
+                            }
+                        }
+                        if ok {
+                            return Some(UniformGrid2DSpec {
+                                nx,
+                                ny,
+                                rx: rx_f as usize,
+                                ry: ry_f as usize,
+                                x0,
+                                y0,
+                                row_major: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Check column-major: x constant on first column, y advances by dy > 0
+    if (xy[1][0] - x0).abs() <= 1e-11 * du.max(1.0) && xy[1][1] > y0 {
+        let dy = xy[1][1] - y0;
+        let ry_f = (dy / dv).round();
+        if (1.0..=8.0).contains(&ry_f) && ((dy / dv) - ry_f).abs() <= 1e-9 * ry_f {
+            let tol_y = 1e-9 * dy;
+            let mut ny = 1_usize;
+            while ny < m && (xy[ny][0] - x0).abs() <= 1e-9 * du.max(dy) {
+                if (xy[ny][1] - dy.mul_add(ny as f64, y0)).abs() > tol_y {
+                    ny = 0;
+                    break;
+                }
+                ny += 1;
+            }
+            if ny >= 2 && m.is_multiple_of(ny) {
+                let nx = m / ny;
+                if nx >= 2 {
+                    let dx = xy[ny][0] - x0;
+                    let rx_f = (dx / du).round();
+                    if dx > 0.0
+                        && (1.0..=8.0).contains(&rx_f)
+                        && ((dx / du) - rx_f).abs() <= 1e-9 * rx_f
+                    {
+                        let tol_x = 1e-9 * dx;
+                        let mut ok = true;
+                        'outer_cm: for ix in 0..nx {
+                            let x_exp = dx.mul_add(ix as f64, x0);
+                            for iy in 0..ny {
+                                let [px, py] = xy[ix * ny + iy];
+                                if (px - x_exp).abs() > tol_x
+                                    || (py - dy.mul_add(iy as f64, y0)).abs() > tol_y
+                                {
+                                    ok = false;
+                                    break 'outer_cm;
+                                }
+                            }
+                        }
+                        if ok {
+                            return Some(UniformGrid2DSpec {
+                                nx,
+                                ny,
+                                rx: rx_f as usize,
+                                ry: ry_f as usize,
+                                x0,
+                                y0,
+                                row_major: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug)]
+struct Convolve2DScratch {
+    sig_sc: EvalScratch,
+    ker_sc: EvalScratch,
+    sig_p: Vec<f64>,
+    ker_p: Vec<f64>,
+    k_vals: Vec<f64>,
+    k_jac: Vec<f64>,
+    xy_work: Vec<[f64; 2]>,
+    fft_a: Vec<(f64, f64)>,
+    fft_b: Vec<(f64, f64)>,
+    fft_c: Vec<(f64, f64)>,
+    col_tmp: Vec<(f64, f64)>,
+}
+
+impl Convolve2DScratch {
+    fn new(sig: &CompiledModel<[f64; 2]>, ker: &CompiledModel<[f64; 2]>, n_q: usize) -> Self {
+        Self {
+            sig_sc: EvalScratch::new(sig, 64),
+            ker_sc: EvalScratch::new(ker, n_q),
+            sig_p: vec![0.0; sig.n_free()],
+            ker_p: vec![0.0; ker.n_free()],
+            k_vals: vec![0.0; n_q],
+            k_jac: vec![0.0; n_q * ker.n_free()],
+            xy_work: Vec::new(),
+            fft_a: Vec::new(),
+            fft_b: Vec::new(),
+            fft_c: Vec::new(),
+            col_tmp: Vec::new(),
+        }
+    }
+}
+
+/// 2D PSF convolution component
+/// $(f * k)(x, y) = \int_{-W_y}^{W_y} \int_{-W_x}^{W_x} f(x - u, y - v)\, k(u, v)\,du\,dv$,
+/// evaluated via $O(M \log M)$ 2D radix-2 FFT on regular 2D grids or pooled 2D composite
+/// Simpson/trapezoidal quadrature on scattered `[f64; 2]` point clouds.
+#[derive(Clone)]
+struct Convolve2D {
+    prefix: String,
+    signal_compiled: CompiledModel<[f64; 2]>,
+    kernel_compiled: CompiledModel<[f64; 2]>,
+    specs: Vec<ParamSpec>,
+    sig_param_map: Vec<usize>,
+    ker_param_map: Vec<usize>,
+    slot_roles: Vec<(Option<usize>, Option<usize>)>,
+    half_width_x: f64,
+    half_width_y: f64,
+    du: f64,
+    dv: f64,
+    n_u: usize,
+    n_v: usize,
+    uv_grid: Vec<[f64; 2]>,
+    weights_2d: Vec<f64>,
+    pool: Arc<Mutex<Vec<Convolve2DScratch>>>,
+}
+
+impl std::fmt::Debug for Convolve2D {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Convolve2D")
+            .field("half_width_x", &self.half_width_x)
+            .field("half_width_y", &self.half_width_y)
+            .field("n_u", &self.n_u)
+            .field("n_v", &self.n_v)
+            .field("n_params", &self.specs.len())
+            .finish()
+    }
+}
+
+impl Convolve2D {
+    fn new(
+        signal: Model<[f64; 2]>,
+        kernel: Model<[f64; 2]>,
+        half_width_x: f64,
+        half_width_y: f64,
+        n_u: usize,
+        n_v: usize,
+    ) -> Result<Self> {
+        if !half_width_x.is_finite()
+            || half_width_x <= 0.0
+            || !half_width_y.is_finite()
+            || half_width_y <= 0.0
+        {
+            return Err(FitError::InvalidConfig(
+                "Model::convolve_2d requires finite half_width_x > 0 and half_width_y > 0",
+            ));
+        }
+        if n_u < 3 || n_v < 3 {
+            return Err(FitError::InvalidConfig(
+                "Model::convolve_2d requires n_u >= 3 and n_v >= 3",
+            ));
+        }
+
+        let signal_compiled = compile_unconstrained_submodel(&signal)?;
+        let kernel_compiled = compile_unconstrained_submodel(&kernel)?;
+        let ker_has_params = kernel_compiled.n_free() > 0;
+
+        let mut specs: Vec<ParamSpec> = Vec::new();
+        let mut name_to_slot: HashMap<String, usize> = HashMap::new();
+        let mut slot_roles: Vec<(Option<usize>, Option<usize>)> = Vec::new();
+
+        let sig_specs = spec_table_for_model(&signal);
+        let mut sig_param_map = vec![0_usize; signal_compiled.n_free()];
+        for (free_i, &param_idx) in signal_compiled.mapping.free_to_param.iter().enumerate() {
+            let full_name = &signal_compiled.mapping.names[param_idx];
+            let slot = if let Some(&existing) = name_to_slot.get(full_name) {
+                slot_roles[existing].0 = Some(param_idx);
+                existing
+            } else {
+                let s = specs.len();
+                let mut sp = sig_specs[full_name];
+                sp.linearity = if !ker_has_params && signal_compiled.is_linear_param(param_idx) {
+                    ParamLinearity::Linear
+                } else {
+                    ParamLinearity::Nonlinear
+                };
+                specs.push(sp);
+                slot_roles.push((Some(param_idx), None));
+                name_to_slot.insert(full_name.clone(), s);
+                s
+            };
+            sig_param_map[free_i] = slot;
+        }
+
+        let ker_specs = spec_table_for_model(&kernel);
+        let mut ker_param_map = vec![0_usize; kernel_compiled.n_free()];
+        for (free_i, &param_idx) in kernel_compiled.mapping.free_to_param.iter().enumerate() {
+            let full_name = &kernel_compiled.mapping.names[param_idx];
+            let slot = if let Some(&existing) = name_to_slot.get(full_name) {
+                specs[existing].linearity = ParamLinearity::Nonlinear;
+                slot_roles[existing].1 = Some(param_idx);
+                existing
+            } else {
+                let s = specs.len();
+                let mut sp = ker_specs[full_name];
+                sp.linearity = if signal_compiled.n_free() == 0
+                    && kernel_compiled.is_linear_param(param_idx)
+                {
+                    ParamLinearity::Linear
+                } else {
+                    ParamLinearity::Nonlinear
+                };
+                specs.push(sp);
+                slot_roles.push((None, Some(param_idx)));
+                name_to_slot.insert(full_name.clone(), s);
+                s
+            };
+            ker_param_map[free_i] = slot;
+        }
+
+        let (du, u_pts, w_u) = build_1d_quad_grid_and_weights(half_width_x, n_u);
+        let (dv, v_pts, w_v) = build_1d_quad_grid_and_weights(half_width_y, n_v);
+        let mut uv_grid = Vec::with_capacity(n_u * n_v);
+        let mut weights_2d = Vec::with_capacity(n_u * n_v);
+        for (qv, &vj) in v_pts.iter().enumerate() {
+            for (qu, &ui) in u_pts.iter().enumerate() {
+                uv_grid.push([ui, vj]);
+                weights_2d.push(w_u[qu] * w_v[qv]);
+            }
+        }
+
+        Ok(Self {
+            prefix: String::new(),
+            signal_compiled,
+            kernel_compiled,
+            specs,
+            sig_param_map,
+            ker_param_map,
+            slot_roles,
+            half_width_x,
+            half_width_y,
+            du,
+            dv,
+            n_u,
+            n_v,
+            uv_grid,
+            weights_2d,
+            pool: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    fn checkout(&self) -> Convolve2DScratch {
+        self.pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| {
+                Convolve2DScratch::new(
+                    &self.signal_compiled,
+                    &self.kernel_compiled,
+                    self.uv_grid.len(),
+                )
+            })
+    }
+
+    fn checkin(&self, sc: Convolve2DScratch) {
+        self.pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(sc);
+    }
+}
+
+impl Component<[f64; 2]> for Convolve2D {
+    fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    fn kind_name(&self) -> &'static str {
+        "Convolve2D"
+    }
+
+    fn param_specs(&self) -> &[ParamSpec] {
+        &self.specs
+    }
+
+    fn bound_derived_specs(&self) -> Vec<crate::component::BoundDerivedSpec> {
+        let mut out = self.signal_compiled.all_bound_derived_specs();
+        for item in self.kernel_compiled.all_bound_derived_specs() {
+            if !out.iter().any(|d| d.full_name == item.full_name) {
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    fn are_local_params_jointly_linear(&self, local_slots: &[usize]) -> bool {
+        if local_slots.is_empty() {
+            return true;
+        }
+        let mut sig_idxs = Vec::new();
+        let mut ker_idxs = Vec::new();
+        for &slot in local_slots {
+            let Some(&(s_opt, k_opt)) = self.slot_roles.get(slot) else {
+                return false;
+            };
+            if s_opt.is_some() && k_opt.is_some() {
+                return false;
+            }
+            if let Some(si) = s_opt {
+                sig_idxs.push(si);
+            }
+            if let Some(ki) = k_opt {
+                ker_idxs.push(ki);
+            }
+        }
+        if !sig_idxs.is_empty() && !ker_idxs.is_empty() {
+            return false;
+        }
+        if !sig_idxs.is_empty() {
+            return self.signal_compiled.is_jointly_linear(&sig_idxs);
+        }
+        if !ker_idxs.is_empty() {
+            return self.kernel_compiled.is_jointly_linear(&ker_idxs);
+        }
+        true
+    }
+
+    fn guess(&self, xy: &[[f64; 2]], z: &[f64], params: &mut Parameters) {
+        self.signal_compiled.source_model.guess(xy, z, params);
+    }
+
+    fn eval_into(&self, xy: &[[f64; 2]], local_params: &[f64], out: &mut [f64]) {
+        let m = xy.len();
+        out.fill(0.0);
+        if m == 0 {
+            return;
+        }
+        let n_q = self.uv_grid.len();
+        let mut sc = self.checkout();
+        for (dst, &slot) in sc.sig_p.iter_mut().zip(self.sig_param_map.iter()) {
+            *dst = local_params[slot];
+        }
+        for (dst, &slot) in sc.ker_p.iter_mut().zip(self.ker_param_map.iter()) {
+            *dst = local_params[slot];
+        }
+
+        let Ok(kv) = self
+            .kernel_compiled
+            .eval(&mut sc.ker_sc, &self.uv_grid, &sc.ker_p)
+        else {
+            out.fill(f64::NAN);
+            self.checkin(sc);
+            return;
+        };
+        sc.k_vals.copy_from_slice(kv);
+
+        if m * n_q >= 64
+            && let Some(gs) = detect_uniform_grid_2d(xy, self.du, self.dv)
+        {
+            let lx = (gs.nx - 1) * gs.rx + self.n_u;
+            let ly = (gs.ny - 1) * gs.ry + self.n_v;
+            let l_tot = lx * ly;
+            sc.xy_work.resize(l_tot, [0.0, 0.0]);
+            let zx0 = gs.x0 - self.half_width_x;
+            let zy0 = gs.y0 - self.half_width_y;
+            for ty in 0..ly {
+                let zv = self.dv.mul_add(ty as f64, zy0);
+                let row = ty * lx;
+                for tx in 0..lx {
+                    sc.xy_work[row + tx] = [self.du.mul_add(tx as f64, zx0), zv];
+                }
+            }
+            let Ok(f_ext) = self
+                .signal_compiled
+                .eval(&mut sc.sig_sc, &sc.xy_work, &sc.sig_p)
+            else {
+                out.fill(f64::NAN);
+                self.checkin(sc);
+                return;
+            };
+            let n_fft_x = (lx + self.n_u - 1).next_power_of_two().max(2);
+            let n_fft_y = (ly + self.n_v - 1).next_power_of_two().max(2);
+            let n_fft_tot = n_fft_x * n_fft_y;
+            sc.fft_a.resize(n_fft_tot, (0.0, 0.0));
+            sc.fft_b.resize(n_fft_tot, (0.0, 0.0));
+            sc.fft_a.fill((0.0, 0.0));
+            sc.fft_b.fill((0.0, 0.0));
+            for ty in 0..ly {
+                let src_off = ty * lx;
+                let dst_off = ty * n_fft_x;
+                for tx in 0..lx {
+                    sc.fft_a[dst_off + tx] = (f_ext[src_off + tx], 0.0);
+                }
+            }
+            for qv in 0..self.n_v {
+                let src_off = qv * self.n_u;
+                let dst_off = qv * n_fft_x;
+                for qu in 0..self.n_u {
+                    let q = src_off + qu;
+                    sc.fft_b[dst_off + qu] = (self.weights_2d[q] * sc.k_vals[q], 0.0);
+                }
+            }
+            let Convolve2DScratch {
+                fft_a,
+                fft_b,
+                col_tmp,
+                ..
+            } = &mut sc;
+            radix2_fft_2d(fft_a, n_fft_y, n_fft_x, false, col_tmp);
+            radix2_fft_2d(fft_b, n_fft_y, n_fft_x, false, col_tmp);
+            for ((ar, ai), &(br, bi)) in fft_a.iter_mut().zip(fft_b.iter()) {
+                let nr = ar.mul_add(br, -(*ai * bi));
+                let ni = ar.mul_add(bi, *ai * br);
+                *ar = nr;
+                *ai = ni;
+            }
+            radix2_fft_2d(fft_a, n_fft_y, n_fft_x, true, col_tmp);
+            let off_x = self.n_u - 1;
+            let off_y = self.n_v - 1;
+            for iy in 0..gs.ny {
+                let fy = iy * gs.ry + off_y;
+                for ix in 0..gs.nx {
+                    let fx = ix * gs.rx + off_x;
+                    let out_idx = if gs.row_major {
+                        iy * gs.nx + ix
+                    } else {
+                        ix * gs.ny + iy
+                    };
+                    out[out_idx] = sc.fft_a[fy * n_fft_x + fx].0;
+                }
+            }
+            self.checkin(sc);
+            return;
+        }
+
+        sc.xy_work.resize(m, [0.0, 0.0]);
+        for (q, &[uq, vq]) in self.uv_grid.iter().enumerate() {
+            let wk = self.weights_2d[q] * sc.k_vals[q];
+            if wk == 0.0 {
+                continue;
+            }
+            for (dst, &[xi, yi]) in sc.xy_work.iter_mut().zip(xy.iter()) {
+                *dst = [xi - uq, yi - vq];
+            }
+            let Ok(f_vals) = self
+                .signal_compiled
+                .eval(&mut sc.sig_sc, &sc.xy_work, &sc.sig_p)
+            else {
+                out.fill(f64::NAN);
+                self.checkin(sc);
+                return;
+            };
+            for (oi, &fi) in out.iter_mut().zip(f_vals.iter()) {
+                *oi = wk.mul_add(fi, *oi);
+            }
+        }
+        self.checkin(sc);
+    }
+
+    fn eval_and_jacobian_into(
+        &self,
+        xy: &[[f64; 2]],
+        local_params: &[f64],
+        out: &mut [f64],
+        jac_col_major: &mut [f64],
+    ) -> bool {
+        let m = xy.len();
+        let n_q = self.uv_grid.len();
+        out.fill(0.0);
+        jac_col_major.fill(0.0);
+        if m == 0 {
+            return true;
+        }
+        let mut sc = self.checkout();
+        for (dst, &slot) in sc.sig_p.iter_mut().zip(self.sig_param_map.iter()) {
+            *dst = local_params[slot];
+        }
+        for (dst, &slot) in sc.ker_p.iter_mut().zip(self.ker_param_map.iter()) {
+            *dst = local_params[slot];
+        }
+
+        let Ok((kv, kj)) =
+            self.kernel_compiled
+                .eval_and_jacobian(&mut sc.ker_sc, &self.uv_grid, &sc.ker_p)
+        else {
+            self.checkin(sc);
+            return false;
+        };
+        sc.k_vals.copy_from_slice(kv);
+        sc.k_jac.copy_from_slice(kj);
+
+        if m * n_q >= 64
+            && let Some(gs) = detect_uniform_grid_2d(xy, self.du, self.dv)
+        {
+            let lx = (gs.nx - 1) * gs.rx + self.n_u;
+            let ly = (gs.ny - 1) * gs.ry + self.n_v;
+            let l_tot = lx * ly;
+            sc.xy_work.resize(l_tot, [0.0, 0.0]);
+            let zx0 = gs.x0 - self.half_width_x;
+            let zy0 = gs.y0 - self.half_width_y;
+            for ty in 0..ly {
+                let zv = self.dv.mul_add(ty as f64, zy0);
+                let row = ty * lx;
+                for tx in 0..lx {
+                    sc.xy_work[row + tx] = [self.du.mul_add(tx as f64, zx0), zv];
+                }
+            }
+            let Ok((f_ext, f_jac_ext)) =
+                self.signal_compiled
+                    .eval_and_jacobian(&mut sc.sig_sc, &sc.xy_work, &sc.sig_p)
+            else {
+                self.checkin(sc);
+                return false;
+            };
+            let f_ext_vec = f_ext.to_vec();
+            let f_jac_vec = f_jac_ext.to_vec();
+
+            let n_fft_x = (lx + self.n_u - 1).next_power_of_two().max(2);
+            let n_fft_y = (ly + self.n_v - 1).next_power_of_two().max(2);
+            let n_fft_tot = n_fft_x * n_fft_y;
+            sc.fft_a.resize(n_fft_tot, (0.0, 0.0));
+            sc.fft_b.resize(n_fft_tot, (0.0, 0.0));
+            sc.fft_c.resize(n_fft_tot, (0.0, 0.0));
+            sc.fft_a.fill((0.0, 0.0));
+            sc.fft_b.fill((0.0, 0.0));
+            for ty in 0..ly {
+                let src_off = ty * lx;
+                let dst_off = ty * n_fft_x;
+                for tx in 0..lx {
+                    sc.fft_a[dst_off + tx] = (f_ext_vec[src_off + tx], 0.0);
+                }
+            }
+            for qv in 0..self.n_v {
+                let src_off = qv * self.n_u;
+                let dst_off = qv * n_fft_x;
+                for qu in 0..self.n_u {
+                    let q = src_off + qu;
+                    sc.fft_b[dst_off + qu] = (self.weights_2d[q] * sc.k_vals[q], 0.0);
+                }
+            }
+            {
+                let Convolve2DScratch {
+                    fft_a,
+                    fft_b,
+                    fft_c,
+                    col_tmp,
+                    ..
+                } = &mut sc;
+                radix2_fft_2d(fft_a, n_fft_y, n_fft_x, false, col_tmp);
+                radix2_fft_2d(fft_b, n_fft_y, n_fft_x, false, col_tmp);
+                for i in 0..n_fft_tot {
+                    let (ar, ai) = fft_a[i];
+                    let (br, bi) = fft_b[i];
+                    fft_c[i] = (ar.mul_add(br, -(ai * bi)), ar.mul_add(bi, ai * br));
+                }
+                radix2_fft_2d(fft_c, n_fft_y, n_fft_x, true, col_tmp);
+            }
+            let off_x = self.n_u - 1;
+            let off_y = self.n_v - 1;
+            for iy in 0..gs.ny {
+                let fy = iy * gs.ry + off_y;
+                for ix in 0..gs.nx {
+                    let fx = ix * gs.rx + off_x;
+                    let out_idx = if gs.row_major {
+                        iy * gs.nx + ix
+                    } else {
+                        ix * gs.ny + iy
+                    };
+                    out[out_idx] = sc.fft_c[fy * n_fft_x + fx].0;
+                }
+            }
+
+            // Signal parameter Jacobian columns
+            for (s_col, &slot) in self.sig_param_map.iter().enumerate() {
+                sc.fft_c.fill((0.0, 0.0));
+                let src = &f_jac_vec[s_col * l_tot..(s_col + 1) * l_tot];
+                for ty in 0..ly {
+                    let src_off = ty * lx;
+                    let dst_off = ty * n_fft_x;
+                    for tx in 0..lx {
+                        sc.fft_c[dst_off + tx] = (src[src_off + tx], 0.0);
+                    }
+                }
+                {
+                    let Convolve2DScratch {
+                        fft_b,
+                        fft_c,
+                        col_tmp,
+                        ..
+                    } = &mut sc;
+                    radix2_fft_2d(fft_c, n_fft_y, n_fft_x, false, col_tmp);
+                    for ((cr, ci), &(br, bi)) in fft_c.iter_mut().zip(fft_b.iter()) {
+                        let nr = cr.mul_add(br, -(*ci * bi));
+                        let ni = cr.mul_add(bi, *ci * br);
+                        *cr = nr;
+                        *ci = ni;
+                    }
+                    radix2_fft_2d(fft_c, n_fft_y, n_fft_x, true, col_tmp);
+                }
+                let dst = &mut jac_col_major[slot * m..(slot + 1) * m];
+                for iy in 0..gs.ny {
+                    let fy = iy * gs.ry + off_y;
+                    for ix in 0..gs.nx {
+                        let fx = ix * gs.rx + off_x;
+                        let out_idx = if gs.row_major {
+                            iy * gs.nx + ix
+                        } else {
+                            ix * gs.ny + iy
+                        };
+                        dst[out_idx] += sc.fft_c[fy * n_fft_x + fx].0;
+                    }
+                }
+            }
+
+            // PSF kernel parameter Jacobian columns
+            for (k_col, &slot) in self.ker_param_map.iter().enumerate() {
+                sc.fft_c.fill((0.0, 0.0));
+                for qv in 0..self.n_v {
+                    let src_off = qv * self.n_u;
+                    let dst_off = qv * n_fft_x;
+                    for qu in 0..self.n_u {
+                        let q = src_off + qu;
+                        sc.fft_c[dst_off + qu] =
+                            (self.weights_2d[q] * sc.k_jac[k_col * n_q + q], 0.0);
+                    }
+                }
+                {
+                    let Convolve2DScratch {
+                        fft_a,
+                        fft_c,
+                        col_tmp,
+                        ..
+                    } = &mut sc;
+                    radix2_fft_2d(fft_c, n_fft_y, n_fft_x, false, col_tmp);
+                    for ((cr, ci), &(ar, ai)) in fft_c.iter_mut().zip(fft_a.iter()) {
+                        let nr = ar.mul_add(*cr, -(ai * *ci));
+                        let ni = ar.mul_add(*ci, ai * *cr);
+                        *cr = nr;
+                        *ci = ni;
+                    }
+                    radix2_fft_2d(fft_c, n_fft_y, n_fft_x, true, col_tmp);
+                }
+                let dst = &mut jac_col_major[slot * m..(slot + 1) * m];
+                for iy in 0..gs.ny {
+                    let fy = iy * gs.ry + off_y;
+                    for ix in 0..gs.nx {
+                        let fx = ix * gs.rx + off_x;
+                        let out_idx = if gs.row_major {
+                            iy * gs.nx + ix
+                        } else {
+                            ix * gs.ny + iy
+                        };
+                        dst[out_idx] += sc.fft_c[fy * n_fft_x + fx].0;
+                    }
+                }
+            }
+
+            self.checkin(sc);
+            return true;
+        }
+
+        sc.xy_work.resize(m, [0.0, 0.0]);
+        for (q, &[uq, vq]) in self.uv_grid.iter().enumerate() {
+            let wq = self.weights_2d[q];
+            let kq = sc.k_vals[q];
+            for (dst, &[xi, yi]) in sc.xy_work.iter_mut().zip(xy.iter()) {
+                *dst = [xi - uq, yi - vq];
+            }
+            let Ok((f_vals, f_jac)) =
+                self.signal_compiled
+                    .eval_and_jacobian(&mut sc.sig_sc, &sc.xy_work, &sc.sig_p)
+            else {
+                self.checkin(sc);
+                return false;
+            };
+            let wk = wq * kq;
+            for i in 0..m {
+                out[i] = wk.mul_add(f_vals[i], out[i]);
+            }
+            for (s_col, &slot) in self.sig_param_map.iter().enumerate() {
+                let dst = &mut jac_col_major[slot * m..(slot + 1) * m];
+                let src = &f_jac[s_col * m..(s_col + 1) * m];
+                for i in 0..m {
+                    dst[i] = wk.mul_add(src[i], dst[i]);
+                }
+            }
+            for (k_col, &slot) in self.ker_param_map.iter().enumerate() {
+                let w_dk = wq * sc.k_jac[k_col * n_q + q];
+                if w_dk == 0.0 {
+                    continue;
+                }
+                let dst = &mut jac_col_major[slot * m..(slot + 1) * m];
+                for i in 0..m {
+                    dst[i] = w_dk.mul_add(f_vals[i], dst[i]);
+                }
+            }
+        }
+        self.checkin(sc);
+        true
+    }
+
+    fn eval_jet2_into(&self, xy: &[[f64; 2]], local_jets: &[Jet2], out: &mut [Jet2]) -> bool {
+        let m = xy.len();
+        out.fill(Jet2::constant(0.0));
+        if m == 0 {
+            return true;
+        }
+        let mut sc = self.checkout();
+        let sig_jets: Vec<Jet2> = self.sig_param_map.iter().map(|&s| local_jets[s]).collect();
+        let ker_jets: Vec<Jet2> = self.ker_param_map.iter().map(|&s| local_jets[s]).collect();
+
+        let Some(k_jets_slice) = self.kernel_compiled.eval_unconstrained_jets(
+            &mut sc.ker_sc,
+            &self.uv_grid,
+            &ker_jets,
+        ) else {
+            self.checkin(sc);
+            return false;
+        };
+        let k_jets = k_jets_slice.to_vec();
+
+        sc.xy_work.resize(m, [0.0, 0.0]);
+        for (q, &[uq, vq]) in self.uv_grid.iter().enumerate() {
+            let wk_jet = Jet2::constant(self.weights_2d[q]) * k_jets[q];
+            for (dst, &[xi, yi]) in sc.xy_work.iter_mut().zip(xy.iter()) {
+                *dst = [xi - uq, yi - vq];
+            }
+            let Some(f_jets) = self.signal_compiled.eval_unconstrained_jets(
+                &mut sc.sig_sc,
+                &sc.xy_work,
+                &sig_jets,
+            ) else {
+                self.checkin(sc);
+                return false;
+            };
+            for (oi, &fj) in out.iter_mut().zip(f_jets.iter()) {
+                *oi += wk_jet * fj;
+            }
+        }
+        self.checkin(sc);
+        true
+    }
+}
+
+/// Convert strictly ascending $x$- and $y$-edge slices (`nx + 1` and `ny + 1` edges) into
+/// `nx * ny` row-major (`y` outer, `x` inner) `[x_lo, x_hi, y_lo, y_hi]` pixel boxes
+/// suitable for [`Model::integrate_bin_edges_2d`].
+pub fn bin_intervals_2d(x_edges: &[f64], y_edges: &[f64]) -> Result<Vec<[f64; 4]>> {
+    let xb = bin_intervals(x_edges)?;
+    let yb = bin_intervals(y_edges)?;
+    let mut boxes = Vec::with_capacity(xb.len() * yb.len());
+    for &[ylo, yhi] in &yb {
+        for &[xlo, xhi] in &xb {
+            boxes.push([xlo, xhi, ylo, yhi]);
+        }
+    }
+    Ok(boxes)
+}
+
+trait BinDomain2D: Copy + Send + Sync + 'static {
+    fn center_and_size(self, uniform_dxy: Option<(f64, f64)>) -> (f64, f64, f64, f64);
+}
+
+impl BinDomain2D for [f64; 2] {
+    #[inline]
+    fn center_and_size(self, uniform_dxy: Option<(f64, f64)>) -> (f64, f64, f64, f64) {
+        let (dx, dy) = uniform_dxy.unwrap_or((1.0, 1.0));
+        (self[0], self[1], dx, dy)
+    }
+}
+
+impl BinDomain2D for [f64; 4] {
+    #[inline]
+    fn center_and_size(self, _uniform_dxy: Option<(f64, f64)>) -> (f64, f64, f64, f64) {
+        (
+            0.5 * (self[0] + self[1]),
+            0.5 * (self[2] + self[3]),
+            self[1] - self[0],
+            self[3] - self[2],
+        )
+    }
+}
+
+#[derive(Debug)]
+struct Bin2DScratch {
+    inner_sc: EvalScratch,
+    xy_quad: Vec<[f64; 2]>,
+    area_per_bin: Vec<f64>,
+}
+
+#[derive(Clone)]
+struct IntegrateBins2D<X: BinDomain2D> {
+    prefix: String,
+    inner_compiled: CompiledModel<[f64; 2]>,
+    specs: Vec<ParamSpec>,
+    param_indices: Vec<usize>,
+    order: GaussOrder,
+    uniform_dxy: Option<(f64, f64)>,
+    average: bool,
+    pool: Arc<Mutex<Vec<Bin2DScratch>>>,
+    _marker: std::marker::PhantomData<X>,
+}
+
+impl<X: BinDomain2D> std::fmt::Debug for IntegrateBins2D<X> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IntegrateBins2D")
+            .field("order", &self.order)
+            .field("uniform_dxy", &self.uniform_dxy)
+            .field("average", &self.average)
+            .finish()
+    }
+}
+
+impl<X: BinDomain2D> IntegrateBins2D<X> {
+    fn new(
+        inner: Model<[f64; 2]>,
+        order: GaussOrder,
+        uniform_dxy: Option<(f64, f64)>,
+        average: bool,
+    ) -> Result<Self> {
+        let inner_compiled = compile_unconstrained_submodel(&inner)?;
+        let spec_table = spec_table_for_model(&inner);
+        let mut specs = Vec::with_capacity(inner_compiled.n_free());
+        let mut param_indices = Vec::with_capacity(inner_compiled.n_free());
+        for &pi in &inner_compiled.mapping.free_to_param {
+            let full = &inner_compiled.mapping.names[pi];
+            let mut sp = spec_table[full];
+            sp.linearity = if inner_compiled.is_linear_param(pi) {
+                ParamLinearity::Linear
+            } else {
+                ParamLinearity::Nonlinear
+            };
+            specs.push(sp);
+            param_indices.push(pi);
+        }
+        Ok(Self {
+            prefix: String::new(),
+            inner_compiled,
+            specs,
+            param_indices,
+            order,
+            uniform_dxy,
+            average,
+            pool: Arc::new(Mutex::new(Vec::new())),
+            _marker: std::marker::PhantomData,
+        })
+    }
+
+    fn checkout(&self) -> Bin2DScratch {
+        self.pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| Bin2DScratch {
+                inner_sc: EvalScratch::new(&self.inner_compiled, 64),
+                xy_quad: Vec::new(),
+                area_per_bin: Vec::new(),
+            })
+    }
+
+    fn checkin(&self, sc: Bin2DScratch) {
+        self.pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(sc);
+    }
+}
+
+impl<X: BinDomain2D> Component<X> for IntegrateBins2D<X> {
+    fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    fn kind_name(&self) -> &'static str {
+        "IntegrateBins2D"
+    }
+
+    fn param_specs(&self) -> &[ParamSpec] {
+        &self.specs
+    }
+
+    fn bound_derived_specs(&self) -> Vec<crate::component::BoundDerivedSpec> {
+        self.inner_compiled.all_bound_derived_specs()
+    }
+
+    fn are_local_params_jointly_linear(&self, local_slots: &[usize]) -> bool {
+        if local_slots.is_empty() {
+            return true;
+        }
+        let idxs: Vec<usize> = local_slots
+            .iter()
+            .filter_map(|&s| self.param_indices.get(s).copied())
+            .collect();
+        idxs.len() == local_slots.len() && self.inner_compiled.is_jointly_linear(&idxs)
+    }
+
+    fn guess(&self, x: &[X], z: &[f64], params: &mut Parameters) {
+        let mids: Vec<[f64; 2]> = x
+            .iter()
+            .map(|&b| {
+                let (cx, cy, _, _) = b.center_and_size(self.uniform_dxy);
+                [cx, cy]
+            })
+            .collect();
+        if self.average {
+            self.inner_compiled.source_model.guess(&mids, z, params);
+        } else {
+            let density_z: Vec<f64> = x
+                .iter()
+                .zip(z.iter())
+                .map(|(&b, &zi)| {
+                    let (_, _, wx, wy) = b.center_and_size(self.uniform_dxy);
+                    let a = wx * wy;
+                    if a > 0.0 { zi / a } else { zi }
+                })
+                .collect();
+            self.inner_compiled
+                .source_model
+                .guess(&mids, &density_z, params);
+        }
+    }
+
+    fn eval_into(&self, x: &[X], local_params: &[f64], out: &mut [f64]) {
+        let m = x.len();
+        out.fill(0.0);
+        if m == 0 {
+            return;
+        }
+        let (nodes, weights) = self.order.nodes_and_unit_weights();
+        let n_q1 = nodes.len();
+        let n_q2 = n_q1 * n_q1;
+        let mut sc = self.checkout();
+        sc.xy_quad.resize(m * n_q2, [0.0, 0.0]);
+        sc.area_per_bin.resize(m, 1.0);
+        for (i, &bin) in x.iter().enumerate() {
+            let (cx, cy, wx, wy) = bin.center_and_size(self.uniform_dxy);
+            sc.area_per_bin[i] = if self.average { 1.0 } else { wx * wy };
+            for (qy, &ny_node) in nodes.iter().enumerate() {
+                let py = ny_node.mul_add(wy, cy);
+                for (qx, &nx_node) in nodes.iter().enumerate() {
+                    let q = qy * n_q1 + qx;
+                    sc.xy_quad[q * m + i] = [nx_node.mul_add(wx, cx), py];
+                }
+            }
+        }
+        let Ok(f_all) = self
+            .inner_compiled
+            .eval(&mut sc.inner_sc, &sc.xy_quad, local_params)
+        else {
+            out.fill(f64::NAN);
+            self.checkin(sc);
+            return;
+        };
+        for qy in 0..n_q1 {
+            for qx in 0..n_q1 {
+                let q = qy * n_q1 + qx;
+                let wq = weights[qx] * weights[qy];
+                let slice = &f_all[q * m..(q + 1) * m];
+                for i in 0..m {
+                    out[i] = wq.mul_add(slice[i], out[i]);
+                }
+            }
+        }
+        if !self.average {
+            for (oi, &a_i) in out.iter_mut().zip(sc.area_per_bin.iter()) {
+                *oi *= a_i;
+            }
+        }
+        self.checkin(sc);
+    }
+
+    fn eval_and_jacobian_into(
+        &self,
+        x: &[X],
+        local_params: &[f64],
+        out: &mut [f64],
+        jac_col_major: &mut [f64],
+    ) -> bool {
+        let m = x.len();
+        let p = local_params.len();
+        out.fill(0.0);
+        jac_col_major.fill(0.0);
+        if m == 0 {
+            return true;
+        }
+        let (nodes, weights) = self.order.nodes_and_unit_weights();
+        let n_q1 = nodes.len();
+        let n_q2 = n_q1 * n_q1;
+        let total = m * n_q2;
+        let mut sc = self.checkout();
+        sc.xy_quad.resize(total, [0.0, 0.0]);
+        sc.area_per_bin.resize(m, 1.0);
+        for (i, &bin) in x.iter().enumerate() {
+            let (cx, cy, wx, wy) = bin.center_and_size(self.uniform_dxy);
+            sc.area_per_bin[i] = if self.average { 1.0 } else { wx * wy };
+            for (qy, &ny_node) in nodes.iter().enumerate() {
+                let py = ny_node.mul_add(wy, cy);
+                for (qx, &nx_node) in nodes.iter().enumerate() {
+                    let q = qy * n_q1 + qx;
+                    sc.xy_quad[q * m + i] = [nx_node.mul_add(wx, cx), py];
+                }
+            }
+        }
+        let Ok((f_all, j_all)) = self.inner_compiled.eval_and_jacobian(
+            &mut sc.inner_sc,
+            &sc.xy_quad,
+            local_params,
+        ) else {
+            self.checkin(sc);
+            return false;
+        };
+        for qy in 0..n_q1 {
+            for qx in 0..n_q1 {
+                let q = qy * n_q1 + qx;
+                let wq = weights[qx] * weights[qy];
+                let f_slice = &f_all[q * m..(q + 1) * m];
+                for i in 0..m {
+                    out[i] = wq.mul_add(f_slice[i], out[i]);
+                }
+                for col in 0..p {
+                    let dst = &mut jac_col_major[col * m..(col + 1) * m];
+                    let src = &j_all[col * total + q * m..col * total + (q + 1) * m];
+                    for i in 0..m {
+                        dst[i] = wq.mul_add(src[i], dst[i]);
+                    }
+                }
+            }
+        }
+        if !self.average {
+            for (oi, &a_i) in out.iter_mut().zip(sc.area_per_bin.iter()) {
+                *oi *= a_i;
+            }
+            for col in 0..p {
+                let dst = &mut jac_col_major[col * m..(col + 1) * m];
+                for (di, &a_i) in dst.iter_mut().zip(sc.area_per_bin.iter()) {
+                    *di *= a_i;
+                }
+            }
+        }
+        self.checkin(sc);
+        true
+    }
+
+    fn eval_jet2_into(&self, x: &[X], local_jets: &[Jet2], out: &mut [Jet2]) -> bool {
+        let m = x.len();
+        out.fill(Jet2::constant(0.0));
+        if m == 0 {
+            return true;
+        }
+        let (nodes, weights) = self.order.nodes_and_unit_weights();
+        let n_q1 = nodes.len();
+        let n_q2 = n_q1 * n_q1;
+        let mut sc = self.checkout();
+        sc.xy_quad.resize(m * n_q2, [0.0, 0.0]);
+        sc.area_per_bin.resize(m, 1.0);
+        for (i, &bin) in x.iter().enumerate() {
+            let (cx, cy, wx, wy) = bin.center_and_size(self.uniform_dxy);
+            sc.area_per_bin[i] = if self.average { 1.0 } else { wx * wy };
+            for (qy, &ny_node) in nodes.iter().enumerate() {
+                let py = ny_node.mul_add(wy, cy);
+                for (qx, &nx_node) in nodes.iter().enumerate() {
+                    let q = qy * n_q1 + qx;
+                    sc.xy_quad[q * m + i] = [nx_node.mul_add(wx, cx), py];
+                }
+            }
+        }
+        let Some(j_all) = self.inner_compiled.eval_unconstrained_jets(
+            &mut sc.inner_sc,
+            &sc.xy_quad,
+            local_jets,
+        ) else {
+            self.checkin(sc);
+            return false;
+        };
+        for qy in 0..n_q1 {
+            for qx in 0..n_q1 {
+                let q = qy * n_q1 + qx;
+                let wq = Jet2::constant(weights[qx] * weights[qy]);
+                let slice = &j_all[q * m..(q + 1) * m];
+                for i in 0..m {
+                    out[i] += wq * slice[i];
+                }
+            }
+        }
+        if !self.average {
+            for (oi, &a_i) in out.iter_mut().zip(sc.area_per_bin.iter()) {
+                *oi *= Jet2::constant(a_i);
+            }
+        }
+        self.checkin(sc);
+        true
+    }
+}
+
+impl Model<[f64; 2]> {
+    /// Convolve this 2D spatial/image model with a 2D point-spread function (`kernel`):
+    /// $(f * k)(x, y) = \int_{-\text{half\_width\_y}}^{+\text{half\_width\_y}} \int_{-\text{half\_width\_x}}^{+\text{half\_width\_x}} f(x - u, y - v)\, k(u, v)\,du\,dv$.
+    ///
+    /// Automatically switches to $O(M \log M)$ 2D radix-2 FFT evaluation on regular 2D pixel
+    /// grids while falling back to pooled 2D composite Simpson/trapezoidal quadrature on scattered
+    /// `[f64; 2]` point clouds, preserving exact analytical Jacobians, [`Jet2`] geodesic
+    /// acceleration, and [`VarPro`](crate::solvers::VarPro) linearity.
+    ///
+    /// ## References
+    /// - Cooley, J. W., & Tukey, J. W. (1965), *Math. Comp.* 19(90), 297–301
+    ///   (<https://doi.org/10.1090/S0025-5718-1965-0178586-1>).
+    /// - Starck, J.-L., Pantin, E., & Murtagh, F. (2002), *Publ. Astron. Soc. Pac.* 114(800),
+    ///   1051–1069 (<https://doi.org/10.1086/342606>).
+    pub fn convolve_2d(
+        self,
+        kernel: Self,
+        half_width_x: f64,
+        half_width_y: f64,
+        n_u: usize,
+        n_v: usize,
+    ) -> Result<Self> {
+        let comp = Convolve2D::new(self, kernel, half_width_x, half_width_y, n_u, n_v)?;
+        Ok(Self::leaf(comp))
+    }
+
+    /// Convolve this 2D image model with `kernel` on a quadrature grid aligned to uniform pixel
+    /// spacing `(dx, dy)` (`half_width_x = half_steps_x * dx`, `n_u = 2 * half_steps_x + 1`),
+    /// guaranteeing odd 2D composite Simpson weights and $O(M \log M)$ 2D radix-2 FFT evaluation.
+    pub fn convolve_grid_2d(
+        self,
+        kernel: Self,
+        dx: f64,
+        dy: f64,
+        half_steps_x: usize,
+        half_steps_y: usize,
+    ) -> Result<Self> {
+        if !dx.is_finite() || dx <= 0.0 || !dy.is_finite() || dy <= 0.0 {
+            return Err(FitError::InvalidConfig(
+                "Model::convolve_grid_2d requires finite dx > 0 and dy > 0",
+            ));
+        }
+        if half_steps_x == 0 || half_steps_y == 0 {
+            return Err(FitError::InvalidConfig(
+                "Model::convolve_grid_2d requires half_steps_x >= 1 and half_steps_y >= 1",
+            ));
+        }
+        self.convolve_2d(
+            kernel,
+            (half_steps_x as f64) * dx,
+            (half_steps_y as f64) * dy,
+            2 * half_steps_x + 1,
+            2 * half_steps_y + 1,
+        )
+    }
+
+    /// Integrate this 2D model over uniform detector pixels `(dx, dy)` centered at each `[x_i, y_i]`,
+    /// returning the pixel-averaged surface
+    /// $\bar{f}(x_i, y_i) = \frac{1}{\Delta x \Delta y} \iint_{\text{pixel } i} f(u, v)\,du\,dv$
+    /// evaluated via tensor-product `order` $\times$ `order` Gauss–Legendre quadrature.
+    ///
+    /// Eliminates sub-pixel centroiding and flux bias for undersampled PSFs (Anderson & King 2000;
+    /// Baker & Cousins 1984) while preserving [`VarPro`](crate::solvers::VarPro) linearity and
+    /// [`Jet2`] geodesic acceleration.
+    ///
+    /// ## References
+    /// - Anderson, J., & King, I. R. (2000), *Publ. Astron. Soc. Pac.* 112(776), 1360–1382
+    ///   (<https://doi.org/10.1086/316632>).
+    /// - Baker, S., & Cousins, R. D. (1984), *Nucl. Instrum. Methods Phys. Res.* 221(2), 437–442
+    ///   (<https://doi.org/10.1016/0167-5087(84)90016-4>).
+    pub fn integrate_bins_2d(self, dx: f64, dy: f64, order: GaussOrder) -> Result<Self> {
+        if !dx.is_finite() || dx <= 0.0 || !dy.is_finite() || dy <= 0.0 {
+            return Err(FitError::InvalidConfig(
+                "Model::integrate_bins_2d requires finite dx > 0 and dy > 0",
+            ));
+        }
+        let comp = IntegrateBins2D::<[f64; 2]>::new(self, order, Some((dx, dy)), true)?;
+        Ok(Self::leaf(comp))
+    }
+
+    /// Integrate this 2D model over arbitrary rectangular pixel boxes `[x_lo, x_hi, y_lo, y_hi]`
+    /// (constructed via [`bin_intervals_2d`]), returning a `Model<[f64; 4]>` evaluating either
+    /// pixel-averaged density (`average = true`) or integrated pixel counts (`average = false`).
+    pub fn integrate_bin_edges_2d(
+        self,
+        order: GaussOrder,
+        average: bool,
+    ) -> Result<Model<[f64; 4]>> {
+        let comp = IntegrateBins2D::<[f64; 4]>::new(self, order, None, average)?;
         Ok(Model::leaf(comp))
     }
 }
