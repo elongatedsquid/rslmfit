@@ -84,6 +84,7 @@
 #![allow(clippy::multiple_crate_versions)]
 
 pub mod autodiff;
+pub mod baseline;
 pub mod batch;
 pub mod bootstrap;
 pub mod component;

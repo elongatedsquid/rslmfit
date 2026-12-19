@@ -5,8 +5,9 @@
 //! - [`StudentsTPeak`] (heavy-tailed Student's $t$ peak)
 //! - [`Moffat`] (astronomical PSF / spectroscopy peak)
 //! - [`CrystalBall`] (Gaussian core with smooth $C^1$ power-law left tail)
+//! - [`Hypermet`] (Phillips & Marlow 1976 semiconductor gamma/X-ray photopeak + incomplete-charge tail + Compton step)
 
-use std::f64::consts::FRAC_PI_2;
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI, FRAC_PI_2, SQRT_2};
 
 use crate::autodiff::{Dual, Jet2, Scalar};
 use crate::component::{Component, DerivedSpec, ParamLinearity, ParamSpec};
@@ -953,3 +954,445 @@ impl Component<f64> for CrystalBall {
 }
 
 impl_model_ops!(CrystalBall);
+
+// ============================================================================
+// 7. Hypermet (Phillips & Marlow 1976)
+// ============================================================================
+
+const HYPERMET_SPECS: [ParamSpec; 6] = [
+    ParamSpec::new("area", 100.0, ParamLinearity::Linear).with_min(0.0),
+    ParamSpec::new("center", 0.0, ParamLinearity::Nonlinear),
+    ParamSpec::new("sigma", 1.0, ParamLinearity::Nonlinear).with_min(1e-6),
+    ParamSpec::new("tail_fraction", 0.15, ParamLinearity::Nonlinear)
+        .with_min(0.0)
+        .with_max(1.0),
+    ParamSpec::new("tau", 1.0, ParamLinearity::Nonlinear).with_min(1e-6),
+    ParamSpec::new("step_amplitude", 0.0, ParamLinearity::Linear).with_min(0.0),
+];
+
+#[inline]
+fn hypermet_peak_unit_f64(u: f64, sigma: f64, tail_frac: f64, tau: f64) -> f64 {
+    let inv_sqrt_2pi = 0.5 * FRAC_2_SQRT_PI * FRAC_1_SQRT_2;
+    let z_g = u / sigma;
+    let g_exp = (-0.5 * z_g * z_g).exp();
+    let gauss = (inv_sqrt_2pi / sigma) * g_exp;
+    if tail_frac <= 0.0 {
+        return gauss;
+    }
+    let z_t = u / (SQRT_2 * sigma) + sigma / (SQRT_2 * tau);
+    let tail = if z_t >= 0.0 {
+        (0.5 / tau) * g_exp * crate::special::erfcx(z_t)
+    } else {
+        let arg = u / tau + (sigma * sigma) / (2.0 * tau * tau);
+        (0.5 / tau) * arg.exp() * crate::special::erfc(z_t)
+    };
+    (1.0 - tail_frac).mul_add(gauss, tail_frac * tail)
+}
+
+fn hypermet_fwhm_f64(sigma: f64, tail_frac: f64, tau: f64) -> f64 {
+    let sig = sigma.max(1e-12);
+    let tf = tail_frac.clamp(0.0, 1.0);
+    let t = tau.max(1e-12);
+    let gauss_fwhm = 2.0 * (2.0 * std::f64::consts::LN_2).sqrt() * sig;
+    if tf <= 1e-12 {
+        return gauss_fwhm;
+    }
+
+    // Locate the unimodal peak maximum u_max in [-2*sig - 6*tau, 0.0] via golden-section search.
+    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut a = -(2.0f64.mul_add(sig, 6.0 * t));
+    let mut b = 0.0_f64;
+    let mut c = phi.mul_add(-(b - a), b);
+    let mut d = phi.mul_add(b - a, a);
+    let mut fc = hypermet_peak_unit_f64(c, sig, tf, t);
+    let mut fd = hypermet_peak_unit_f64(d, sig, tf, t);
+    for _ in 0..64 {
+        if fc >= fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = phi.mul_add(-(b - a), b);
+            fc = hypermet_peak_unit_f64(c, sig, tf, t);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = phi.mul_add(b - a, a);
+            fd = hypermet_peak_unit_f64(d, sig, tf, t);
+        }
+    }
+    let u_max = 0.5 * (a + b);
+    let h_max = hypermet_peak_unit_f64(u_max, sig, tf, t);
+    if !h_max.is_finite() || h_max <= 0.0 {
+        return gauss_fwhm;
+    }
+    let half = 0.5 * h_max;
+
+    // Bracket and bisect left half-maximum crossing u_left < u_max.
+    let mut lo_l = u_max - 2.0f64.mul_add(sig, 2.0 * t);
+    let mut step_l = 2.0f64.mul_add(sig, 2.0 * t);
+    for _ in 0..40 {
+        if hypermet_peak_unit_f64(lo_l, sig, tf, t) <= half {
+            break;
+        }
+        step_l *= 2.0;
+        lo_l = u_max - step_l;
+    }
+    let mut hi_l = u_max;
+    for _ in 0..64 {
+        let mid = 0.5 * (lo_l + hi_l);
+        if hypermet_peak_unit_f64(mid, sig, tf, t) <= half {
+            lo_l = mid;
+        } else {
+            hi_l = mid;
+        }
+    }
+    let u_left = 0.5 * (lo_l + hi_l);
+
+    // Bracket and bisect right half-maximum crossing u_right > u_max.
+    let mut lo_r = u_max;
+    let mut hi_r = 2.0f64.mul_add(sig, u_max);
+    let mut step_r = 2.0 * sig;
+    for _ in 0..40 {
+        if hypermet_peak_unit_f64(hi_r, sig, tf, t) <= half {
+            break;
+        }
+        step_r *= 2.0;
+        hi_r = u_max + step_r;
+    }
+    for _ in 0..64 {
+        let mid = 0.5 * (lo_r + hi_r);
+        if hypermet_peak_unit_f64(mid, sig, tf, t) >= half {
+            lo_r = mid;
+        } else {
+            hi_r = mid;
+        }
+    }
+    let u_right = 0.5 * (lo_r + hi_r);
+    (u_right - u_left).max(0.0)
+}
+
+fn eval_hypermet_gaussian_area(p: &[f64]) -> f64 {
+    p[0] * (1.0 - p[3])
+}
+
+fn grad_hypermet_gaussian_area(p: &[f64], g: &mut [f64]) {
+    g.fill(0.0);
+    g[0] = 1.0 - p[3];
+    g[3] = -p[0];
+}
+
+fn eval_hypermet_tail_area(p: &[f64]) -> f64 {
+    p[0] * p[3]
+}
+
+fn grad_hypermet_tail_area(p: &[f64], g: &mut [f64]) {
+    g.fill(0.0);
+    g[0] = p[3];
+    g[3] = p[0];
+}
+
+fn eval_hypermet_gaussian_fwhm(p: &[f64]) -> f64 {
+    2.0 * (2.0 * std::f64::consts::LN_2).sqrt() * p[2]
+}
+
+fn grad_hypermet_gaussian_fwhm(_p: &[f64], g: &mut [f64]) {
+    g.fill(0.0);
+    g[2] = 2.0 * (2.0 * std::f64::consts::LN_2).sqrt();
+}
+
+fn eval_hypermet_fwhm(p: &[f64]) -> f64 {
+    hypermet_fwhm_f64(p[2], p[3], p[4])
+}
+
+fn grad_hypermet_fwhm(p: &[f64], g: &mut [f64]) {
+    g.fill(0.0);
+    let sig = p[2].max(1e-12);
+    let tf = p[3].clamp(0.0, 1.0);
+    let tau = p[4].max(1e-12);
+
+    let h_sig = (1e-5 * sig).max(1e-9);
+    g[2] = (hypermet_fwhm_f64(sig + h_sig, tf, tau)
+        - hypermet_fwhm_f64((sig - h_sig).max(1e-12), tf, tau))
+        / (sig + h_sig - (sig - h_sig).max(1e-12));
+
+    let h_tf = 1e-5_f64;
+    let tf_hi = (tf + h_tf).min(1.0);
+    let tf_lo = (tf - h_tf).max(0.0);
+    if tf_hi > tf_lo {
+        g[3] = (hypermet_fwhm_f64(sig, tf_hi, tau) - hypermet_fwhm_f64(sig, tf_lo, tau))
+            / (tf_hi - tf_lo);
+    }
+
+    let h_tau = (1e-5 * tau).max(1e-9);
+    g[4] = (hypermet_fwhm_f64(sig, tf, tau + h_tau)
+        - hypermet_fwhm_f64(sig, tf, (tau - h_tau).max(1e-12)))
+        / (tau + h_tau - (tau - h_tau).max(1e-12));
+}
+
+const HYPERMET_DERIVED: [DerivedSpec; 4] = [
+    DerivedSpec {
+        name: "gaussian_area",
+        eval: eval_hypermet_gaussian_area,
+        grad: grad_hypermet_gaussian_area,
+    },
+    DerivedSpec {
+        name: "tail_area",
+        eval: eval_hypermet_tail_area,
+        grad: grad_hypermet_tail_area,
+    },
+    DerivedSpec {
+        name: "gaussian_fwhm",
+        eval: eval_hypermet_gaussian_fwhm,
+        grad: grad_hypermet_gaussian_fwhm,
+    },
+    DerivedSpec {
+        name: "fwhm",
+        eval: eval_hypermet_fwhm,
+        grad: grad_hypermet_fwhm,
+    },
+];
+
+#[inline]
+fn hypermet_kernel_generic<S: Scalar>(x: S, p: &[S; 6]) -> S {
+    let area = p[0];
+    let center = p[1];
+    let sigma = p[2];
+    let tail_frac = p[3];
+    let tau = p[4];
+    let step_amp = p[5];
+
+    let d = x - center;
+    let inv_sqrt_2pi = S::constant(0.5 * FRAC_2_SQRT_PI * FRAC_1_SQRT_2);
+    let inv_s2_sig = S::constant(FRAC_1_SQRT_2) / sigma;
+    let z_step = d * inv_s2_sig;
+    let d_over_sig = d / sigma;
+    let g_exp = (S::constant(-0.5) * d_over_sig * d_over_sig).exp();
+    let gauss = (inv_sqrt_2pi / sigma) * g_exp;
+
+    let z_tail = z_step + sigma / (S::constant(SQRT_2) * tau);
+    let tail_pre = S::constant(0.5) / tau;
+    let tail = if z_tail.value() >= 0.0 {
+        tail_pre * g_exp * z_tail.erfcx()
+    } else {
+        let u = d / tau + (sigma * sigma) / (S::constant(2.0) * tau * tau);
+        tail_pre * u.exp() * z_tail.erfc()
+    };
+
+    let peak = (S::constant(1.0) - tail_frac) * gauss + tail_frac * tail;
+    let step = S::constant(0.5) * z_step.erfc();
+    area * peak + step_amp * step
+}
+
+#[inline]
+fn hypermet_kernel<S: Scalar>(x: f64, p: &[S; 6]) -> S {
+    hypermet_kernel_generic(S::constant(x), p)
+}
+
+/// Phillips & Marlow (1976) `HYPERMET` semiconductor gamma- and X-ray photopeak profile.
+///
+/// Combines a unit-area prompt Gaussian core, an overflow-free `erfcx`-stabilized unit-area
+/// incomplete-charge-collection exponential low-energy tail, and a low-energy small-angle
+/// Compton / escape continuum step sharing the same `center` ($\mu$) and `sigma` ($\sigma$):
+///
+/// $$f(x) = A \left[(1 - f_{\text{tail}})\, G(x; \mu, \sigma) + f_{\text{tail}}\, T(x; \mu, \sigma, \tau)\right] + \frac{S_{\text{step}}}{2} \operatorname{erfc}\!\left(\frac{x - \mu}{\sqrt{2}\sigma}\right).$$
+///
+/// Here `area` ($A \ge 0$) is the **exact net photopeak count area** (Gaussian core plus
+/// incomplete-charge tail, excluding the non-integrable Compton continuum step), and both
+/// `area` and `step_amplitude` carry [`ParamLinearity::Linear`] so [`VarPro`](crate::solvers::VarPro)
+/// projects both amplitudes analytically.
+///
+/// # References
+/// - Phillips, G. W., & Marlow, K. W. (1976), *"Automatic analysis of gamma-ray spectra from
+///   germanium detectors"*, *Nucl. Instrum. Methods* 137(3), 525–536
+///   (<https://doi.org/10.1016/0029-554X(76)90472-9>).
+#[derive(Debug, Clone)]
+pub struct Hypermet {
+    prefix: String,
+}
+
+impl Hypermet {
+    /// Create a new [`Hypermet`] component with the given parameter `prefix`.
+    pub fn new(prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+        }
+    }
+
+    /// Parameter handle for the total net photopeak area $A \ge 0$ (Gaussian + tail; linear parameter).
+    pub fn area(&self) -> ParamId {
+        self.param_id("area")
+    }
+
+    /// Parameter handle for the Gaussian photopeak center $\mu$.
+    pub fn center(&self) -> ParamId {
+        self.param_id("center")
+    }
+
+    /// Parameter handle for the Gaussian core resolution width $\sigma > 0$.
+    pub fn sigma(&self) -> ParamId {
+        self.param_id("sigma")
+    }
+
+    /// Parameter handle for the incomplete-charge-collection tail fraction $f_{\text{tail}} \in [0, 1]$.
+    pub fn tail_fraction(&self) -> ParamId {
+        self.param_id("tail_fraction")
+    }
+
+    /// Parameter handle for the low-energy exponential tail decay constant $\tau > 0$.
+    pub fn tau(&self) -> ParamId {
+        self.param_id("tau")
+    }
+
+    /// Parameter handle for the low-energy Compton / escape step height $S_{\text{step}} \ge 0$ (linear parameter).
+    pub fn step_amplitude(&self) -> ParamId {
+        self.param_id("step_amplitude")
+    }
+
+    /// Derived quantity handle for the prompt Gaussian core area $A (1 - f_{\text{tail}})$.
+    pub fn gaussian_area(&self) -> DerivedId {
+        self.derived_id("gaussian_area")
+    }
+
+    /// Derived quantity handle for the incomplete-charge-collection tail area $A f_{\text{tail}}$.
+    pub fn tail_area(&self) -> DerivedId {
+        self.derived_id("tail_area")
+    }
+
+    /// Derived quantity handle for the Gaussian core resolution $\text{FWHM}_{\text{G}} = 2\sqrt{2\ln 2}\,\sigma$.
+    pub fn gaussian_fwhm(&self) -> DerivedId {
+        self.derived_id("gaussian_fwhm")
+    }
+
+    /// Derived quantity handle for the exact composite photopeak FWHM (core + tail, excluding Compton step).
+    pub fn fwhm(&self) -> DerivedId {
+        self.derived_id("fwhm")
+    }
+}
+
+impl Component<f64> for Hypermet {
+    fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    fn kind_name(&self) -> &'static str {
+        "Hypermet"
+    }
+
+    fn param_specs(&self) -> &[ParamSpec] {
+        &HYPERMET_SPECS
+    }
+
+    fn derived_specs(&self) -> &[DerivedSpec] {
+        &HYPERMET_DERIVED
+    }
+
+    fn guess(&self, x: &[f64], y: &[f64], params: &mut Parameters) {
+        let n = x.len();
+        if n < 3 || n != y.len() {
+            return;
+        }
+        let edge = (n / 10).clamp(1, 5);
+        let y_left = y[..edge].iter().sum::<f64>() / (edge as f64);
+        let y_right = y[(n - edge)..].iter().sum::<f64>() / (edge as f64);
+        let step_est = (y_left - y_right).max(0.0);
+        let base_min = y_left.min(y_right);
+
+        let (max_idx, &max_y) = y
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap_or((n / 2, &1.0));
+        let center = x[max_idx];
+        let peak_height = 0.5f64.mul_add(-step_est, max_y - base_min).max(1e-6);
+
+        // Estimate Gaussian sigma from the high-energy (right) HWHM, which is uncontaminated
+        // by both the low-energy incomplete-charge tail and the low-energy Compton step.
+        let half_target = 0.5f64.mul_add((max_y - y_right).max(1e-6), y_right);
+        let mut right_x = None;
+        for i in max_idx..(n - 1) {
+            if y[i] >= half_target && y[i + 1] <= half_target {
+                let denom = (y[i] - y[i + 1]).abs().max(1e-15);
+                let t = ((y[i] - half_target) / denom).clamp(0.0, 1.0);
+                right_x = Some(t.mul_add(x[i + 1] - x[i], x[i]));
+                break;
+            }
+        }
+        let (_, _, fallback_w) = peak_guess_stats(x, y);
+        let sigma_est = right_x
+            .map(|rx| ((rx - center).abs() / (2.0 * std::f64::consts::LN_2).sqrt()).max(1e-4))
+            .unwrap_or(fallback_w);
+
+        // Trapezoidal net area above step continuum
+        let mut area_trap = 0.0_f64;
+        for i in 0..(n - 1) {
+            let dx = (x[i + 1] - x[i]).abs();
+            let xm = 0.5 * (x[i] + x[i + 1]);
+            let step_bg = (0.5 * step_est)
+                .mul_add(crate::special::erfc((xm - center) / (SQRT_2 * sigma_est)), y_right);
+            let yn0 = (y[i] - step_bg).max(0.0);
+            let yn1 = (y[i + 1] - step_bg).max(0.0);
+            area_trap = (0.5 * dx).mul_add(yn0 + yn1, area_trap);
+        }
+        let area_est = if area_trap > 1e-6 {
+            area_trap
+        } else {
+            peak_height * (2.0 * std::f64::consts::PI).sqrt() * sigma_est
+        };
+
+        drop(params.set(self.area(), area_est.max(1e-6)));
+        drop(params.set(self.center(), center));
+        drop(params.set(self.sigma(), sigma_est));
+        drop(params.set(self.tail_fraction(), 0.15));
+        drop(params.set(self.tau(), (1.5 * sigma_est).max(1e-4)));
+        drop(params.set(self.step_amplitude(), step_est));
+    }
+
+    fn eval_into(&self, x: &[f64], p: &[f64], out: &mut [f64]) {
+        let pf = [p[0], p[1], p[2], p[3], p[4], p[5]];
+        for (xi, oi) in x.iter().zip(out.iter_mut()) {
+            *oi = hypermet_kernel(*xi, &pf);
+        }
+    }
+
+    fn eval_and_jacobian_into(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        out_val: &mut [f64],
+        out_jac: &mut [f64],
+    ) -> bool {
+        eval_jacobian_fixed::<6, _>(x, p, out_val, out_jac, hypermet_kernel);
+        true
+    }
+
+    fn eval_jet2_into(&self, x: &[f64], local_jets: &[Jet2], out: &mut [Jet2]) -> bool {
+        eval_jet2_fixed::<6, _>(x, local_jets, out, hypermet_kernel);
+        true
+    }
+
+    fn eval_x_deriv_into(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        out: &mut [f64],
+        df_dx_out: &mut [f64],
+    ) -> bool {
+        let pd = [
+            Dual::constant(p[0]),
+            Dual::constant(p[1]),
+            Dual::constant(p[2]),
+            Dual::constant(p[3]),
+            Dual::constant(p[4]),
+            Dual::constant(p[5]),
+        ];
+        for ((&xi, oi), di) in x.iter().zip(out.iter_mut()).zip(df_dx_out.iter_mut()) {
+            let r = hypermet_kernel_generic(Dual::variable(xi), &pd);
+            *oi = r.re;
+            *di = r.eps;
+        }
+        true
+    }
+}
+
+impl_model_ops!(Hypermet);

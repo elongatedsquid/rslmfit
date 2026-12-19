@@ -204,6 +204,32 @@ impl BSpline {
         (0..self.n_basis).map(|k| self.coeff(k)).collect()
     }
 
+    /// Initialize this B-spline's control weights to a peak-stripped continuum baseline
+    /// estimated via [`crate::baseline::arpls`] (Baek et al. 2015) with roughness penalty
+    /// `lambda > 0`, returning the estimated baseline vector at `x`.
+    ///
+    /// Unlike [`Component::guess`], which projects raw `y` (including peaks) onto the spline,
+    /// `guess_baseline` strips positive peaks first so joint peak-plus-continuum fits start
+    /// on the underlying background.
+    pub fn guess_baseline(
+        &self,
+        x: &[f64],
+        y: &[f64],
+        params: &mut Parameters,
+        lambda: f64,
+    ) -> Result<Vec<f64>> {
+        if x.len() != y.len() {
+            return Err(FitError::LengthMismatch {
+                field: "y",
+                expected: x.len(),
+                got: y.len(),
+            });
+        }
+        let bg = crate::baseline::arpls(y, lambda, 50, 1e-6)?;
+        self.guess(x, &bg, params);
+        Ok(bg)
+    }
+
     /// Find the active knot span index `span` and effective coordinate `x_eff` such that
     /// `knots[span] <= x_eff <= knots[span + 1]`. Returns `None` outside support when
     /// `boundary_mode == BoundaryMode::Zero`.
