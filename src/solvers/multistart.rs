@@ -6,7 +6,8 @@
 
 use crate::error::{FitError, Result};
 use crate::params::{BoundTransform, ParamRole};
-use crate::report::FitReport;
+use crate::prior::count_effective_prior_terms;
+use crate::report::{FitReport, TerminationReason};
 use crate::solver::{FitProblem, Solver};
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -244,7 +245,8 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for MultiStart<S> 
         if p == 0 {
             return Err(FitError::NoFreeParameters);
         }
-        if problem.x.len() < p {
+        let n_eff_priors = count_effective_prior_terms(problem.priors);
+        if problem.x.len() + n_eff_priors < p {
             return Err(FitError::NotEnoughData {
                 data_points: problem.x.len(),
                 free_params: p,
@@ -328,7 +330,8 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for BasinHopping<S
         if p == 0 {
             return Err(FitError::NoFreeParameters);
         }
-        if problem.x.len() < p {
+        let n_eff_priors = count_effective_prior_terms(problem.priors);
+        if problem.x.len() + n_eff_priors < p {
             return Err(FitError::NotEnoughData {
                 data_points: problem.x.len(),
                 free_params: p,
@@ -350,7 +353,17 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for BasinHopping<S
         let mut total_nfev = current.nfev;
         let mut total_njev = current.njev;
         let mut total_niter = current.niter;
+        let mut hop_history = Vec::new();
+        if problem.record_history {
+            hop_history.push(0.5 * current.objective_cost());
+        }
         let mut best = current.clone();
+        if current.termination == TerminationReason::UserStopped {
+            if problem.record_history && best.cost_history.is_empty() {
+                best.cost_history = hop_history;
+            }
+            return Ok(best);
+        }
         let mut cur_phi = compiled.initial_phi().to_vec();
         // Sync cur_phi from converged `current` physical parameters (clamped away from
         // extreme latent infinities so boundary hits can hop back into the interior)
@@ -404,6 +417,7 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for BasinHopping<S
             total_nfev += cand_rep.nfev;
             total_njev += cand_rep.njev;
             total_niter += cand_rep.niter;
+            let stopped = cand_rep.termination == TerminationReason::UserStopped;
 
             let de = cand_rep.objective_cost() - current.objective_cost();
             let accept = de <= 0.0 || rng.next_f64() < (-de / self.temperature).exp();
@@ -416,11 +430,21 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for BasinHopping<S
                 }
                 current = cand_rep;
             }
+            if problem.record_history {
+                hop_history.push(0.5 * best.objective_cost());
+            }
+            if stopped {
+                best.termination = TerminationReason::UserStopped;
+                break;
+            }
         }
 
         best.nfev = total_nfev;
         best.njev = total_njev;
         best.niter = total_niter;
+        if problem.record_history {
+            best.cost_history = hop_history;
+        }
         Ok(best)
     }
 }

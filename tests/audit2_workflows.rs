@@ -101,8 +101,8 @@ fn b10_m10_f7_odr_ols_init_cov_xy_and_priors() {
         odr_rep.delta_x.iter().any(|&d| d.abs() > 1e-3),
         "ExactOdr delta_x should be non-zero"
     );
-    // Synced objective_cost == 0.5 * odr_chisq
-    assert!(0.5_f64.mul_add(-odr_rep.odr_chisq, odr_rep.report.objective_cost()).abs() < 1e-9);
+    // Synced objective_cost == odr_chisq (2 * total_cost, matching FitReport::objective_cost)
+    assert!((odr_rep.report.objective_cost() - odr_rep.odr_chisq).abs() < 1e-9);
 
     // M10: Invalid cov_xy violating Cauchy-Schwarz must be rejected
     let bad_cov = [0.5; 10]; // 0.5 > 0.35 * 0.25 = 0.0875

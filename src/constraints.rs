@@ -379,6 +379,8 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
         let mut total_niter = 0_usize;
         let mut total_nfev = 0_usize;
         let mut total_njev = 0_usize;
+        let mut cost_history = Vec::new();
+        let mut user_stopped = false;
 
         let mut last_report: Option<FitReport<X>> = None;
         let mut final_phi = compiled.initial_phi().to_vec();
@@ -406,6 +408,12 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
             total_niter += rep.niter;
             total_nfev += rep.nfev;
             total_njev += rep.njev;
+            if problem.record_history {
+                cost_history.extend_from_slice(&rep.cost_history);
+            }
+            if rep.termination == TerminationReason::UserStopped {
+                user_stopped = true;
+            }
 
             // Evaluate primal constraint violations and update Lagrange multipliers
             let mut max_viol = 0.0_f64;
@@ -450,7 +458,7 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
             }
 
             last_report = Some(rep);
-            if max_viol <= self.tol {
+            if user_stopped || max_viol <= self.tol {
                 break;
             }
             if max_viol > 0.25 * prev_viol {
@@ -460,7 +468,9 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
         }
 
         let inner_rep = last_report.ok_or(FitError::NonFiniteEvaluation)?;
-        let term = if last_max_viol <= self.tol {
+        let term = if user_stopped {
+            TerminationReason::UserStopped
+        } else if last_max_viol <= self.tol {
             inner_rep.termination
         } else {
             TerminationReason::MaxIterations
@@ -477,6 +487,7 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
             total_njev,
             term,
         )?;
+        final_rep.cost_history = cost_history;
 
         // Project covariance onto the tangent nullspace of active constraints:
         // Sigma_con = Sigma - Sigma * A^T * (A * Sigma * A^T)^+ * A * Sigma
@@ -557,20 +568,39 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
                 .count()
                 .min(p);
             if q_rank > 0 {
-                let old_dof = final_rep.dof;
-                let eff_free = p.saturating_sub(q_rank);
-                let new_dof = final_rep.n_active.saturating_sub(eff_free);
+                let penalized = !problem.priors.is_empty();
+                let old_eff_dof = final_rep.effective_dof;
+                let new_eff_dof = (old_eff_dof - (q_rank as f64)).max(0.0);
+                let old_resid_dof = if penalized {
+                    ((final_rep.n_active as f64) - old_eff_dof).max(0.0)
+                } else {
+                    final_rep.dof as f64
+                };
+                let new_resid_dof = if penalized {
+                    ((final_rep.n_active as f64) - new_eff_dof).max(0.0)
+                } else {
+                    (final_rep.n_active.saturating_sub(p.saturating_sub(q_rank))) as f64
+                };
+                let new_dof = if penalized {
+                    if new_resid_dof > 1e-6 {
+                        (new_resid_dof.round() as usize).max(1)
+                    } else {
+                        0
+                    }
+                } else {
+                    final_rep.n_active.saturating_sub(p.saturating_sub(q_rank))
+                };
                 if final_rep.scale_covar
                     && final_rep.objective == crate::objective::Objective::LeastSquares
-                    && old_dof > 0
-                    && new_dof > 0
+                    && old_resid_dof > 1e-6
+                    && new_resid_dof > 1e-6
                 {
-                    cov_con *= (old_dof as f64) / (new_dof as f64);
+                    cov_con *= old_resid_dof / new_resid_dof;
                 }
                 final_rep.dof = new_dof;
-                final_rep.effective_dof = (final_rep.effective_dof - (q_rank as f64)).max(0.0);
+                final_rep.effective_dof = new_eff_dof;
                 final_rep.reduced_chisq =
-                    (new_dof > 0).then(|| final_rep.chisq / (new_dof as f64));
+                    (new_resid_dof > 1e-6).then(|| final_rep.chisq / new_resid_dof);
                 final_rep.p_value = crate::report::compute_gof_p_value(
                     final_rep.chisq,
                     new_dof,

@@ -8,8 +8,9 @@
 use crate::error::{FitError, Result};
 use crate::objective::Objective;
 use crate::params::{BoundTransform, ParamRole};
+use crate::prior::count_effective_prior_terms;
 use crate::report::{FitReport, TerminationReason};
-use crate::solver::{FitProblem, Solver};
+use crate::solver::{CallbackAction, FitProblem, IterationInfo, Solver};
 use crate::solvers::common::{build_report, eval_problem_cost};
 use crate::solvers::{PoissonFisher, TrustRegionLm};
 use crate::tape::{CompiledModel, EvalScratch};
@@ -115,7 +116,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
         if p == 0 {
             return Err(FitError::NoFreeParameters);
         }
-        if m < p {
+        let n_eff_priors = count_effective_prior_terms(problem.priors);
+        if m + n_eff_priors < p {
             return Err(FitError::NotEnoughData {
                 data_points: m,
                 free_params: p,
@@ -219,6 +221,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
         let mut trials: Vec<Vec<f64>> = vec![vec![0.0; p]; pop_size];
         let mut niter = 0_usize;
         let mut termination = TerminationReason::MaxIterations;
+        let mut cost_history = Vec::new();
 
         for gen_idx in 0..self.max_generations {
             niter = gen_idx + 1;
@@ -275,6 +278,22 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
                 }
             }
             best_idx = argmin(&costs);
+            if problem.record_history {
+                cost_history.push(costs[best_idx]);
+            }
+            if let Some(cb) = &problem.callback {
+                let info = IterationInfo {
+                    iter: niter,
+                    cost: costs[best_idx],
+                    grad_norm: 0.0,
+                    lambda: 0.0,
+                    nfev,
+                };
+                if cb(&info) == CallbackAction::Stop {
+                    termination = TerminationReason::UserStopped;
+                    break;
+                }
+            }
 
             // Population convergence check (std dev of finite costs)
             let finite_costs: Vec<f64> = costs.iter().copied().filter(|c| c.is_finite()).collect();
@@ -296,7 +315,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
         let best_phi = pop[best_idx].clone();
         let best_de_cost = costs[best_idx];
 
-        if self.polish {
+        if self.polish && termination != TerminationReason::UserStopped {
             let polish_res = match problem.objective {
                 Objective::PoissonCash => {
                     PoissonFisher::default().solve_from_phi(compiled, problem, scratch, &best_phi)
@@ -306,15 +325,20 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
             if let Ok(mut polished) = polish_res
                 && polished.objective_cost().is_finite()
                 && (!best_de_cost.is_finite()
-                    || polished.objective_cost() <= best_de_cost.mul_add(1.0 + 1e-12, 1e-15))
+                    || (0.5 * polished.objective_cost()) <= best_de_cost.mul_add(1.0 + 1e-12, 1e-15))
             {
                 polished.nfev += nfev;
                 polished.niter += niter;
+                if problem.record_history {
+                    let mut combined = cost_history;
+                    combined.extend(polished.cost_history);
+                    polished.cost_history = combined;
+                }
                 return Ok(polished);
             }
         }
 
-        build_report(
+        let mut report = build_report(
             compiled,
             problem,
             scratch,
@@ -323,7 +347,9 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
             nfev,
             0,
             termination,
-        )
+        )?;
+        report.cost_history = cost_history;
+        Ok(report)
     }
 }
 

@@ -278,9 +278,12 @@ pub struct CvReport {
     pub std_mse: f64,
     /// Overall out-of-fold root-mean-square error $\sqrt{\frac{1}{N}\sum_i (y_i - \hat{y}_i^{(-i)})^2}$.
     pub rmse: f64,
+    /// Mean out-of-fold statistical deviance ($2 \cdot \text{cost} / N_{\text{val}}$) evaluated under
+    /// `config.objective` and `config.loss`.
+    pub mean_deviance: f64,
     /// Out-of-fold predictions aligned with the input `y` slice (`NaN` for failed folds).
     pub predictions: Vec<f64>,
-    /// Number of folds where the inner solver returned an error.
+    /// Number of folds where the inner solver returned an error or failed to converge.
     pub n_failed_folds: usize,
 }
 
@@ -456,7 +459,7 @@ where
         prior.validate(compiled.mapping())?;
     }
 
-    type FoldEval = std::result::Result<(Vec<(usize, f64)>, Option<f64>), ()>;
+    type FoldEval = std::result::Result<(Vec<(usize, f64)>, Option<f64>, Option<(f64, usize)>), ()>;
     let eval_fold = |val_indices: &Vec<usize>| -> FoldEval {
         let mut is_val = vec![false; n];
         for &idx in val_indices {
@@ -481,12 +484,18 @@ where
             loss: config.loss,
             objective: obj_train,
             priors: &config.priors,
-            scale_covar: matches!(w_train, Weights::Unweighted),
+            scale_covar: w_train.default_scale_covar(),
+            callback: None,
+            record_history: false,
         };
         let mut scratch = EvalScratch::new(&compiled, x_train.len());
         let report = solver.solve(&compiled, &problem, &mut scratch).map_err(|_| ())?;
+        if !report.converged() {
+            return Err(());
+        }
 
         let x_val: Vec<X> = val_indices.iter().map(|&i| x[i]).collect();
+        let y_val: Vec<f64> = val_indices.iter().map(|&i| y[i]).collect();
         let preds = report.eval(&x_val).map_err(|_| ())?;
 
         let mut se_sum = 0.0_f64;
@@ -501,7 +510,34 @@ where
             }
         }
         let mse = (act_cnt > 0).then(|| se_sum / (act_cnt as f64));
-        Ok((pairs, mse))
+        let dev_opt = if act_cnt > 0 {
+            let w_val = subset_weights(weights, val_indices).ok();
+            let obj_val = subset_objective(&config.objective, val_indices).ok();
+            if let (Some(wv), Some(ov)) = (w_val, obj_val)
+                && let Ok(res_v) = wv.resolve_whitening(&y_val)
+            {
+                let (sw_v, cov_v) = match &res_v {
+                    ResolvedWeights::Unweighted => (None, None),
+                    ResolvedWeights::Diag(v) => (Some(v.as_slice()), None),
+                    ResolvedWeights::Cholesky(l) => (None, Some(l)),
+                };
+                crate::solvers::common::eval_scalar_cost_gls(
+                    &preds,
+                    &y_val,
+                    sw_v,
+                    cov_v,
+                    config.loss,
+                    &ov,
+                )
+                .ok()
+                .map(|c| (2.0 * c, act_cnt))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok((pairs, mse, dev_opt))
     };
 
     #[cfg(feature = "parallel")]
@@ -512,12 +548,20 @@ where
     let mut fold_mse = Vec::with_capacity(folds.len());
     let mut predictions = vec![f64::NAN; n];
     let mut n_failed_folds = 0_usize;
+    let mut total_dev = 0.0_f64;
+    let mut total_dev_cnt = 0_usize;
 
     for res in fold_results {
         match res {
-            Ok((pairs, mse_opt)) => {
+            Ok((pairs, mse_opt, dev_opt)) => {
                 if let Some(mse) = mse_opt {
                     fold_mse.push(mse);
+                }
+                if let Some((dev, cnt)) = dev_opt
+                    && dev.is_finite()
+                {
+                    total_dev += dev;
+                    total_dev_cnt += cnt;
                 }
                 for (idx, pred) in pairs {
                     predictions[idx] = pred;
@@ -563,11 +607,18 @@ where
         f64::NAN
     };
 
+    let mean_deviance = if total_dev_cnt > 0 {
+        total_dev / (total_dev_cnt as f64)
+    } else {
+        mean_mse
+    };
+
     Ok(CvReport {
         fold_mse,
         mean_mse,
         std_mse,
         rmse,
+        mean_deviance,
         predictions,
         n_failed_folds,
     })

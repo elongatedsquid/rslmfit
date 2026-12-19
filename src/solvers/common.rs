@@ -56,7 +56,7 @@ pub fn cash_deviance_masked(
 /// Overflow-free `(-ln Phi(z), phi(z)/Phi(z))` for standard Normal CDF $\Phi(z)$
 /// (used in Tobit / left-censored Normal likelihood).
 #[inline]
-fn neg_log_phi_and_mills(z: f64) -> (f64, f64) {
+pub fn neg_log_phi_and_mills(z: f64) -> (f64, f64) {
     if z >= 0.0 {
         let phi_cdf = 0.5 * special::erfc(-z * FRAC_1_SQRT_2);
         let phi_pdf = (0.5 * FRAC_2_SQRT_PI * FRAC_1_SQRT_2) * (-0.5 * z * z).exp();
@@ -563,24 +563,15 @@ pub fn assemble_problem_weighted_system<X: Copy + Send + Sync + 'static>(
                 }
                 0.5 * cost_sum
             } else {
-                let mut sub_jw = DMatrix::<f64>::zeros(m, p);
-                let mut sub_rw = DVector::<f64>::zeros(m);
-                let c = assemble_weighted_system(
+                assemble_weighted_system(
                     vals,
                     jac,
                     problem.y,
                     problem.sqrt_weights,
                     problem.loss,
-                    &mut sub_jw,
-                    &mut sub_rw,
-                );
-                for i in 0..m {
-                    rw_vec[i] = sub_rw[i];
-                    for col in 0..p {
-                        jw_mat[(i, col)] = sub_jw[(i, col)];
-                    }
-                }
-                c
+                    jw_mat,
+                    rw_vec,
+                )
             }
         }
         Objective::PoissonCash => {
@@ -1059,9 +1050,9 @@ fn robust_variance_scale(
     y: &[f64],
     sqrt_weights: Option<&[f64]>,
     robust_cost: f64,
-    dof: usize,
+    resid_dof: f64,
 ) -> f64 {
-    if dof == 0 {
+    if resid_dof <= 0.0 {
         return 1.0;
     }
     let mut abs_res: Vec<f64> = sqrt_weights.map_or_else(
@@ -1075,7 +1066,7 @@ fn robust_variance_scale(
     );
     let n_active = abs_res.len();
     if n_active < 4 {
-        return (2.0 * robust_cost) / (dof as f64);
+        return (2.0 * robust_cost) / resid_dof;
     }
     abs_res.sort_by(f64::total_cmp);
     let med = if n_active % 2 == 1 {
@@ -1084,13 +1075,24 @@ fn robust_variance_scale(
         0.5 * (abs_res[n_active / 2 - 1] + abs_res[n_active / 2])
     };
     let sigma_mad = 1.482_602_218_505_602 * med;
-    // Correct finite-sample degrees of freedom n_active / dof
-    let s2_mad = (sigma_mad * sigma_mad) * (n_active as f64) / (dof as f64);
+    // Correct finite-sample degrees of freedom n_active / resid_dof
+    let s2_mad = (sigma_mad * sigma_mad) * (n_active as f64) / resid_dof;
     if s2_mad > 0.0 {
         s2_mad
     } else {
-        (2.0 * robust_cost) / (dof as f64)
+        (2.0 * robust_cost) / resid_dof
     }
+}
+
+/// Precomputed $p \times p$ normal equations for sparse report construction without
+/// allocating a dense $m \times p$ Jacobian matrix.
+pub struct PrecomputedGram {
+    /// Total normal matrix $H = J_{\text{data}}^T J_{\text{data}} + H_{\text{prior}}$.
+    pub h_full: DMatrix<f64>,
+    /// Data-only normal matrix $J_{\text{data}}^T J_{\text{data}}$ when priors are active.
+    pub h_data: Option<DMatrix<f64>>,
+    /// Total objective cost (data + priors) at the converged solution.
+    pub total_cost: f64,
 }
 
 /// Build a complete [`FitReport<X>`] at converged latent vector `phi`,
@@ -1107,48 +1109,251 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
     njev: usize,
     termination: TerminationReason,
 ) -> Result<FitReport<X>> {
+    build_report_with_gram(
+        compiled,
+        problem,
+        scratch,
+        phi,
+        niter,
+        nfev,
+        njev,
+        termination,
+        None,
+    )
+}
+
+/// Build a [`FitReport<X>`] optionally reusing a precomputed $p \times p$ [`PrecomputedGram`]
+/// (used by [`SparseLm`](crate::solvers::SparseLm) to avoid allocating any dense $m \times p$ matrix).
+#[allow(clippy::too_many_arguments)]
+pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
+    compiled: &CompiledModel<X>,
+    problem: &FitProblem<'_, X>,
+    scratch: &mut EvalScratch,
+    phi: Vec<f64>,
+    niter: usize,
+    nfev: usize,
+    njev: usize,
+    termination: TerminationReason,
+    precomputed: Option<PrecomputedGram>,
+) -> Result<FitReport<X>> {
     let m = problem.x.len();
     let p = compiled.n_free();
     let n_total = compiled.n_total_params();
 
-    let _ = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
-    let vals = &scratch.reg_vals[..m];
-    let jac = &scratch.reg_jacs[..m * p];
-
-    let quad_priors = priors_are_quadratic(problem.priors);
-    let n_prior_rows = if quad_priors {
-        prior_row_count(problem.priors)
-    } else {
-        0
-    };
-    let mut jw_mat = DMatrix::<f64>::zeros(m + n_prior_rows, p);
-    let mut rw_vec = DVector::<f64>::zeros(m + n_prior_rows);
-    let total_cost = if quad_priors {
-        assemble_problem_weighted_system(
-            vals,
-            jac,
-            problem,
-            compiled,
-            scratch,
-            &mut jw_mat,
-            &mut rw_vec,
-        )?
-    } else {
-        let no_prior_problem = FitProblem {
-            priors: &[],
-            ..problem.clone()
+    let (total_cost, h_data, condition_number, mut cov_phi) = if let Some(gram) = precomputed {
+        // Evaluate model values and decode physical parameters + M_jac without touching reg_jacs.
+        let _ = compiled.eval(scratch, problem.x, &phi)?;
+        compiled.mapping.decode_values_and_jacobian(
+            &phi,
+            &mut scratch.theta[..n_total],
+            &mut scratch.m_jac[..n_total * p],
+            &mut scratch.tie_dual[..compiled.mapping.max_tie_arity.max(1)],
+        );
+        let mut d_inv = vec![1.0_f64; p];
+        for j in 0..p {
+            let dj = gram.h_full[(j, j)].max(0.0).sqrt();
+            if dj > 1e-30 {
+                d_inv[j] = 1.0 / dj;
+            }
+        }
+        let mut h_scaled = gram.h_full;
+        for r in 0..p {
+            for c in 0..p {
+                h_scaled[(r, c)] *= d_inv[r] * d_inv[c];
+            }
+        }
+        let eig = h_scaled.symmetric_eigen();
+        let ev_max = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+        let ev_min = eig
+            .eigenvalues
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let cond = if ev_min > 0.0 {
+            (ev_max / ev_min).sqrt()
+        } else {
+            f64::INFINITY
         };
-        let c_data = assemble_problem_weighted_system(
-            vals,
-            jac,
-            &no_prior_problem,
-            compiled,
-            scratch,
-            &mut jw_mat,
-            &mut rw_vec,
-        )?;
-        c_data + eval_priors_cost(problem.priors, compiled.mapping(), scratch)?
+        let tol = ev_max * 1e-13;
+        let inv_ev = DVector::from_iterator(
+            p,
+            eig.eigenvalues
+                .iter()
+                .map(|&ev| if ev > tol { 1.0 / ev } else { 0.0 }),
+        );
+        let mut c_mat =
+            &eig.eigenvectors * DMatrix::from_diagonal(&inv_ev) * eig.eigenvectors.transpose();
+        for r in 0..p {
+            for c in 0..p {
+                c_mat[(r, c)] *= d_inv[r] * d_inv[c];
+            }
+        }
+        (gram.total_cost, gram.h_data, cond, c_mat)
+    } else {
+        let _ = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
+        let vals = &scratch.reg_vals[..m];
+        let jac = &scratch.reg_jacs[..m * p];
+
+        let quad_priors = priors_are_quadratic(problem.priors);
+        let n_prior_rows = if quad_priors {
+            prior_row_count(problem.priors)
+        } else {
+            0
+        };
+        let mut jw_mat = DMatrix::<f64>::zeros(m + n_prior_rows, p);
+        let mut rw_vec = DVector::<f64>::zeros(m + n_prior_rows);
+        let tc = if quad_priors {
+            assemble_problem_weighted_system(
+                vals,
+                jac,
+                problem,
+                compiled,
+                scratch,
+                &mut jw_mat,
+                &mut rw_vec,
+            )?
+        } else {
+            let no_prior_problem = FitProblem {
+                priors: &[],
+                ..problem.clone()
+            };
+            let c_data = assemble_problem_weighted_system(
+                vals,
+                jac,
+                &no_prior_problem,
+                compiled,
+                scratch,
+                &mut jw_mat,
+                &mut rw_vec,
+            )?;
+            c_data + eval_priors_cost(problem.priors, compiled.mapping(), scratch)?
+        };
+
+        // W5: For StudentT { nu }, replace data rows 0..m of jw_mat with exact expected Fisher
+        // information rows sqrt((nu + 1) / (nu + 3)) * J_w0 before inverting for covariance.
+        if let Objective::StudentT { nu } = problem.objective {
+            let fisher_scale = ((nu + 1.0) / (nu + 3.0)).sqrt();
+            if let Some(l) = problem.cov_cholesky {
+                let j_mat = DMatrix::from_column_slice(m, p, jac);
+                if let Some(jw0) = l.solve_lower_triangular(&j_mat) {
+                    for i in 0..m {
+                        for c in 0..p {
+                            jw_mat[(i, c)] = fisher_scale * jw0[(i, c)];
+                        }
+                    }
+                }
+            } else {
+                for i in 0..m {
+                    let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
+                    let w = fisher_scale * swi;
+                    for c in 0..p {
+                        jw_mat[(i, c)] = w * jac[c * m + i];
+                    }
+                }
+            }
+        }
+
+        let hd = if problem.priors.is_empty() {
+            None
+        } else {
+            let j_data = jw_mat.rows(0, m);
+            Some(j_data.transpose() * j_data)
+        };
+
+        let (cond, c_phi) = if quad_priors {
+            let mut d_inv = vec![1.0_f64; p];
+            let n_rows = jw_mat.nrows();
+            for j in 0..p {
+                let col_norm = jw_mat.column(j).norm();
+                if col_norm > 1e-30 {
+                    d_inv[j] = 1.0 / col_norm;
+                    for i in 0..n_rows {
+                        jw_mat[(i, j)] *= d_inv[j];
+                    }
+                }
+            }
+            let svd = jw_mat.svd(false, true);
+            let s = &svd.singular_values;
+            let s_max = s.iter().copied().fold(0.0_f64, f64::max);
+            let s_min = s.iter().copied().fold(f64::INFINITY, f64::min);
+            let cond = if s_min > 0.0 {
+                s_max / s_min
+            } else {
+                f64::INFINITY
+            };
+
+            let c_phi = if let Some(vt) = &svd.v_t {
+                let tol = s_max * 1e-13;
+                let s_inv2 = DVector::from_iterator(
+                    s.len(),
+                    s.iter()
+                        .map(|&sv| if sv > tol { 1.0 / (sv * sv) } else { 0.0 }),
+                );
+                let mut c_mat = vt.transpose() * DMatrix::from_diagonal(&s_inv2) * vt;
+                for r in 0..p {
+                    for c in 0..p {
+                        c_mat[(r, c)] *= d_inv[r] * d_inv[c];
+                    }
+                }
+                c_mat
+            } else {
+                return Err(FitError::SingularCovariance);
+            };
+            (cond, c_phi)
+        } else {
+            let mut h_full = jw_mat.transpose() * &jw_mat;
+            let mut dummy_rhs = DVector::<f64>::zeros(p);
+            let _ = crate::prior::add_priors_covariance_hessian(
+                problem.priors,
+                compiled.mapping(),
+                scratch,
+                &mut h_full,
+                &mut dummy_rhs,
+            )?;
+            let mut d_inv = vec![1.0_f64; p];
+            for j in 0..p {
+                let dj = h_full[(j, j)].max(0.0).sqrt();
+                if dj > 1e-30 {
+                    d_inv[j] = 1.0 / dj;
+                }
+            }
+            let mut h_scaled = h_full;
+            for r in 0..p {
+                for c in 0..p {
+                    h_scaled[(r, c)] *= d_inv[r] * d_inv[c];
+                }
+            }
+            let eig = h_scaled.symmetric_eigen();
+            let ev_max = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+            let ev_min = eig
+                .eigenvalues
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let cond = if ev_min > 0.0 {
+                (ev_max / ev_min).sqrt()
+            } else {
+                f64::INFINITY
+            };
+            let tol = ev_max * 1e-13;
+            let inv_ev = DVector::from_iterator(
+                p,
+                eig.eigenvalues
+                    .iter()
+                    .map(|&ev| if ev > tol { 1.0 / ev } else { 0.0 }),
+            );
+            let mut c_mat =
+                &eig.eigenvectors * DMatrix::from_diagonal(&inv_ev) * eig.eigenvectors.transpose();
+            for r in 0..p {
+                for c in 0..p {
+                    c_mat[(r, c)] *= d_inv[r] * d_inv[c];
+                }
+            }
+            (cond, c_mat)
+        };
+        (tc, hd, cond, c_phi)
     };
+    let vals = &scratch.reg_vals[..m];
     let data_cost = eval_scalar_cost_gls(
         vals,
         problem.y,
@@ -1205,142 +1410,6 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
 
     let primary_stat = stat_for_info.unwrap_or(chisq);
     let objective_cost = 2.0 * total_cost;
-    let dof = n_active.saturating_sub(p);
-    let reduced_chisq = if dof > 0 {
-        Some(primary_stat / (dof as f64))
-    } else {
-        None
-    };
-
-    // W5: For StudentT { nu }, replace data rows 0..m of jw_mat with exact expected Fisher
-    // information rows sqrt((nu + 1) / (nu + 3)) * J_w0 before inverting for covariance.
-    if let Objective::StudentT { nu } = problem.objective {
-        let fisher_scale = ((nu + 1.0) / (nu + 3.0)).sqrt();
-        if let Some(l) = problem.cov_cholesky {
-            let j_mat = DMatrix::from_column_slice(m, p, jac);
-            if let Some(jw0) = l.solve_lower_triangular(&j_mat) {
-                for i in 0..m {
-                    for c in 0..p {
-                        jw_mat[(i, c)] = fisher_scale * jw0[(i, c)];
-                    }
-                }
-            }
-        } else {
-            for i in 0..m {
-                let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
-                let w = fisher_scale * swi;
-                for c in 0..p {
-                    jw_mat[(i, c)] = w * jac[c * m + i];
-                }
-            }
-        }
-    }
-
-    // Compute data-only normal matrix H_data = J_data^T J_data before scaling jw_mat,
-    // needed for effective degrees of freedom EDF = tr(Sigma_{phi,unscaled} H_data)
-    // whenever MAP/smoothness priors are active.
-    let h_data = if problem.priors.is_empty() {
-        None
-    } else {
-        let j_data = jw_mat.rows(0, m);
-        Some(j_data.transpose() * j_data)
-    };
-
-    // Compute equilibrated covariance in latent space:
-    // - Quadratic-only priors: direct thin SVD on J_w (avoids squaring condition number).
-    // - Custom priors present: form H = J_data^T J_data + H_priors (includes ALL priors!)
-    //   and compute equilibrated symmetric eigendecomposition pseudoinverse.
-    let (condition_number, mut cov_phi) = if quad_priors {
-        let mut d_inv = vec![1.0_f64; p];
-        let n_rows = jw_mat.nrows();
-        for j in 0..p {
-            let col_norm = jw_mat.column(j).norm();
-            if col_norm > 1e-30 {
-                d_inv[j] = 1.0 / col_norm;
-                for i in 0..n_rows {
-                    jw_mat[(i, j)] *= d_inv[j];
-                }
-            }
-        }
-        let svd = jw_mat.svd(false, true);
-        let s = &svd.singular_values;
-        let s_max = s.iter().copied().fold(0.0_f64, f64::max);
-        let s_min = s.iter().copied().fold(f64::INFINITY, f64::min);
-        let cond = if s_min > 0.0 {
-            s_max / s_min
-        } else {
-            f64::INFINITY
-        };
-
-        let c_phi = if let Some(vt) = &svd.v_t {
-            let tol = s_max * 1e-13;
-            let s_inv2 = DVector::from_iterator(
-                s.len(),
-                s.iter()
-                    .map(|&sv| if sv > tol { 1.0 / (sv * sv) } else { 0.0 }),
-            );
-            let mut c_mat = vt.transpose() * DMatrix::from_diagonal(&s_inv2) * vt;
-            for r in 0..p {
-                for c in 0..p {
-                    c_mat[(r, c)] *= d_inv[r] * d_inv[c];
-                }
-            }
-            c_mat
-        } else {
-            return Err(FitError::SingularCovariance);
-        };
-        (cond, c_phi)
-    } else {
-        let mut h_full = jw_mat.transpose() * &jw_mat;
-        let mut dummy_rhs = DVector::<f64>::zeros(p);
-        let _ = add_priors_to_normal_eqs(
-            problem.priors,
-            compiled,
-            scratch,
-            &mut h_full,
-            &mut dummy_rhs,
-        )?;
-        let mut d_inv = vec![1.0_f64; p];
-        for j in 0..p {
-            let dj = h_full[(j, j)].max(0.0).sqrt();
-            if dj > 1e-30 {
-                d_inv[j] = 1.0 / dj;
-            }
-        }
-        let mut h_scaled = h_full;
-        for r in 0..p {
-            for c in 0..p {
-                h_scaled[(r, c)] *= d_inv[r] * d_inv[c];
-            }
-        }
-        let eig = h_scaled.symmetric_eigen();
-        let ev_max = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
-        let ev_min = eig
-            .eigenvalues
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min);
-        let cond = if ev_min > 0.0 {
-            (ev_max / ev_min).sqrt()
-        } else {
-            f64::INFINITY
-        };
-        let tol = ev_max * 1e-13;
-        let inv_ev = DVector::from_iterator(
-            p,
-            eig.eigenvalues
-                .iter()
-                .map(|&ev| if ev > tol { 1.0 / ev } else { 0.0 }),
-        );
-        let mut c_mat =
-            &eig.eigenvectors * DMatrix::from_diagonal(&inv_ev) * eig.eigenvectors.transpose();
-        for r in 0..p {
-            for c in 0..p {
-                c_mat[(r, c)] *= d_inv[r] * d_inv[c];
-            }
-        }
-        (cond, c_mat)
-    };
 
     let effective_dof = h_data.as_ref().map_or(p as f64, |hd| {
         let mut tr = 0.0_f64;
@@ -1349,23 +1418,45 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
                 tr = cov_phi[(r, c)].mul_add(hd[(r, c)], tr);
             }
         }
-        tr.clamp(0.0, p as f64)
+        tr.clamp(0.0, (p as f64).min(n_active as f64))
     });
 
-    // For non-LeastSquares likelihood objectives, inverse Fisher information is already properly scaled.
-    if problem.objective == Objective::LeastSquares && problem.scale_covar {
-        if dof > 0 {
-            let s2 = if problem.loss.is_linear() {
-                reduced_chisq.unwrap_or(1.0)
-            } else {
-                robust_variance_scale(vals, problem.y, problem.sqrt_weights, data_cost, dof)
-            };
-            cov_phi *= s2;
-        } else if !problem.priors.is_empty() && (n_active as f64) > effective_dof + 1e-6 {
-            let eff_resid_dof = (n_active as f64) - effective_dof;
-            let s2 = primary_stat / eff_resid_dof;
-            cov_phi *= s2;
+    let penalized = !problem.priors.is_empty();
+    let eff_resid_dof = if penalized {
+        ((n_active as f64) - effective_dof).max(0.0)
+    } else {
+        (n_active.saturating_sub(p)) as f64
+    };
+    let has_resid_dof = if penalized {
+        eff_resid_dof > 1e-6
+    } else {
+        n_active > p
+    };
+    let dof = if penalized {
+        if has_resid_dof {
+            (eff_resid_dof.round() as usize).max(1)
+        } else {
+            0
         }
+    } else {
+        n_active.saturating_sub(p)
+    };
+    let reduced_chisq = if has_resid_dof {
+        Some(primary_stat / eff_resid_dof)
+    } else {
+        None
+    };
+
+    // For non-LeastSquares likelihood objectives, inverse Fisher information is already properly scaled.
+    // Under MAP/smoothness priors, use continuous `eff_resid_dof = N - EDF` for all p (avoiding
+    // any discontinuity between p = N - 1 and p >= N).
+    if problem.objective == Objective::LeastSquares && problem.scale_covar && has_resid_dof {
+        let s2 = if problem.loss.is_linear() {
+            primary_stat / eff_resid_dof
+        } else {
+            robust_variance_scale(vals, problem.y, problem.sqrt_weights, data_cost, eff_resid_dof)
+        };
+        cov_phi *= s2;
     }
 
     // Physical parameter covariance: Sigma_theta = M * Sigma_phi * M^T
@@ -1443,35 +1534,38 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
     }
 
     let mf = (n_active.max(1)) as f64;
-    let pf = p as f64;
+    let edf = if penalized { effective_dof } else { p as f64 };
     let r_squared = if ss_tot > 0.0 {
         1.0 - (rss / ss_tot)
     } else {
         1.0
     };
-    let adj_r_squared = if dof > 0 && n_active > 1 {
-        Some(1.0 - (1.0 - r_squared) * ((n_active - 1) as f64) / (dof as f64))
+    let adj_r_squared = if has_resid_dof && n_active > 1 {
+        Some(1.0 - (1.0 - r_squared) * ((n_active - 1) as f64) / eff_resid_dof)
     } else {
         None
     };
-    let (aic, bic, k_info) = match problem.objective {
+    // Penalized / nonparametric information criteria use effective degrees of freedom `edf`
+    // in place of raw parameter count `p`; see Eilers & Marx (1996, Stat. Sci. 11(2), 89-121,
+    // https://doi.org/10.1214/ss/1038425655) and Hurvich, Simonoff & Tsai (1998, JRSS-B 60(2),
+    // 271-293, https://doi.org/10.1111/1467-9868.00125).
+    let (aic, bic, kf_info) = match problem.objective {
         Objective::LeastSquares if problem.scale_covar => {
-            // Estimated residual variance adds 1 parameter (K = p + 1).
-            let k = p + 1;
-            let kf = k as f64;
+            // Estimated residual variance adds 1 parameter (K = edf + 1).
+            let kf = edf + 1.0;
             let safe_stat = (primary_stat / mf).max(1e-300);
             (
                 mf.mul_add(safe_stat.ln(), 2.0 * kf),
                 mf.mul_add(safe_stat.ln(), kf * mf.ln()),
-                k,
+                kf,
             )
         }
         Objective::LeastSquares => {
-            // Known-variance WLS / GLS: -2 ln L = chi^2 + const (K = p).
+            // Known-variance WLS / GLS: -2 ln L = chi^2 + const (K = edf).
             (
-                2.0f64.mul_add(pf, primary_stat),
-                pf.mul_add(mf.ln(), primary_stat),
-                p,
+                2.0f64.mul_add(edf, primary_stat),
+                edf.mul_add(mf.ln(), primary_stat),
+                edf,
             )
         }
         Objective::StudentT { nu } => {
@@ -1483,20 +1577,19 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
             );
             let neg2_ll = (2.0 * mf).mul_add(log_norm, primary_stat);
             (
-                2.0f64.mul_add(pf, neg2_ll),
-                pf.mul_add(mf.ln(), neg2_ll),
-                p,
+                2.0f64.mul_add(edf, neg2_ll),
+                edf.mul_add(mf.ln(), neg2_ll),
+                edf,
             )
         }
         _ => (
-            2.0f64.mul_add(pf, primary_stat),
-            pf.mul_add(mf.ln(), primary_stat),
-            p,
+            2.0f64.mul_add(edf, primary_stat),
+            edf.mul_add(mf.ln(), primary_stat),
+            edf,
         ),
     };
-    let aicc = if n_active > k_info + 1 {
-        let kf = k_info as f64;
-        Some(aic + (2.0 * kf * (kf + 1.0)) / ((n_active - k_info - 1) as f64))
+    let aicc = if (n_active as f64) > kf_info + 1.0 + 1e-9 {
+        Some(aic + (2.0 * kf_info * (kf_info + 1.0)) / ((n_active as f64) - kf_info - 1.0))
     } else {
         None
     };

@@ -14,13 +14,15 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use statrs::distribution::{ContinuousCDF, Normal};
 
+use crate::confidence::nudge_exact_bound_free_params;
 use crate::error::{FitError, Result};
 use crate::model_selection::{subset_objective, subset_weights};
-use crate::objective::{Loss, ResolvedWeights, Weights};
+use crate::objective::{Loss, Objective, ResolvedWeights, Weights};
 use crate::params::ParamKey;
 use crate::prior::Prior;
 use crate::report::FitReport;
 use crate::solver::{FitProblem, Solver};
+use crate::solvers::common::POISSON_MODEL_FLOOR;
 use crate::tape::EvalScratch;
 
 /// Bootstrap resampling strategy.
@@ -52,10 +54,16 @@ pub struct BootstrapConfig {
     pub seed: u64,
     /// Nominal confidence interval coverage in `(0, 1)` (default: `0.95`).
     pub confidence: f64,
-    /// Robust loss passed to each bootstrap refit (default: [`Loss::Linear`]).
+    /// Robust loss passed to each bootstrap refit (inherits [`FitReport::loss`] by default).
     pub loss: Loss,
-    /// Optional MAP priors passed to each bootstrap refit.
+    /// Optional MAP priors passed to each bootstrap refit (inherits [`FitReport::priors`] by default).
     pub priors: Vec<Prior>,
+    /// When `true`, force `self.loss` even when `self.loss == Loss::Linear` instead of
+    /// inheriting the [`FitReport`]'s fitted loss (set automatically by [`Self::with_loss`]).
+    pub override_loss: bool,
+    /// When `true`, force `self.priors` even when empty instead of inheriting the
+    /// [`FitReport`]'s fitted priors (set automatically by [`Self::with_priors`]).
+    pub override_priors: bool,
 }
 
 impl Default for BootstrapConfig {
@@ -67,11 +75,25 @@ impl Default for BootstrapConfig {
             confidence: 0.95,
             loss: Loss::Linear,
             priors: Vec::new(),
+            override_loss: false,
+            override_priors: false,
         }
     }
 }
 
 impl BootstrapConfig {
+    /// Construct a [`BootstrapConfig`] explicitly pre-populated with `report`'s `loss` and `priors`.
+    #[must_use]
+    pub fn from_report<X: Copy + Send + Sync + 'static>(report: &FitReport<X>) -> Self {
+        Self {
+            loss: report.loss(),
+            priors: report.priors().to_vec(),
+            override_loss: true,
+            override_priors: true,
+            ..Self::default()
+        }
+    }
+
     /// Set the number of bootstrap replicates.
     #[must_use]
     pub const fn with_n_samples(mut self, n_samples: usize) -> Self {
@@ -104,6 +126,7 @@ impl BootstrapConfig {
     #[must_use]
     pub const fn with_loss(mut self, loss: Loss) -> Self {
         self.loss = loss;
+        self.override_loss = true;
         self
     }
 
@@ -111,7 +134,24 @@ impl BootstrapConfig {
     #[must_use]
     pub fn with_priors(mut self, priors: Vec<Prior>) -> Self {
         self.priors = priors;
+        self.override_priors = true;
         self
+    }
+
+    const fn effective_loss(&self, report_loss: Loss) -> Loss {
+        if self.override_loss || !self.loss.is_linear() {
+            self.loss
+        } else {
+            report_loss
+        }
+    }
+
+    fn effective_priors<'a>(&'a self, report_priors: &'a [Prior]) -> &'a [Prior] {
+        if self.override_priors || !self.priors.is_empty() {
+            &self.priors
+        } else {
+            report_priors
+        }
     }
 }
 
@@ -196,8 +236,36 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         if y.iter().any(|v| !v.is_finite()) {
             return Err(FitError::NonFiniteInput("y"));
         }
-        config.loss.validate()?;
+        let eff_loss = config.effective_loss(self.loss);
+        let eff_priors = config.effective_priors(&self.priors);
+        eff_loss.validate()?;
+        if !eff_loss.is_linear() && self.objective != Objective::LeastSquares {
+            return Err(FitError::InvalidConfig(
+                "non-linear robust Loss in bootstrap is only supported with Objective::LeastSquares",
+            ));
+        }
         self.objective.validate(y.len())?;
+        if matches!(
+            config.method,
+            BootstrapMethod::Residual | BootstrapMethod::Wild | BootstrapMethod::ParametricNormal
+        ) && matches!(
+            self.objective,
+            Objective::PoissonCash
+                | Objective::NegativeBinomial { .. }
+                | Objective::Binomial
+                | Objective::PoissonGaussianBg { .. }
+        ) {
+            return Err(FitError::InvalidConfig(
+                "Residual, Wild, and ParametricNormal bootstrap generate signed continuous y values and cannot be used with count or Binomial likelihoods; use Pairs or ParametricPoisson",
+            ));
+        }
+        if config.method == BootstrapMethod::ParametricPoisson
+            && matches!(self.objective, Objective::Binomial)
+        {
+            return Err(FitError::InvalidConfig(
+                "ParametricPoisson bootstrap cannot be used with Objective::Binomial proportions",
+            ));
+        }
         if config.method == BootstrapMethod::Pairs && matches!(weights, Weights::Covariance(_)) {
             return Err(FitError::InvalidConfig(
                 "BootstrapMethod::Pairs is incompatible with Weights::Covariance (duplicate rows create a singular covariance); use Residual, Wild, or ParametricNormal",
@@ -262,9 +330,11 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             };
 
         // Warm-start every replicate at the converged solution while preserving parameter bounds
-        // (essential when the original report came from physical-space solvers like Trf or LbfgsB).
-        let warm_compiled = self.compiled.source_model.compile(&self.params)?;
-        for prior in &config.priors {
+        // (nudging exact boundary hits slightly interior so smooth latent solvers have non-zero gradient).
+        let mut warm_params = self.params.clone();
+        nudge_exact_bound_free_params(&mut warm_params);
+        let warm_compiled = self.compiled.source_model.compile(&warm_params)?;
+        for prior in eff_priors {
             prior.validate(warm_compiled.mapping())?;
         }
         let n_params = self.param_names.len();
@@ -370,10 +440,12 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 y: &yb,
                 sqrt_weights: sw,
                 cov_cholesky: cov_l,
-                loss: config.loss,
+                loss: eff_loss,
                 objective: obj_b,
-                priors: &config.priors,
+                priors: eff_priors,
                 scale_covar: self.scale_covar,
+                callback: None,
+                record_history: false,
             };
             let mut scratch = EvalScratch::new(&warm_compiled, xb.len());
             let rep_fit = solver.solve(&warm_compiled, &problem, &mut scratch).ok()?;
@@ -416,7 +488,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         let z_hi = norm.inverse_cdf(q_hi);
 
         // Infinitesimal-jackknife BCa acceleration a_j = sum(L_ij^3) / (6 * (sum(L_ij^2))^(3/2))
-        let accel = self.compute_bca_acceleration(x, y, &resolved_full, &residuals);
+        let accel = self.compute_bca_acceleration(x, y, &resolved_full, &fitted, &residuals, eff_loss);
 
         let mut means = vec![0.0_f64; n_params];
         let mut summaries = BTreeMap::new();
@@ -494,9 +566,11 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
     fn compute_bca_acceleration(
         &self,
         x: &[X],
-        _y: &[f64],
+        y: &[f64],
         resolved: &ResolvedWeights,
+        fitted: &[f64],
         residuals: &[f64],
+        eff_loss: Loss,
     ) -> Vec<f64> {
         let m = x.len();
         let p = self.compiled.n_free();
@@ -522,31 +596,111 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         }
         let m_cov = &m_mat * &self.cov_phi; // n_total x p
 
-        // Whitened residual and Jacobian per observation
+        // Compute per-observation / per-whitened-datum score vector psi_i (length p)
+        // so GLS Cholesky, robust M-estimator losses, and GLM likelihoods produce exact
+        // empirical influence values L_i = M * cov_phi * psi_i.
         let mut s2 = vec![0.0_f64; n_total];
         let mut s3 = vec![0.0_f64; n_total];
         let mut j_row = nalgebra::DVector::<f64>::zeros(p);
-        for i in 0..m {
-            let w_i = match resolved {
-                ResolvedWeights::Unweighted => 1.0,
-                ResolvedWeights::Diag(sw) => {
-                    if sw[i] <= 0.0 {
-                        continue;
-                    }
-                    sw[i] * sw[i]
-                }
-                ResolvedWeights::Cholesky(_) => 1.0,
+
+        if let ResolvedWeights::Cholesky(l) = resolved {
+            let r_vec = nalgebra::DVector::from_column_slice(residuals);
+            let j_mat = DMatrix::from_column_slice(m, p, jac_phi);
+            let (Some(z), Some(jw)) = (
+                l.solve_lower_triangular(&r_vec),
+                l.solve_lower_triangular(&j_mat),
+            ) else {
+                return accel;
             };
-            let ri = residuals[i] * w_i;
-            for c in 0..p {
-                j_row[c] = jac_phi[c * m + i];
+            for i in 0..m {
+                let zi = z[i];
+                let score_w = match &self.objective {
+                    Objective::StudentT { nu } => ((nu + 1.0) / (nu + zi * zi)) * zi,
+                    _ => {
+                        if eff_loss.is_linear() {
+                            zi
+                        } else {
+                            eff_loss.eval_rho_and_deriv(zi * zi).1 * zi
+                        }
+                    }
+                };
+                for c in 0..p {
+                    j_row[c] = jw[(i, c)];
+                }
+                let infl = &m_cov * (&j_row * score_w);
+                for j in 0..n_total {
+                    let v = infl[j];
+                    let v2 = v * v;
+                    s2[j] += v2;
+                    s3[j] = v2.mul_add(v, s3[j]);
+                }
             }
-            let infl = &m_cov * &j_row * ri;
-            for j in 0..n_total {
-                let v = infl[j];
-                let v2 = v * v;
-                s2[j] += v2;
-                s3[j] = v2.mul_add(v, s3[j]);
+        } else {
+            let sw_opt = match resolved {
+                ResolvedWeights::Diag(sw) => Some(sw.as_slice()),
+                _ => None,
+            };
+            for i in 0..m {
+                let swi = sw_opt.map_or(1.0, |s| s[i]);
+                if sw_opt.is_some() && swi <= 0.0 {
+                    continue;
+                }
+                let fi = fitted[i];
+                let ri = residuals[i];
+                let score_mult = match &self.objective {
+                    Objective::LeastSquares => {
+                        let rw = swi * ri;
+                        let rho_p = if eff_loss.is_linear() {
+                            1.0
+                        } else {
+                            eff_loss.eval_rho_and_deriv(rw * rw).1
+                        };
+                        swi * swi * rho_p * ri
+                    }
+                    Objective::StudentT { nu } => {
+                        let rw = swi * ri;
+                        swi * swi * ((nu + 1.0) / (nu + rw * rw)) * ri
+                    }
+                    Objective::PoissonCash => ri / fi.max(POISSON_MODEL_FLOOR),
+                    Objective::NegativeBinomial { alpha } => {
+                        let f_pos = fi.max(POISSON_MODEL_FLOOR);
+                        ri / (f_pos * alpha.mul_add(f_pos, 1.0))
+                    }
+                    Objective::Binomial => {
+                        let ni = swi * swi;
+                        let f_c = fi.clamp(1e-12, 1.0 - 1e-12);
+                        ni * ri / (f_c * (1.0 - f_c))
+                    }
+                    Objective::PoissonGaussianBg { bg, bg_sigma } => {
+                        let sig2 = bg_sigma[i] * bg_sigma[i];
+                        let d = bg[i] - sig2 - fi;
+                        let disc = d
+                            .mul_add(d, 4.0 * sig2.mul_add(y[i], fi * (bg[i] - sig2)))
+                            .max(0.0);
+                        let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
+                        let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
+                        (y[i] - mu) / mu
+                    }
+                    Objective::CensoredNormal { upper_limit } => {
+                        let rw = swi * ri;
+                        if upper_limit[i] {
+                            let (_, mills) = crate::solvers::common::neg_log_phi_and_mills(rw);
+                            -swi * mills
+                        } else {
+                            swi * rw
+                        }
+                    }
+                };
+                for c in 0..p {
+                    j_row[c] = jac_phi[c * m + i];
+                }
+                let infl = &m_cov * (&j_row * score_mult);
+                for j in 0..n_total {
+                    let v = infl[j];
+                    let v2 = v * v;
+                    s2[j] += v2;
+                    s3[j] = v2.mul_add(v, s3[j]);
+                }
             }
         }
         for j in 0..n_total {

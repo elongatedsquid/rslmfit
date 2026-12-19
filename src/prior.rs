@@ -849,14 +849,38 @@ pub(crate) fn add_priors_cost_and_grad(
     Ok(total)
 }
 
-/// Add quadratic prior Hessian $H_{\text{prior}}$ and descent RHS $-\nabla_\phi U$ into
-/// `(h_mat, rhs)` (and return prior cost $U$).
+/// Add quadratic prior IRLS majorizer / Gauss-Newton Hessian $H_{\text{prior}}$ and descent RHS
+/// $-\nabla_\phi U$ into `(h_mat, rhs)` for optimization steps (and return prior cost $U$).
 pub(crate) fn add_priors_normal_equations(
     priors: &[Prior],
     mapping: &ParamMapping,
     scratch: &EvalScratch,
     h_mat: &mut DMatrix<f64>,
     rhs: &mut DVector<f64>,
+) -> Result<f64> {
+    add_priors_normal_equations_inner(priors, mapping, scratch, h_mat, rhs, false)
+}
+
+/// Add posterior covariance Hessian contribution $H_{\text{prior}}$ into `(h_mat, rhs)`
+/// (capping smoothed `Prior::Laplace` corner curvature at $1 / b^2$ so the smoothing
+/// parameter $\epsilon = 10^{-8} b$ never collapses posterior standard errors).
+pub(crate) fn add_priors_covariance_hessian(
+    priors: &[Prior],
+    mapping: &ParamMapping,
+    scratch: &EvalScratch,
+    h_mat: &mut DMatrix<f64>,
+    rhs: &mut DVector<f64>,
+) -> Result<f64> {
+    add_priors_normal_equations_inner(priors, mapping, scratch, h_mat, rhs, true)
+}
+
+fn add_priors_normal_equations_inner(
+    priors: &[Prior],
+    mapping: &ParamMapping,
+    scratch: &EvalScratch,
+    h_mat: &mut DMatrix<f64>,
+    rhs: &mut DVector<f64>,
+    for_covariance: bool,
 ) -> Result<f64> {
     if priors.is_empty() {
         return Ok(0.0);
@@ -975,10 +999,14 @@ pub(crate) fn add_priors_normal_equations(
                 let r = d.hypot(eps);
                 total = r.mul_add(inv_b, total);
                 let du = (d * inv_b) / r;
-                // Cap local second derivative at Laplace global precision 1 / b^2 so smooth
-                // corner eps = 1e-8 * b never injects an artificial 1e8 / b^2 Hessian spike.
-                let d2u_raw = (eps * eps * inv_b) / (r * r * r);
-                let d2u = d2u_raw.min(inv_b * inv_b);
+                // During optimization, use the exact IRLS quadratic majorizer 1 / (b * r) so
+                // steps contract monotonically to `loc` without zig-zagging across the L1 kink;
+                // during covariance estimation, cap at global Laplace precision 1 / b^2.
+                let d2u = if for_covariance {
+                    ((eps * eps * inv_b) / (r * r * r)).min(inv_b * inv_b)
+                } else {
+                    inv_b / r
+                };
                 for c in 0..p {
                     let mc = m_jac[c * n_total + idx];
                     rhs[c] = (-du).mul_add(mc, rhs[c]);

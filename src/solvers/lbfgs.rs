@@ -10,9 +10,9 @@ use nalgebra::DMatrix;
 
 use crate::error::{FitError, Result};
 use crate::objective::Objective;
-use crate::prior::add_priors_normal_equations;
+use crate::prior::{add_priors_normal_equations, count_effective_prior_terms};
 use crate::report::{FitReport, TerminationReason};
-use crate::solver::{FitProblem, Solver};
+use crate::solver::{CallbackAction, FitProblem, IterationInfo, Solver};
 use crate::solvers::common::{
     POISSON_MODEL_FLOOR, build_report, eval_problem_cost, eval_problem_cost_and_grad,
     finalize_box_constrained_report, is_step_converged,
@@ -374,7 +374,8 @@ impl Lbfgs {
         if p == 0 {
             return Err(FitError::NoFreeParameters);
         }
-        if m < p {
+        let n_eff_priors = count_effective_prior_terms(problem.priors);
+        if m + n_eff_priors < p {
             return Err(FitError::NotEnoughData {
                 data_points: m,
                 free_params: p,
@@ -395,6 +396,7 @@ impl Lbfgs {
         let mut nfev = 0_usize;
         let mut njev = 0_usize;
         let mut termination = TerminationReason::MaxIterations;
+        let mut cost_history = Vec::new();
 
         let _ = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
         nfev += 1;
@@ -421,6 +423,22 @@ impl Lbfgs {
         for iter in 0..self.max_iter {
             niter = iter + 1;
 
+            if problem.record_history {
+                cost_history.push(cost);
+            }
+            if let Some(cb) = &problem.callback {
+                let info = IterationInfo {
+                    iter: niter,
+                    cost,
+                    grad_norm: g_cos,
+                    lambda: 0.0,
+                    nfev,
+                };
+                if cb(&info) == CallbackAction::Stop {
+                    termination = TerminationReason::UserStopped;
+                    break;
+                }
+            }
             if g_cos <= self.gtol {
                 termination = TerminationReason::GradientTolerance;
                 break;
@@ -520,7 +538,7 @@ impl Lbfgs {
             }
         }
 
-        build_report(
+        let mut report = build_report(
             compiled,
             problem,
             scratch,
@@ -529,7 +547,9 @@ impl Lbfgs {
             nfev,
             njev,
             termination,
-        )
+        )?;
+        report.cost_history = cost_history;
+        Ok(report)
     }
 }
 
@@ -615,7 +635,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for LbfgsB {
         if p == 0 {
             return Err(FitError::NoFreeParameters);
         }
-        if m < p {
+        let n_eff_priors = count_effective_prior_terms(problem.priors);
+        if m + n_eff_priors < p {
             return Err(FitError::NotEnoughData {
                 data_points: m,
                 free_params: p,
@@ -662,6 +683,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for LbfgsB {
         let mut nfev = 0_usize;
         let mut njev = 0_usize;
         let mut termination = TerminationReason::MaxIterations;
+        let mut cost_history = Vec::new();
 
         let _ = raw_compiled.eval_and_jacobian(&mut raw_scratch, problem.x, &x)?;
         nfev += 1;
@@ -708,6 +730,22 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for LbfgsB {
                 }
             }
 
+            if problem.record_history {
+                cost_history.push(cost);
+            }
+            if let Some(cb) = &problem.callback {
+                let info = IterationInfo {
+                    iter: niter,
+                    cost,
+                    grad_norm: max_proj_cos,
+                    lambda: 0.0,
+                    nfev,
+                };
+                if cb(&info) == CallbackAction::Stop {
+                    termination = TerminationReason::UserStopped;
+                    break;
+                }
+            }
             if max_proj_cos <= self.gtol {
                 termination = TerminationReason::GradientTolerance;
                 break;
@@ -862,6 +900,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for LbfgsB {
             &grad,
             &raw_scratch,
         );
+        report.cost_history = cost_history;
 
         Ok(report)
     }

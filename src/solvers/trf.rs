@@ -10,11 +10,13 @@
 use nalgebra::{DMatrix, DVector};
 
 use crate::error::{FitError, Result};
+use crate::prior::count_effective_prior_terms;
 use crate::report::{FitReport, TerminationReason};
-use crate::solver::{FitProblem, Solver};
+use crate::solver::{CallbackAction, FitProblem, IterationInfo, Solver};
 use crate::solvers::common::{
-    assemble_problem_weighted_system, build_report, eval_problem_cost, eval_problem_cost_and_grad,
-    finalize_box_constrained_report, is_step_converged, prior_row_count, priors_are_quadratic,
+    add_priors_to_normal_eqs, assemble_problem_weighted_system, build_report, eval_problem_cost,
+    eval_problem_cost_and_grad, finalize_box_constrained_report, is_step_converged,
+    prior_row_count, priors_are_quadratic,
 };
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -114,7 +116,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
         if p == 0 {
             return Err(FitError::NoFreeParameters);
         }
-        if m < p {
+        let n_eff_priors = count_effective_prior_terms(problem.priors);
+        if m + n_eff_priors < p {
             return Err(FitError::NotEnoughData {
                 data_points: m,
                 free_params: p,
@@ -154,19 +157,29 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
         let mut jv_cl = vec![0.0_f64; p];
         let mut g_min = vec![0.0_f64; p];
 
-        let n_prior_rows = if priors_are_quadratic(problem.priors) {
+        let quad_priors = priors_are_quadratic(problem.priors);
+        let n_prior_rows = if quad_priors {
             prior_row_count(problem.priors)
         } else {
-            return Err(FitError::InvalidConfig(
-                "Trf supports Gaussian and SmoothnessL2 priors; use Lbfgs/LbfgsB for Prior::Custom",
-            ));
+            0
         };
         let n_rows = m + n_prior_rows;
 
         let mut jw_mat = DMatrix::<f64>::zeros(n_rows, p);
         let mut rw_vec = DVector::<f64>::zeros(n_rows);
-        let mut aug_mat = DMatrix::<f64>::zeros(n_rows + p, p);
-        let mut aug_rhs = DVector::<f64>::zeros(n_rows + p);
+        let mut aug_mat = if quad_priors {
+            DMatrix::<f64>::zeros(n_rows + p, p)
+        } else {
+            DMatrix::<f64>::zeros(0, 0)
+        };
+        let mut aug_rhs = if quad_priors {
+            DVector::<f64>::zeros(n_rows + p)
+        } else {
+            DVector::<f64>::zeros(0)
+        };
+        let mut h_mat = DMatrix::<f64>::zeros(p, p);
+        let mut a_mat = DMatrix::<f64>::zeros(p, p);
+        let mut scaled_rhs = DVector::<f64>::zeros(p);
 
         let mut lambda = self.initial_lambda;
         let mut nu = 2.0_f64;
@@ -174,6 +187,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
         let mut nfev = 0_usize;
         let mut njev = 0_usize;
         let mut termination = TerminationReason::MaxIterations;
+        let mut cost_history = Vec::new();
 
         for iter in 0..self.max_iter {
             niter = iter + 1;
@@ -182,18 +196,44 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
             nfev += 1;
             njev += 1;
 
-            let cost = assemble_problem_weighted_system(
-                &raw_scratch.reg_vals[..m],
-                &raw_scratch.reg_jacs[..m * p],
-                problem,
-                &raw_compiled,
-                &raw_scratch,
-                &mut jw_mat,
-                &mut rw_vec,
-            )?;
+            let (cost, grad) = if quad_priors {
+                let c = assemble_problem_weighted_system(
+                    &raw_scratch.reg_vals[..m],
+                    &raw_scratch.reg_jacs[..m * p],
+                    problem,
+                    &raw_compiled,
+                    &raw_scratch,
+                    &mut jw_mat,
+                    &mut rw_vec,
+                )?;
+                (c, jw_mat.transpose() * &rw_vec)
+            } else {
+                let no_prior_problem = FitProblem {
+                    priors: &[],
+                    ..problem.clone()
+                };
+                let mut c = assemble_problem_weighted_system(
+                    &raw_scratch.reg_vals[..m],
+                    &raw_scratch.reg_jacs[..m * p],
+                    &no_prior_problem,
+                    &raw_compiled,
+                    &raw_scratch,
+                    &mut jw_mat,
+                    &mut rw_vec,
+                )?;
+                h_mat = jw_mat.transpose() * &jw_mat;
+                let mut g = jw_mat.transpose() * &rw_vec;
+                c += add_priors_to_normal_eqs(
+                    problem.priors,
+                    &raw_compiled,
+                    &raw_scratch,
+                    &mut h_mat,
+                    &mut g,
+                )?;
+                (c, g)
+            };
 
-            // Descent RHS grad = J_w^T r_w = -nabla E(x)
-            let grad = jw_mat.transpose() * &rw_vec;
+            // Descent RHS grad = -nabla E(x)
             for j in 0..p {
                 g_min[j] = -grad[j];
             }
@@ -206,7 +246,11 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
             };
             let mut max_kkt_cos = 0.0_f64;
             for j in 0..p {
-                let col_norm = jw_mat.column(j).norm();
+                let col_norm = if quad_priors {
+                    jw_mat.column(j).norm()
+                } else {
+                    h_mat[(j, j)].max(0.0).sqrt()
+                };
                 if iter == 0 {
                     diag_scale[j] = if col_norm > 1e-30 { col_norm } else { 1.0 };
                 } else {
@@ -222,6 +266,22 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                     max_kkt_cos = max_kkt_cos.max(grad[j].abs() / (col_norm * r_norm));
                 }
             }
+            if problem.record_history {
+                cost_history.push(cost);
+            }
+            if let Some(cb) = &problem.callback {
+                let info = IterationInfo {
+                    iter: niter,
+                    cost,
+                    grad_norm: max_kkt_cos,
+                    lambda,
+                    nfev,
+                };
+                if cb(&info) == CallbackAction::Stop {
+                    termination = TerminationReason::UserStopped;
+                    break;
+                }
+            }
             if max_kkt_cos <= self.gtol {
                 termination = TerminationReason::GradientTolerance;
                 break;
@@ -235,7 +295,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                     break;
                 }
 
-                // Coleman-Li scaled augmented Jacobian:
+                // Coleman-Li scaled augmented Jacobian / normal equations:
                 // Use a bounded floor on v_cl so the Gauss-Newton step can cross and hit
                 // exact active bounds in finite steps (rather than stalling at 1e-20).
                 let mut eff_scale = vec![1.0_f64; p];
@@ -244,39 +304,59 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                     eff_scale[j] = s_cl / diag_scale[j];
                 }
 
-                let sqrt_lam = lambda.sqrt();
-                for c in 0..p {
-                    let sc = eff_scale[c];
+                let mut d_hat = if quad_priors {
+                    let sqrt_lam = lambda.sqrt();
+                    for c in 0..p {
+                        let sc = eff_scale[c];
+                        for i in 0..n_rows {
+                            aug_mat[(i, c)] = jw_mat[(i, c)] * sc;
+                        }
+                        let cl_curv = (g_min[c].abs() * jv_cl[c].abs())
+                            / (diag_scale[c] * diag_scale[c]).max(1e-60);
+                        let diag_damp = (lambda + cl_curv).max(0.0).sqrt().max(sqrt_lam);
+                        for r in 0..p {
+                            aug_mat[(n_rows + r, c)] = if r == c { diag_damp } else { 0.0 };
+                        }
+                    }
                     for i in 0..n_rows {
-                        aug_mat[(i, c)] = jw_mat[(i, c)] * sc;
+                        aug_rhs[i] = rw_vec[i];
                     }
-                    // Include Coleman-Li curvature term |g_c| * |jv_c| in diagonal damping
-                    let cl_curv = (g_min[c].abs() * jv_cl[c].abs())
-                        / (diag_scale[c] * diag_scale[c]).max(1e-60);
-                    let diag_damp = lambda.mul_add(1.0, cl_curv).max(0.0).sqrt().max(sqrt_lam);
                     for r in 0..p {
-                        aug_mat[(n_rows + r, c)] = if r == c { diag_damp } else { 0.0 };
+                        aug_rhs[n_rows + r] = 0.0;
                     }
-                }
-                for i in 0..n_rows {
-                    aug_rhs[i] = rw_vec[i];
-                }
-                for r in 0..p {
-                    aug_rhs[n_rows + r] = 0.0;
-                }
 
-                let qr = aug_mat.clone().qr();
-                let r_tri = qr.r();
-                let mut qt_rhs = aug_rhs.clone();
-                qr.q_tr_mul(&mut qt_rhs);
-                let qt_top = qt_rhs.rows(0, p).into_owned();
-                let Some(mut d_hat) = r_tri
-                    .solve_upper_triangular(&qt_top)
-                    .filter(|v| v.iter().all(|z| z.is_finite()))
-                else {
-                    lambda *= nu;
-                    nu *= 2.0;
-                    continue;
+                    let qr = aug_mat.clone().qr();
+                    let r_tri = qr.r();
+                    let mut qt_rhs = aug_rhs.clone();
+                    qr.q_tr_mul(&mut qt_rhs);
+                    let qt_top = qt_rhs.rows(0, p).into_owned();
+                    let Some(dh) = r_tri
+                        .solve_upper_triangular(&qt_top)
+                        .filter(|v| v.iter().all(|z| z.is_finite()))
+                    else {
+                        lambda *= nu;
+                        nu *= 2.0;
+                        continue;
+                    };
+                    dh
+                } else {
+                    for r in 0..p {
+                        let sr = eff_scale[r];
+                        scaled_rhs[r] = grad[r] * sr;
+                        for c in 0..p {
+                            a_mat[(r, c)] = h_mat[(r, c)] * sr * eff_scale[c];
+                        }
+                        let cl_curv = (g_min[r].abs() * jv_cl[r].abs())
+                            / (diag_scale[r] * diag_scale[r]).max(1e-60);
+                        a_mat[(r, r)] += (lambda + cl_curv).max(lambda);
+                    }
+                    let svd = a_mat.clone().svd(true, true);
+                    let Ok(dh) = svd.solve(&scaled_rhs, 1e-14) else {
+                        lambda *= nu;
+                        nu *= 2.0;
+                        continue;
+                    };
+                    dh
                 };
                 for j in 0..p {
                     d_hat[j] *= eff_scale[j];
@@ -336,10 +416,15 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
 
                 let actual_red = cost - cost_try;
                 // Quadratic model predicted reduction along actual feasible step `step_buf`:
-                // m(0) - m(s) = grad^T s - 0.5 ||J_w s||^2
+                // m(0) - m(s) = grad^T s - 0.5 s^T H s
                 let s_vec = DVector::from_column_slice(&step_buf);
-                let js = &jw_mat * &s_vec;
-                let pred_red = 0.5f64.mul_add(-js.norm_squared(), grad.dot(&s_vec));
+                let quad_term = if quad_priors {
+                    let js = &jw_mat * &s_vec;
+                    js.norm_squared()
+                } else {
+                    s_vec.dot(&(&h_mat * &s_vec))
+                };
+                let pred_red = 0.5f64.mul_add(-quad_term, grad.dot(&s_vec));
 
                 if actual_red > 0.0 {
                     let rho = if pred_red > 0.0 {
@@ -405,6 +490,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
             &g_min,
             &raw_scratch,
         );
+        report.cost_history = cost_history;
 
         Ok(report)
     }

@@ -11,8 +11,9 @@ use nalgebra::{DMatrix, DVector};
 
 use crate::error::{FitError, Result};
 use crate::objective::Objective;
+use crate::prior::count_effective_prior_terms;
 use crate::report::{FitReport, TerminationReason};
-use crate::solver::{FitProblem, Solver};
+use crate::solver::{CallbackAction, FitProblem, IterationInfo, Solver};
 use crate::solvers::common::{
     add_priors_to_normal_eqs, assemble_poisson_fisher_masked, build_report, cash_deviance_masked,
     is_step_converged, scaled_gradient_cos_norm,
@@ -82,7 +83,8 @@ impl PoissonFisher {
         if p == 0 {
             return Err(FitError::NoFreeParameters);
         }
-        if m < p {
+        let n_eff_priors = count_effective_prior_terms(problem.priors);
+        if m + n_eff_priors < p {
             return Err(FitError::NotEnoughData {
                 data_points: m,
                 free_params: p,
@@ -103,6 +105,7 @@ impl PoissonFisher {
         let mut nfev = 0_usize;
         let mut njev = 0_usize;
         let mut termination = TerminationReason::MaxIterations;
+        let mut cost_history = Vec::new();
 
         for iter in 0..self.max_iter {
             niter = iter + 1;
@@ -139,6 +142,22 @@ impl PoissonFisher {
             }
 
             let g_cos = scaled_gradient_cos_norm(score.as_slice(), &f_mat, cost);
+            if problem.record_history {
+                cost_history.push(cost);
+            }
+            if let Some(cb) = &problem.callback {
+                let info = IterationInfo {
+                    iter: niter,
+                    cost,
+                    grad_norm: g_cos,
+                    lambda,
+                    nfev,
+                };
+                if cb(&info) == CallbackAction::Stop {
+                    termination = TerminationReason::UserStopped;
+                    break;
+                }
+            }
             if g_cos <= self.gtol {
                 termination = TerminationReason::GradientTolerance;
                 break;
@@ -253,7 +272,7 @@ impl PoissonFisher {
         let mut cash_problem = problem.clone();
         cash_problem.objective = Objective::PoissonCash;
         cash_problem.scale_covar = false;
-        build_report(
+        let mut report = build_report(
             compiled,
             &cash_problem,
             scratch,
@@ -262,7 +281,9 @@ impl PoissonFisher {
             nfev,
             njev,
             termination,
-        )
+        )?;
+        report.cost_history = cost_history;
+        Ok(report)
     }
 }
 

@@ -10,6 +10,8 @@
 //! $\Sigma_{l,k} = V_k^{-1} + V_k^{-1} W_k^T \Sigma_g W_k V_k^{-1}$.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
 
 use nalgebra::{DMatrix, DVector};
 
@@ -17,9 +19,12 @@ use crate::error::{FitError, Result};
 use crate::expr::Model;
 use crate::objective::{Loss, Objective, ResolvedWeights, Weights};
 use crate::params::{ParamKey, Parameter, Parameters};
-use crate::prior::{Prior, add_priors_normal_equations, eval_priors_cost};
+use crate::prior::{
+    Prior, add_priors_covariance_hessian, add_priors_normal_equations, count_effective_prior_terms,
+    eval_priors_cost,
+};
 use crate::report::TerminationReason;
-use crate::solver::FitProblem;
+use crate::solver::{CallbackAction, FitProblem, IterationCallback, IterationInfo};
 use crate::solvers::common::{assemble_problem_weighted_system, eval_scalar_cost_gls};
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -30,6 +35,8 @@ pub struct GlobalDataset<'a, X: Copy + Send + Sync + 'static = f64> {
     pub model: Model<X>,
     /// Local parameters specific to this dataset (excluding shared global parameters).
     pub local_params: Parameters,
+    /// Optional MAP priors / regularization penalties specific to this dataset's parameters.
+    pub local_priors: Vec<Prior>,
     /// Domain coordinates slice.
     pub x: &'a [X],
     /// Observed response values.
@@ -65,6 +72,8 @@ pub struct GlobalFitReport {
     pub niter: usize,
     /// Optimizer termination reason.
     pub termination: TerminationReason,
+    /// Per-iteration total objective cost recorded when history recording is enabled.
+    pub cost_history: Vec<f64>,
 }
 
 impl GlobalFitReport {
@@ -176,7 +185,6 @@ fn equilibrated_solve_vec(m: &DMatrix<f64>, b: &DVector<f64>, rel_tol: f64) -> O
 }
 
 /// Global multi-dataset nonlinear solver with block-angular Schur-complement elimination.
-#[derive(Debug)]
 pub struct GlobalFit<'a, X: Copy + Send + Sync + 'static = f64> {
     global_params: Parameters,
     datasets: Vec<GlobalDataset<'a, X>>,
@@ -188,6 +196,27 @@ pub struct GlobalFit<'a, X: Copy + Send + Sync + 'static = f64> {
     xtol: f64,
     gtol: f64,
     scale_covar: Option<bool>,
+    callback: Option<IterationCallback>,
+    record_history: bool,
+}
+
+impl<X: Copy + Send + Sync + 'static + fmt::Debug> fmt::Debug for GlobalFit<'_, X> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GlobalFit")
+            .field("global_params", &self.global_params)
+            .field("datasets", &self.datasets)
+            .field("loss", &self.loss)
+            .field("objective", &self.objective)
+            .field("priors", &self.priors)
+            .field("max_iter", &self.max_iter)
+            .field("ftol", &self.ftol)
+            .field("xtol", &self.xtol)
+            .field("gtol", &self.gtol)
+            .field("scale_covar", &self.scale_covar)
+            .field("has_callback", &self.callback.is_some())
+            .field("record_history", &self.record_history)
+            .finish()
+    }
 }
 
 impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
@@ -204,6 +233,8 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
             xtol: 1e-10,
             gtol: 1e-10,
             scale_covar: None,
+            callback: None,
+            record_history: false,
         }
     }
 
@@ -219,6 +250,29 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
         self.datasets.push(GlobalDataset {
             model,
             local_params,
+            local_priors: Vec::new(),
+            x,
+            y,
+            weights,
+        });
+        self
+    }
+
+    /// Add a dataset `(model, local_params, x, y, weights)` together with dataset-local
+    /// MAP [`Prior`]s (e.g., per-dataset baseline smoothness or amplitude priors).
+    pub fn add_dataset_with_priors(
+        mut self,
+        model: Model<X>,
+        local_params: Parameters,
+        x: &'a [X],
+        y: &'a [f64],
+        weights: Weights,
+        local_priors: impl IntoIterator<Item = Prior>,
+    ) -> Self {
+        self.datasets.push(GlobalDataset {
+            model,
+            local_params,
+            local_priors: local_priors.into_iter().collect(),
             x,
             y,
             weights,
@@ -262,6 +316,22 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
         self
     }
 
+    /// Attach a per-iteration observer / early-stopping callback.
+    pub fn callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(&IterationInfo) -> CallbackAction + Send + Sync + 'static,
+    {
+        self.callback = Some(Arc::new(callback));
+        self
+    }
+
+    /// Enable or disable recording per-iteration total objective cost in
+    /// [`GlobalFitReport::cost_history`].
+    pub const fn record_history(mut self, enabled: bool) -> Self {
+        self.record_history = enabled;
+        self
+    }
+
     /// Compile all datasets and solve jointly using block-angular Schur complement LM.
     pub fn run(self) -> Result<GlobalFitReport> {
         if self.datasets.is_empty() {
@@ -295,6 +365,7 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
         // Compile each dataset with merged (global_params U local_params)
         struct CompiledDataset<'a, X: Copy + Send + Sync + 'static> {
             compiled: CompiledModel<X>,
+            local_priors: Vec<Prior>,
             x: &'a [X],
             y: &'a [f64],
             sqrt_weights: Option<Vec<f64>>,
@@ -308,6 +379,7 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
         let mut c_datasets: Vec<CompiledDataset<'a, X>> = Vec::with_capacity(self.datasets.len());
         let mut total_points = 0_usize;
         let mut total_local_free = 0_usize;
+        let mut total_local_prior_terms = 0_usize;
         let mut all_unweighted = true;
 
         for ds in &self.datasets {
@@ -358,6 +430,10 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                 merged.upsert(lp.clone());
             }
             let compiled = ds.model.compile(&merged)?;
+            for lp in &ds.local_priors {
+                lp.validate(compiled.mapping())?;
+            }
+            total_local_prior_terms += count_effective_prior_terms(&ds.local_priors);
             let mut global_col_map = Vec::new();
             let mut local_col_map = Vec::new();
             for (ds_free_idx, &param_idx) in compiled.mapping.free_to_param.iter().enumerate() {
@@ -371,6 +447,7 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
             total_local_free += local_col_map.len();
             c_datasets.push(CompiledDataset {
                 compiled,
+                local_priors: ds.local_priors.clone(),
                 x: ds.x,
                 y: ds.y,
                 sqrt_weights: sw,
@@ -381,8 +458,8 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
         }
 
         let total_free = p_g + total_local_free;
-        let n_prior_rows = crate::prior::count_quadratic_prior_rows(&self.priors);
-        if total_points + n_prior_rows < total_free {
+        let n_prior_terms = count_effective_prior_terms(&self.priors) + total_local_prior_terms;
+        if total_points + n_prior_terms < total_free {
             return Err(FitError::NotEnoughData {
                 data_points: total_points,
                 free_params: total_free,
@@ -443,7 +520,9 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
         let mut lambda = 1e-3_f64;
         let mut nu = 2.0_f64;
         let mut niter = 0_usize;
+        let mut nfev = 0_usize;
         let mut termination = TerminationReason::MaxIterations;
+        let mut cost_history = Vec::new();
 
         for iter in 0..self.max_iter {
             niter = iter + 1;
@@ -463,6 +542,7 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                 let _ = cd
                     .compiled
                     .eval_and_jacobian(&mut scratches[k], cd.x, &phi_k)?;
+                nfev += 1;
                 let mut jw_k = DMatrix::<f64>::zeros(m_k, p_k);
                 let mut rw_k = DVector::<f64>::zeros(m_k);
                 let ds_prob = FitProblem {
@@ -474,6 +554,8 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                     objective: self.objective.clone(),
                     priors: &[],
                     scale_covar: false,
+                    callback: None,
+                    record_history: false,
                 };
                 total_cost += assemble_problem_weighted_system(
                     &scratches[k].reg_vals[..m_k],
@@ -484,8 +566,17 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                     &mut jw_k,
                     &mut rw_k,
                 )?;
-                let h_k = jw_k.transpose() * &jw_k;
-                let g_k = jw_k.transpose() * &rw_k;
+                let mut h_k = jw_k.transpose() * &jw_k;
+                let mut g_k = jw_k.transpose() * &rw_k;
+                if !cd.local_priors.is_empty() {
+                    total_cost += add_priors_normal_equations(
+                        &cd.local_priors,
+                        cd.compiled.mapping(),
+                        &scratches[k],
+                        &mut h_k,
+                        &mut g_k,
+                    )?;
+                }
 
                 let p_lk = cd.local_col_map.len();
                 let mut w_k = DMatrix::<f64>::zeros(p_g, p_lk);
@@ -557,6 +648,22 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                     } else if g_l_blocks[k][j].abs() > 0.0 && total_cost <= 1e-300 {
                         max_cos = f64::INFINITY;
                     }
+                }
+            }
+            if self.record_history {
+                cost_history.push(total_cost);
+            }
+            if let Some(cb) = &self.callback {
+                let info = IterationInfo {
+                    iter: niter,
+                    cost: total_cost,
+                    grad_norm: max_cos,
+                    lambda,
+                    nfev,
+                };
+                if cb(&info) == CallbackAction::Stop {
+                    termination = TerminationReason::UserStopped;
+                    break;
                 }
             }
             if max_cos <= self.gtol {
@@ -664,6 +771,7 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                         eval_ok = false;
                         break;
                     };
+                    nfev += 1;
                     let Ok(ck) = eval_scalar_cost_gls(
                         vals_k,
                         cd.y,
@@ -676,6 +784,19 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                         break;
                     };
                     cost_try += ck;
+                    if !cd.local_priors.is_empty() {
+                        match eval_priors_cost(
+                            &cd.local_priors,
+                            cd.compiled.mapping(),
+                            &scratches[k],
+                        ) {
+                            Ok(lpc) => cost_try += lpc,
+                            Err(_) => {
+                                eval_ok = false;
+                                break;
+                            }
+                        }
+                    }
                 }
                 if eval_ok && !self.priors.is_empty() {
                     decode_global_to_scratch(&phi_g_try, &mut g_scratch);
@@ -764,6 +885,8 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                 objective: self.objective.clone(),
                 priors: &[],
                 scale_covar: false,
+                callback: None,
+                record_history: false,
             };
             let ds_cost = assemble_problem_weighted_system(
                 &scratches[k].reg_vals[..m_k],
@@ -774,7 +897,40 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                 &mut jw_k,
                 &mut rw_k,
             )?;
-            let h_k = jw_k.transpose() * &jw_k;
+            // Use exact expected Fisher information rows sqrt((nu + 1) / (nu + 3)) * J_w0 for StudentT covariance.
+            if let Objective::StudentT { nu } = self.objective {
+                let fisher_scale = ((nu + 1.0) / (nu + 3.0)).sqrt();
+                let jac_k = &scratches[k].reg_jacs[..m_k * p_k];
+                if let Some(ref l) = cd.cov_cholesky {
+                    let j_mat = DMatrix::from_column_slice(m_k, p_k, jac_k);
+                    if let Some(jw0) = l.solve_lower_triangular(&j_mat) {
+                        for i in 0..m_k {
+                            for c in 0..p_k {
+                                jw_k[(i, c)] = fisher_scale * jw0[(i, c)];
+                            }
+                        }
+                    }
+                } else {
+                    for i in 0..m_k {
+                        let swi = cd.sqrt_weights.as_deref().map_or(1.0, |s| s[i]);
+                        let w = fisher_scale * swi;
+                        for c in 0..p_k {
+                            jw_k[(i, c)] = w * jac_k[c * m_k + i];
+                        }
+                    }
+                }
+            }
+            let mut h_k = jw_k.transpose() * &jw_k;
+            if !cd.local_priors.is_empty() {
+                let mut dummy_lk = DVector::<f64>::zeros(p_k);
+                let _ = add_priors_covariance_hessian(
+                    &cd.local_priors,
+                    cd.compiled.mapping(),
+                    &scratches[k],
+                    &mut h_k,
+                    &mut dummy_lk,
+                )?;
+            }
 
             if self.objective == Objective::LeastSquares {
                 if let Some(ref l) = cd.cov_cholesky {
@@ -855,7 +1011,7 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
         if !self.priors.is_empty() {
             decode_global_to_scratch(&phi_g, &mut g_scratch);
             let mut dummy_g = DVector::<f64>::zeros(p_g);
-            let _ = add_priors_normal_equations(
+            let _ = add_priors_covariance_hessian(
                 &self.priors,
                 &global_mapping,
                 &g_scratch,
@@ -975,6 +1131,7 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
             reduced_chisq,
             niter,
             termination,
+            cost_history,
         })
     }
 }

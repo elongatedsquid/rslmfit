@@ -9,11 +9,14 @@
 use nalgebra::{DMatrix, DVector};
 
 use crate::error::{FitError, Result};
+use crate::objective::Objective;
+use crate::prior::{append_quadratic_prior_rows, count_effective_prior_terms};
 use crate::report::{FitReport, TerminationReason};
-use crate::solver::{FitProblem, Solver};
+use crate::solver::{CallbackAction, FitProblem, IterationInfo, Solver};
 use crate::solvers::common::{
-    assemble_problem_weighted_system, build_report, eval_problem_cost, is_step_converged,
-    prior_row_count, priors_are_quadratic,
+    POISSON_MODEL_FLOOR, PrecomputedGram, assemble_problem_weighted_system, build_report,
+    build_report_with_gram, cash_deviance_masked, eval_problem_cost, eval_scalar_cost,
+    is_step_converged, prior_row_count, priors_are_quadratic,
 };
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -105,6 +108,35 @@ impl SparseJacobian {
         for s in out.iter_mut() {
             *s = s.sqrt();
         }
+    }
+
+    /// Assemble the symmetric $p \times p$ Gram matrix $H = J^T J$ directly from CSR rows
+    /// in $O(\sum_i \text{nnz}_i^2)$ without allocating a dense $m \times p$ matrix.
+    pub fn gram_matrix(&self) -> DMatrix<f64> {
+        let p = self.ncols;
+        let mut h = DMatrix::<f64>::zeros(p, p);
+        for row in 0..self.nrows {
+            let start = self.row_ptr[row];
+            let end = self.row_ptr[row + 1];
+            for ia in start..end {
+                let ca = self.col_idx[ia];
+                let va = self.values[ia];
+                for ib in ia..end {
+                    let cb = self.col_idx[ib];
+                    if ca <= cb {
+                        h[(ca, cb)] = va.mul_add(self.values[ib], h[(ca, cb)]);
+                    } else {
+                        h[(cb, ca)] = va.mul_add(self.values[ib], h[(cb, ca)]);
+                    }
+                }
+            }
+        }
+        for r in 0..p {
+            for c in 0..r {
+                h[(r, c)] = h[(c, r)];
+            }
+        }
+        h
     }
 
     /// Compute a greedy distance-2 column graph coloring of this Jacobian's sparsity pattern.
@@ -268,6 +300,10 @@ pub struct SparseLm {
     pub initial_lambda: f64,
     /// Maximum allowed damping parameter (default `1e16`).
     pub max_lambda: f64,
+    /// Evaluate the sparse Jacobian via distance-2 column-colored compressed finite
+    /// differences ($1 + n_{\text{colors}}$ vector evaluations per iteration instead of
+    /// full dense autodiff Jacobian storage; default `false`).
+    pub colored_fd: bool,
 }
 
 impl Default for SparseLm {
@@ -281,6 +317,7 @@ impl Default for SparseLm {
             gtol: 1e-10,
             initial_lambda: 1e-3,
             max_lambda: 1e16,
+            colored_fd: false,
         }
     }
 }
@@ -292,6 +329,14 @@ impl SparseLm {
         self
     }
 
+    /// Set the relative cost (`ftol`), step (`xtol`), and gradient (`gtol`) stopping tolerances.
+    pub const fn with_tolerances(mut self, ftol: f64, xtol: f64, gtol: f64) -> Self {
+        self.ftol = ftol;
+        self.xtol = xtol;
+        self.gtol = gtol;
+        self
+    }
+
     /// Set inner CG tolerance and iteration cap.
     pub const fn with_cg(mut self, cg_tol: f64, max_cg_iter: usize) -> Self {
         self.cg_tol = cg_tol;
@@ -299,11 +344,20 @@ impl SparseLm {
         self
     }
 
-    /// Analyze a compiled model's Jacobian sparsity pattern at its initial parameters
-    /// and compute a distance-2 column graph coloring.
+    /// Enable or disable distance-2 column-colored compressed finite-difference Jacobians.
+    pub const fn with_colored_fd(mut self, enabled: bool) -> Self {
+        self.colored_fd = enabled;
+        self
+    }
+
+    /// Analyze a compiled model's structural Jacobian sparsity pattern across
+    /// `compiled.initial_phi()` and two deterministic perturbed probe vectors (eliminating
+    /// incidental zeros such as `amplitude == 0` or `x_i == center`), and compute a
+    /// distance-2 column graph coloring.
     ///
     /// Returns `(pattern, n_colors, color_of_col)` where `pattern` is the CSR
-    /// [`SparseJacobian`] at `compiled.initial_phi()`.
+    /// [`SparseJacobian`] populated with `initial_phi()`'s derivative entries at all
+    /// structural non-zero positions.
     pub fn analyze_sparsity<X: Copy + Send + Sync + 'static>(
         compiled: &CompiledModel<X>,
         x: &[X],
@@ -311,9 +365,70 @@ impl SparseLm {
         let m = x.len();
         let p = compiled.n_free();
         let mut scratch = EvalScratch::new(compiled, m);
-        let _ = compiled.eval_and_jacobian(&mut scratch, x, compiled.initial_phi())?;
-        let j_dense = DMatrix::from_column_slice(m, p, &scratch.reg_jacs[..m * p]);
-        let pattern = SparseJacobian::from_dense(&j_dense, 0.0);
+        let phi0 = compiled.initial_phi();
+        let _ = compiled.eval_and_jacobian(&mut scratch, x, phi0)?;
+        let base_jac = scratch.reg_jacs[..m * p].to_vec();
+
+        // Union non-zero mask across phi0 + 2 deterministic jitter points (without allocating m x p DMatrix).
+        let mut nz_cols_per_row: Vec<Vec<usize>> = (0..m)
+            .map(|i| {
+                let mut cols = Vec::new();
+                for j in 0..p {
+                    if base_jac[j * m + i].abs() > 0.0 {
+                        cols.push(j);
+                    }
+                }
+                cols
+            })
+            .collect();
+
+        if p > 0 && m > 0 {
+            let probes: [(f64, u64); 2] = [(1.37e-4, 0x9E37_79B9), (-2.71e-4, 0xBF58_476D)];
+            let mut phi_probe = vec![0.0_f64; p];
+            for (scale, salt) in probes {
+                for j in 0..p {
+                    let sign = if ((j as u64).wrapping_mul(salt) & 4) == 0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    phi_probe[j] = (scale * sign).mul_add(phi0[j].abs().max(1.0), phi0[j]);
+                }
+                if compiled.eval_and_jacobian(&mut scratch, x, &phi_probe).is_ok() {
+                    let p_jac = &scratch.reg_jacs[..m * p];
+                    for (i, row_cols) in nz_cols_per_row.iter_mut().enumerate() {
+                        for j in 0..p {
+                            let v = p_jac[j * m + i];
+                            if v.is_finite() && v.abs() > 0.0 && row_cols.binary_search(&j).is_err()
+                            {
+                                let pos = row_cols.partition_point(|&c| c < j);
+                                row_cols.insert(pos, j);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let total_nnz: usize = nz_cols_per_row.iter().map(Vec::len).sum();
+        let mut row_ptr = Vec::with_capacity(m + 1);
+        let mut col_idx = Vec::with_capacity(total_nnz);
+        let mut values = Vec::with_capacity(total_nnz);
+        row_ptr.push(0);
+        for (i, cols) in nz_cols_per_row.into_iter().enumerate() {
+            for c in cols {
+                col_idx.push(c);
+                values.push(base_jac[c * m + i]);
+            }
+            row_ptr.push(col_idx.len());
+        }
+        let pattern = SparseJacobian {
+            nrows: m,
+            ncols: p,
+            row_ptr,
+            col_idx,
+            values,
+        };
         let (n_colors, colors) = pattern.color_columns();
         Ok((pattern, n_colors, colors))
     }
@@ -394,6 +509,201 @@ fn pcg_solve(
     }
 }
 
+/// Compute per-observation IRLS/Fisher row weights `row_w[i]` and weighted residuals `rw_out[i]`
+/// directly in $O(m)$ without allocating any dense $m \times p$ Jacobian matrix.
+fn compute_sparse_data_weights_and_residuals<X: Copy + Send + Sync + 'static>(
+    vals: &[f64],
+    problem: &FitProblem<'_, X>,
+    row_w: &mut [f64],
+    rw_out: &mut [f64],
+) -> Result<f64> {
+    let m = problem.y.len();
+    match &problem.objective {
+        Objective::LeastSquares => {
+            let mut cost_sum = 0.0_f64;
+            if problem.loss.is_linear() {
+                for i in 0..m {
+                    let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
+                    row_w[i] = swi;
+                    let r = swi * (problem.y[i] - vals[i]);
+                    rw_out[i] = r;
+                    cost_sum = r.mul_add(r, cost_sum);
+                }
+            } else {
+                for i in 0..m {
+                    let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
+                    let r = swi * (problem.y[i] - vals[i]);
+                    let (rho, rho_p) = problem.loss.eval_rho_and_deriv(r * r);
+                    cost_sum += rho;
+                    let w_s = swi * rho_p.max(0.0).sqrt();
+                    row_w[i] = w_s;
+                    rw_out[i] = w_s * (problem.y[i] - vals[i]);
+                }
+            }
+            Ok(0.5 * cost_sum)
+        }
+        Objective::PoissonCash => {
+            let dev = cash_deviance_masked(vals, problem.y, problem.sqrt_weights)?;
+            for i in 0..m {
+                if let Some(sw) = problem.sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    row_w[i] = 0.0;
+                    rw_out[i] = 0.0;
+                    continue;
+                }
+                let inv_sqrt_f = 1.0 / vals[i].max(POISSON_MODEL_FLOOR).sqrt();
+                row_w[i] = inv_sqrt_f;
+                rw_out[i] = (problem.y[i] - vals[i]) * inv_sqrt_f;
+            }
+            Ok(0.5 * dev)
+        }
+        Objective::StudentT { nu } => {
+            let cost = eval_scalar_cost(
+                vals,
+                problem.y,
+                problem.sqrt_weights,
+                problem.loss,
+                &problem.objective,
+            )?;
+            for i in 0..m {
+                let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
+                let r = swi * (problem.y[i] - vals[i]);
+                let w_s = swi * ((nu + 1.0) / (nu + r * r)).sqrt();
+                row_w[i] = w_s;
+                rw_out[i] = w_s * (problem.y[i] - vals[i]);
+            }
+            Ok(cost)
+        }
+        Objective::NegativeBinomial { alpha } => {
+            let cost = eval_scalar_cost(
+                vals,
+                problem.y,
+                problem.sqrt_weights,
+                problem.loss,
+                &problem.objective,
+            )?;
+            for i in 0..m {
+                if let Some(sw) = problem.sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    row_w[i] = 0.0;
+                    rw_out[i] = 0.0;
+                    continue;
+                }
+                let fi = vals[i].max(POISSON_MODEL_FLOOR);
+                let inv_sqrt_v = 1.0 / (fi * alpha.mul_add(fi, 1.0)).sqrt();
+                row_w[i] = inv_sqrt_v;
+                rw_out[i] = (problem.y[i] - fi) * inv_sqrt_v;
+            }
+            Ok(cost)
+        }
+        Objective::Binomial => {
+            let cost = eval_scalar_cost(
+                vals,
+                problem.y,
+                problem.sqrt_weights,
+                problem.loss,
+                &problem.objective,
+            )?;
+            for i in 0..m {
+                if let Some(sw) = problem.sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    row_w[i] = 0.0;
+                    rw_out[i] = 0.0;
+                    continue;
+                }
+                let ni = problem.sqrt_weights.map_or(1.0, |s| s[i] * s[i]);
+                let fi = vals[i].clamp(1e-12, 1.0 - 1e-12);
+                let w_s = (ni / (fi * (1.0 - fi))).sqrt();
+                row_w[i] = w_s;
+                rw_out[i] = w_s * (problem.y[i] - fi);
+            }
+            Ok(cost)
+        }
+        Objective::PoissonGaussianBg { bg, bg_sigma } => {
+            let cost = eval_scalar_cost(
+                vals,
+                problem.y,
+                problem.sqrt_weights,
+                problem.loss,
+                &problem.objective,
+            )?;
+            for i in 0..m {
+                if let Some(sw) = problem.sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    row_w[i] = 0.0;
+                    rw_out[i] = 0.0;
+                    continue;
+                }
+                let yi = problem.y[i];
+                let fi = vals[i];
+                let s2 = bg_sigma[i] * bg_sigma[i];
+                let d = bg[i] - s2 - fi;
+                let disc = d.mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2))).max(0.0);
+                let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
+                let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
+                let eff_var = if b_hat > 0.0 { mu + s2 } else { mu };
+                let fisher_sqrt = 1.0 / eff_var.sqrt();
+                row_w[i] = fisher_sqrt;
+                rw_out[i] = ((yi - mu) / mu) / fisher_sqrt;
+            }
+            Ok(cost)
+        }
+        Objective::CensoredNormal { upper_limit } => {
+            let cost = eval_scalar_cost(
+                vals,
+                problem.y,
+                problem.sqrt_weights,
+                problem.loss,
+                &problem.objective,
+            )?;
+            for i in 0..m {
+                let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
+                if problem.sqrt_weights.is_some() && swi <= 0.0 {
+                    row_w[i] = 0.0;
+                    rw_out[i] = 0.0;
+                    continue;
+                }
+                let r = swi * (problem.y[i] - vals[i]);
+                if upper_limit[i] {
+                    let (_, mills) = crate::solvers::common::neg_log_phi_and_mills(r);
+                    let h_w = (mills * (mills + r)).max(1e-12);
+                    let w_s = swi * h_w.sqrt();
+                    row_w[i] = w_s;
+                    rw_out[i] = -mills / h_w.sqrt();
+                } else {
+                    row_w[i] = swi;
+                    rw_out[i] = r;
+                }
+            }
+            Ok(cost)
+        }
+    }
+}
+
+/// Append `n_prior_rows` quadratic prior pseudo-residual rows onto an `m`-row CSR [`SparseJacobian`].
+fn append_prior_rows_to_csr(
+    j_csr: &mut SparseJacobian,
+    prior_jw: &DMatrix<f64>,
+) {
+    let n_prior = prior_jw.nrows();
+    let p = prior_jw.ncols();
+    for r in 0..n_prior {
+        for c in 0..p {
+            let v = prior_jw[(r, c)];
+            if v.abs() > 0.0 {
+                j_csr.col_idx.push(c);
+                j_csr.values.push(v);
+            }
+        }
+        j_csr.row_ptr.push(j_csr.col_idx.len());
+    }
+    j_csr.nrows += n_prior;
+}
+
 impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
     fn solve(
         &self,
@@ -403,24 +713,41 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
     ) -> Result<FitReport<X>> {
         let m = problem.x.len();
         let p = compiled.n_free();
+        let n_total = compiled.n_total_params();
         if p == 0 {
             return Err(FitError::NoFreeParameters);
         }
         if !priors_are_quadratic(problem.priors) {
             return Err(FitError::InvalidConfig(
-                "SparseLm supports quadratic priors (Gaussian, SmoothnessL2)",
+                "SparseLm supports quadratic priors (Gaussian, HalfNormal, SmoothnessL2)",
             ));
         }
         let n_prior_rows = prior_row_count(problem.priors);
-        if m + n_prior_rows < p {
+        let n_eff_priors = count_effective_prior_terms(problem.priors);
+        if m + n_eff_priors < p {
             return Err(FitError::NotEnoughData {
                 data_points: m,
                 free_params: p,
             });
         }
         let n_rows = m + n_prior_rows;
-        let mut jw_mat = DMatrix::<f64>::zeros(n_rows, p);
+        let use_dense_gls = problem.cov_cholesky.is_some();
+        let mut gls_jw = if use_dense_gls {
+            DMatrix::<f64>::zeros(n_rows, p)
+        } else {
+            DMatrix::<f64>::zeros(0, 0)
+        };
+        let mut prior_jw = DMatrix::<f64>::zeros(n_prior_rows, p);
+        let mut prior_rw = DVector::<f64>::zeros(n_prior_rows);
         let mut rw_vec = DVector::<f64>::zeros(n_rows);
+        let mut row_w = vec![1.0_f64; m];
+
+        // Optional colored-FD sparsity pattern & column coloring (never allocates m x p DMatrix).
+        let colored_spec = if self.colored_fd && !use_dense_gls {
+            Some(Self::analyze_sparsity(compiled, problem.x)?)
+        } else {
+            None
+        };
 
         let mut phi = compiled.initial_phi().to_vec();
         let mut phi_try = vec![0.0_f64; p];
@@ -435,24 +762,137 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
         let mut nfev = 0_usize;
         let mut njev = 0_usize;
         let mut termination = TerminationReason::MaxIterations;
+        let mut cost_history = Vec::new();
+        let mut f0_buf = Vec::new();
 
         for iter in 0..self.max_iter {
             niter = iter + 1;
-            let _ = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
-            nfev += 1;
-            njev += 1;
 
-            let cost = assemble_problem_weighted_system(
-                &scratch.reg_vals[..m],
-                &scratch.reg_jacs[..m * p],
-                problem,
-                compiled,
-                scratch,
-                &mut jw_mat,
-                &mut rw_vec,
-            )?;
+            let (cost, j_sparse) = if use_dense_gls {
+                let _ = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
+                nfev += 1;
+                njev += 1;
+                let c = assemble_problem_weighted_system(
+                    &scratch.reg_vals[..m],
+                    &scratch.reg_jacs[..m * p],
+                    problem,
+                    compiled,
+                    scratch,
+                    &mut gls_jw,
+                    &mut rw_vec,
+                )?;
+                (c, SparseJacobian::from_dense(&gls_jw, 0.0))
+            } else if let Some((ref pattern, n_colors, ref colors)) = colored_spec {
+                let vals = compiled.eval(scratch, problem.x, &phi)?;
+                f0_buf.clear();
+                f0_buf.extend_from_slice(vals);
+                nfev += 1;
+                let c_data = compute_sparse_data_weights_and_residuals(
+                    &f0_buf,
+                    problem,
+                    &mut row_w,
+                    &mut rw_vec.as_mut_slice()[..m],
+                )?;
+                let mut fd_evals = 0_usize;
+                let mut j_csr = pattern.eval_colored_fd(
+                    &phi,
+                    &f0_buf,
+                    n_colors,
+                    colors,
+                    |phi_pert, out| {
+                        fd_evals += 1;
+                        let v_p = compiled.eval(scratch, problem.x, phi_pert)?;
+                        out.copy_from_slice(v_p);
+                        Ok(())
+                    },
+                )?;
+                nfev += fd_evals;
+                njev += 1;
+                for row in 0..m {
+                    let w = row_w[row];
+                    for idx in j_csr.row_ptr[row]..j_csr.row_ptr[row + 1] {
+                        j_csr.values[idx] *= w;
+                    }
+                }
+                let mut c_prior = 0.0;
+                if !problem.priors.is_empty() {
+                    compiled.mapping.decode_values_and_jacobian(
+                        &phi,
+                        &mut scratch.theta[..n_total],
+                        &mut scratch.m_jac[..n_total * p],
+                        &mut scratch.tie_dual[..compiled.mapping.max_tie_arity.max(1)],
+                    );
+                    prior_jw.fill(0.0);
+                    prior_rw.fill(0.0);
+                    c_prior = append_quadratic_prior_rows(
+                        problem.priors,
+                        compiled.mapping(),
+                        scratch,
+                        0,
+                        &mut prior_jw,
+                        &mut prior_rw,
+                    )?;
+                    for r in 0..n_prior_rows {
+                        rw_vec[m + r] = prior_rw[r];
+                    }
+                    append_prior_rows_to_csr(&mut j_csr, &prior_jw);
+                }
+                (c_data + c_prior, j_csr)
+            } else {
+                let _ = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
+                nfev += 1;
+                njev += 1;
+                let c_data = compute_sparse_data_weights_and_residuals(
+                    &scratch.reg_vals[..m],
+                    problem,
+                    &mut row_w,
+                    &mut rw_vec.as_mut_slice()[..m],
+                )?;
+                let jac = &scratch.reg_jacs[..m * p];
+                let mut row_ptr = Vec::with_capacity(n_rows + 1);
+                let mut col_idx = Vec::new();
+                let mut values = Vec::new();
+                row_ptr.push(0);
+                for i in 0..m {
+                    let w = row_w[i];
+                    if w != 0.0 {
+                        for c in 0..p {
+                            let v = w * jac[c * m + i];
+                            if v.abs() > 0.0 {
+                                col_idx.push(c);
+                                values.push(v);
+                            }
+                        }
+                    }
+                    row_ptr.push(col_idx.len());
+                }
+                let mut j_csr = SparseJacobian {
+                    nrows: m,
+                    ncols: p,
+                    row_ptr,
+                    col_idx,
+                    values,
+                };
+                let mut c_prior = 0.0;
+                if !problem.priors.is_empty() {
+                    prior_jw.fill(0.0);
+                    prior_rw.fill(0.0);
+                    c_prior = append_quadratic_prior_rows(
+                        problem.priors,
+                        compiled.mapping(),
+                        scratch,
+                        0,
+                        &mut prior_jw,
+                        &mut prior_rw,
+                    )?;
+                    for r in 0..n_prior_rows {
+                        rw_vec[m + r] = prior_rw[r];
+                    }
+                    append_prior_rows_to_csr(&mut j_csr, &prior_jw);
+                }
+                (c_data + c_prior, j_csr)
+            };
 
-            let j_sparse = SparseJacobian::from_dense(&jw_mat, 0.0);
             j_sparse.col_norms(&mut col_norms);
             j_sparse.t_matvec(rw_vec.as_slice(), &mut grad);
 
@@ -467,6 +907,23 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
                 };
                 if cost > 1e-300 && cn > 1e-300 {
                     max_cos = max_cos.max(grad[j].abs() / (cn * r_norm));
+                }
+            }
+
+            if problem.record_history {
+                cost_history.push(cost);
+            }
+            if let Some(cb) = &problem.callback {
+                let info = IterationInfo {
+                    iter: niter,
+                    cost,
+                    grad_norm: max_cos,
+                    lambda,
+                    nfev,
+                };
+                if cb(&info) == CallbackAction::Stop {
+                    termination = TerminationReason::UserStopped;
+                    break;
                 }
             }
             if max_cos <= self.gtol {
@@ -552,15 +1009,135 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
             }
         }
 
-        build_report(
-            compiled,
-            problem,
-            scratch,
-            phi,
-            niter,
-            nfev,
-            njev,
-            termination,
-        )
+        let mut report = if use_dense_gls {
+            build_report(
+                compiled,
+                problem,
+                scratch,
+                phi,
+                niter,
+                nfev,
+                njev,
+                termination,
+            )?
+        } else {
+            // Assemble final p x p Gram matrix directly from CSR without allocating any m x p DMatrix.
+            let mut j_data_csr = if let Some((ref pattern, n_colors, ref colors)) = colored_spec {
+                let vals = compiled.eval(scratch, problem.x, &phi)?;
+                f0_buf.clear();
+                f0_buf.extend_from_slice(vals);
+                let _ = compute_sparse_data_weights_and_residuals(
+                    &f0_buf,
+                    problem,
+                    &mut row_w,
+                    &mut rw_vec.as_mut_slice()[..m],
+                )?;
+                let mut fd_evals = 0_usize;
+                let j_raw = pattern.eval_colored_fd(
+                    &phi,
+                    &f0_buf,
+                    n_colors,
+                    colors,
+                    |phi_pert, out| {
+                        fd_evals += 1;
+                        let v_p = compiled.eval(scratch, problem.x, phi_pert)?;
+                        out.copy_from_slice(v_p);
+                        Ok(())
+                    },
+                )?;
+                nfev += fd_evals;
+                j_raw
+            } else {
+                let _ = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
+                let _ = compute_sparse_data_weights_and_residuals(
+                    &scratch.reg_vals[..m],
+                    problem,
+                    &mut row_w,
+                    &mut rw_vec.as_mut_slice()[..m],
+                )?;
+                let jac = &scratch.reg_jacs[..m * p];
+                let mut row_ptr = Vec::with_capacity(m + 1);
+                let mut col_idx = Vec::new();
+                let mut values = Vec::new();
+                row_ptr.push(0);
+                for i in 0..m {
+                    for c in 0..p {
+                        let v = jac[c * m + i];
+                        if v.abs() > 0.0 {
+                            col_idx.push(c);
+                            values.push(v);
+                        }
+                    }
+                    row_ptr.push(col_idx.len());
+                }
+                SparseJacobian {
+                    nrows: m,
+                    ncols: p,
+                    row_ptr,
+                    col_idx,
+                    values,
+                }
+            };
+
+            let _ = compiled.eval(scratch, problem.x, &phi)?;
+            compiled.mapping.decode_values_and_jacobian(
+                &phi,
+                &mut scratch.theta[..n_total],
+                &mut scratch.m_jac[..n_total * p],
+                &mut scratch.tie_dual[..compiled.mapping.max_tie_arity.max(1)],
+            );
+            let total_cost =
+                eval_problem_cost(&scratch.reg_vals[..m], problem, compiled, scratch)?;
+
+            // Apply covariance row weights (using expected Fisher factor for StudentT { nu }).
+            if let Objective::StudentT { nu } = problem.objective {
+                let fisher_scale = ((nu + 1.0) / (nu + 3.0)).sqrt();
+                for (i, rw_i) in row_w.iter_mut().enumerate().take(m) {
+                    let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
+                    *rw_i = fisher_scale * swi;
+                }
+            }
+            for row in 0..m {
+                let w = row_w[row];
+                for idx in j_data_csr.row_ptr[row]..j_data_csr.row_ptr[row + 1] {
+                    j_data_csr.values[idx] *= w;
+                }
+            }
+            let h_data_mat = j_data_csr.gram_matrix();
+            let (h_full, h_data) = if problem.priors.is_empty() {
+                (h_data_mat, None)
+            } else {
+                prior_jw.fill(0.0);
+                prior_rw.fill(0.0);
+                let _ = append_quadratic_prior_rows(
+                    problem.priors,
+                    compiled.mapping(),
+                    scratch,
+                    0,
+                    &mut prior_jw,
+                    &mut prior_rw,
+                )?;
+                append_prior_rows_to_csr(&mut j_data_csr, &prior_jw);
+                (j_data_csr.gram_matrix(), Some(h_data_mat))
+            };
+
+            build_report_with_gram(
+                compiled,
+                problem,
+                scratch,
+                phi,
+                niter,
+                nfev,
+                njev,
+                termination,
+                Some(PrecomputedGram {
+                    h_full,
+                    h_data,
+                    total_cost,
+                }),
+            )?
+        };
+        report.cost_history = cost_history;
+        Ok(report)
     }
 }

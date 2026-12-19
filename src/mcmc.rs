@@ -356,6 +356,18 @@ impl EnsembleSampler {
         Self { config }
     }
 
+    /// Run the affine-invariant ensemble sampler around `report`, automatically inheriting
+    /// `report.loss()` and `report.priors()`.
+    pub fn sample_report<X: Copy + Send + Sync + 'static>(
+        &self,
+        report: &FitReport<X>,
+        x: &[X],
+        y: &[f64],
+        weights: &Weights,
+    ) -> Result<McmcChain> {
+        self.sample(report, x, y, weights, report.loss(), report.priors())
+    }
+
     /// Run the affine-invariant ensemble sampler initialized in a small Gaussian ball
     /// around the converged [`FitReport`].
     ///
@@ -409,10 +421,25 @@ impl EnsembleSampler {
         for prior in priors {
             prior.validate(compiled.mapping())?;
         }
-        let phi0 = compiled.initial_phi().to_vec();
+        let mut phi0 = compiled.initial_phi().to_vec();
         let p = compiled.n_free();
         if p == 0 {
             return Err(FitError::NoFreeParameters);
+        }
+        // Clamp extreme latent coordinates (e.g. from exact boundary hits in Trf/LbfgsB)
+        // away from +/-36 so `log_jacobian_det` is finite at walker initialization.
+        for (j, val) in phi0.iter_mut().enumerate() {
+            let param_idx = compiled.mapping().free_to_param[j];
+            if let crate::params::ParamRole::Free { transform, .. } =
+                compiled.mapping().roles[param_idx]
+            {
+                *val = match transform {
+                    crate::params::BoundTransform::Box { .. } => val.clamp(-12.0, 12.0),
+                    crate::params::BoundTransform::Lower(_) => val.max(-15.0),
+                    crate::params::BoundTransform::Upper(_) => val.min(15.0),
+                    crate::params::BoundTransform::Unconstrained => *val,
+                };
+            }
         }
         let n_walkers = if cfg.n_walkers == 0 {
             (2 * p + 2).max(16)

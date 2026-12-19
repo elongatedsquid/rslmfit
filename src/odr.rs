@@ -12,15 +12,20 @@
 //! - [`OdrMethod::EffectiveVariance`]: Iterative effective-variance WLS using
 //!   $\sigma_{\text{eff},i}^2 = \sigma_{y,i}^2 + (f'(x_i)\sigma_{x,i})^2 - 2 f'(x_i)\operatorname{cov}_{xy,i}$.
 
+use std::fmt;
+use std::sync::Arc;
+
 use nalgebra::{DMatrix, DVector};
 
 use crate::error::{FitError, Result};
 use crate::expr::Model;
 use crate::objective::{Loss, Objective, Weights};
 use crate::params::Parameters;
-use crate::prior::{Prior, add_priors_normal_equations, eval_priors_cost};
+use crate::prior::{
+    Prior, add_priors_normal_equations, count_effective_prior_terms, eval_priors_cost,
+};
 use crate::report::{FitReport, TerminationReason};
-use crate::solver::FitProblem;
+use crate::solver::{CallbackAction, FitProblem, IterationCallback, IterationInfo};
 use crate::solvers::TrustRegionLm;
 use crate::solvers::common::{build_report, is_step_converged};
 use crate::tape::{CompiledModel, EvalScratch};
@@ -51,7 +56,6 @@ pub struct OdrReport {
 }
 
 /// Fluent builder for Orthogonal Distance Regression (errors-in-$x$ and errors-in-$y$).
-#[derive(Debug)]
 pub struct OdrBuilder<'a> {
     model: Model<f64>,
     params: &'a Parameters,
@@ -68,6 +72,32 @@ pub struct OdrBuilder<'a> {
     xtol: f64,
     gtol: f64,
     scale_covar: bool,
+    callback: Option<IterationCallback>,
+    record_history: bool,
+}
+
+impl fmt::Debug for OdrBuilder<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OdrBuilder")
+            .field("model", &self.model)
+            .field("params", &self.params)
+            .field("x", &self.x)
+            .field("y", &self.y)
+            .field("sigma_x", &self.sigma_x)
+            .field("sigma_y", &self.sigma_y)
+            .field("cov_xy", &self.cov_xy)
+            .field("loss", &self.loss)
+            .field("priors", &self.priors)
+            .field("method", &self.method)
+            .field("max_iter", &self.max_iter)
+            .field("ftol", &self.ftol)
+            .field("xtol", &self.xtol)
+            .field("gtol", &self.gtol)
+            .field("scale_covar", &self.scale_covar)
+            .field("has_callback", &self.callback.is_some())
+            .field("record_history", &self.record_history)
+            .finish()
+    }
 }
 
 impl<'a> OdrBuilder<'a> {
@@ -96,6 +126,8 @@ impl<'a> OdrBuilder<'a> {
             xtol: 1e-10,
             gtol: 1e-10,
             scale_covar: false,
+            callback: None,
+            record_history: false,
         }
     }
 
@@ -140,6 +172,22 @@ impl<'a> OdrBuilder<'a> {
     /// Enable or disable covariance scaling by reduced $\chi^2_\nu$ (default `false`).
     pub const fn scale_covar(mut self, scale: bool) -> Self {
         self.scale_covar = scale;
+        self
+    }
+
+    /// Attach a per-iteration observer / early-stopping callback.
+    pub fn callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(&IterationInfo) -> CallbackAction + Send + Sync + 'static,
+    {
+        self.callback = Some(Arc::new(callback));
+        self
+    }
+
+    /// Enable or disable recording per-iteration total objective cost in
+    /// `report.cost_history`.
+    pub const fn record_history(mut self, enabled: bool) -> Self {
+        self.record_history = enabled;
         self
     }
 
@@ -203,8 +251,8 @@ impl<'a> OdrBuilder<'a> {
         if p == 0 {
             return Err(FitError::NoFreeParameters);
         }
-        let n_prior_rows = crate::prior::count_quadratic_prior_rows(&self.priors);
-        if m + n_prior_rows < p {
+        let n_eff_priors = count_effective_prior_terms(&self.priors);
+        if m + n_eff_priors < p {
             return Err(FitError::NotEnoughData {
                 data_points: m,
                 free_params: p,
@@ -221,15 +269,24 @@ impl<'a> OdrBuilder<'a> {
         compiled: &CompiledModel<f64>,
         scratch: &mut EvalScratch,
         x_cur: &[f64],
+        sigma_x: &[f64],
         phi: &[f64],
         df_dx_out: &mut [f64],
     ) -> Result<()> {
         let eps = f64::EPSILON.cbrt();
+        let x_min = x_cur.iter().copied().fold(f64::INFINITY, f64::min);
+        let x_max = x_cur.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let span_scale = if x_min.is_finite() && x_max.is_finite() && x_max > x_min {
+            (x_max - x_min) / (x_cur.len().max(1) as f64)
+        } else {
+            0.0
+        };
         let mut x_plus = Vec::with_capacity(x_cur.len());
         let mut x_minus = Vec::with_capacity(x_cur.len());
         let mut hs = Vec::with_capacity(x_cur.len());
-        for &xi in x_cur {
-            let h = eps * xi.abs().max(1.0);
+        for (&xi, &sxi) in x_cur.iter().zip(sigma_x.iter()) {
+            let scale = xi.abs().max(sxi).max(span_scale).max(1e-30);
+            let h = eps * scale;
             hs.push(h);
             x_plus.push(xi + h);
             x_minus.push(xi - h);
@@ -278,6 +335,7 @@ impl<'a> OdrBuilder<'a> {
         let mut nfev = 0_usize;
         let mut njev = 0_usize;
         let mut termination = TerminationReason::MaxIterations;
+        let mut cost_history = Vec::new();
 
         let eval_odr_data_cost = |vals: &[f64], del: &[f64]| -> (f64, f64) {
             let mut raw_chisq = 0.0_f64;
@@ -305,7 +363,14 @@ impl<'a> OdrBuilder<'a> {
             for i in 0..m {
                 x_star[i] = self.x[i] + delta[i];
             }
-            Self::eval_df_dx(compiled, &mut scratch, &x_star, &phi, &mut df_dx)?;
+            Self::eval_df_dx(
+                compiled,
+                &mut scratch,
+                &x_star,
+                self.sigma_x,
+                &phi,
+                &mut df_dx,
+            )?;
             nfev += 2;
             let (vals, jac) = compiled.eval_and_jacobian(&mut scratch, &x_star, &phi)?;
             let vals_copy = vals.to_vec();
@@ -396,6 +461,22 @@ impl<'a> OdrBuilder<'a> {
                     max_cos = max_cos.max(g_phi_raw[j].abs() / (cn * r_norm));
                 } else if g_phi_raw[j].abs() > 0.0 && cost <= 1e-300 {
                     max_cos = f64::INFINITY;
+                }
+            }
+            if self.record_history {
+                cost_history.push(cost);
+            }
+            if let Some(cb) = &self.callback {
+                let info = IterationInfo {
+                    iter: niter,
+                    cost,
+                    grad_norm: max_cos,
+                    lambda,
+                    nfev,
+                };
+                if cb(&info) == CallbackAction::Stop {
+                    termination = TerminationReason::UserStopped;
+                    break;
                 }
             }
             if max_cos <= self.gtol {
@@ -572,33 +653,56 @@ impl<'a> OdrBuilder<'a> {
         for i in 0..m {
             x_star[i] = self.x[i] + delta[i];
         }
-        Self::eval_df_dx(compiled, &mut scratch, &x_star, &phi, &mut df_dx)?;
+        Self::eval_df_dx(
+            compiled,
+            &mut scratch,
+            &x_star,
+            self.sigma_x,
+            &phi,
+            &mut df_dx,
+        )?;
         let vals_final = compiled.eval(&mut scratch, &x_star, &phi)?.to_vec();
         let (final_data_cost, odr_chisq) = eval_odr_data_cost(&vals_final, &delta);
         let final_prior_cost = eval_priors_cost(&self.priors, compiled.mapping(), &scratch)?;
         let final_obj_cost = final_data_cost + final_prior_cost;
 
-        // Effective-variance weights at converged x_star yield the exact Schur-complement covariance
+        // Effective-variance weights at converged x_star incorporating the 2D Mahalanobis
+        // robust weights `w_rho[i]` yield the exact Schur-complement Gauss-Newton Hessian!
+        let mut orth_dists = Vec::with_capacity(m);
         let eff_sw: Vec<f64> = (0..m)
             .map(|i| {
+                let e = self.y[i] - vals_final[i];
+                let d = delta[i];
+                let qi = w_yy[i]
+                    .mul_add(e * e, (2.0 * s_xy[i]).mul_add(d * e, w_xx[i] * d * d))
+                    .max(0.0);
+                orth_dists.push(qi.sqrt());
+                let wr = if self.loss.is_linear() {
+                    1.0
+                } else {
+                    self.loss.eval_rho_and_deriv(qi).1.max(0.0)
+                };
                 let g = df_dx[i];
                 let sx = self.sigma_x[i];
                 let sy = self.sigma_y[i];
                 let cxy = self.cov_xy.map_or(0.0, |c| c[i]);
                 let var = (g * sx).mul_add(g * sx, (-2.0 * g).mul_add(cxy, sy * sy));
-                1.0 / var.max(1e-30).sqrt()
+                (wr / var.max(1e-30)).sqrt()
             })
             .collect();
-        // Build unscaled covariance first, then scale cleanly by exact ODR reduced_chisq
+        // Build unscaled covariance with Loss::Linear (since 2D robust weights are folded into eff_sw),
+        // then restore report.loss and scale cleanly by exact ODR variance scale.
         let eff_problem = FitProblem {
             x: &x_star,
             y: self.y,
             sqrt_weights: Some(&eff_sw),
             cov_cholesky: None,
-            loss: self.loss,
+            loss: Loss::Linear,
             objective: Objective::LeastSquares,
             priors: &self.priors,
             scale_covar: false,
+            callback: None,
+            record_history: false,
         };
         let mut report = build_report(
             compiled,
@@ -611,11 +715,19 @@ impl<'a> OdrBuilder<'a> {
             termination,
         )?;
 
+        let penalized = !self.priors.is_empty();
+        let eff_resid_dof = if penalized {
+            ((m as f64) - report.effective_dof).max(0.0)
+        } else {
+            report.dof as f64
+        };
         // Synchronize all ODR statistics with odr_chisq and observed x
+        report.loss = self.loss;
         report.scale_covar = self.scale_covar;
         report.chisq = odr_chisq;
-        report.objective_cost = final_obj_cost;
-        report.reduced_chisq = (report.dof > 0).then(|| odr_chisq / (report.dof as f64));
+        report.objective_cost = 2.0 * final_obj_cost;
+        report.cost_history = cost_history;
+        report.reduced_chisq = (eff_resid_dof > 1e-6).then(|| odr_chisq / eff_resid_dof);
         report.p_value = crate::report::compute_gof_p_value(
             odr_chisq,
             report.dof,
@@ -624,12 +736,16 @@ impl<'a> OdrBuilder<'a> {
             self.loss,
         );
         let mf = (m.max(1)) as f64;
-        let pf = p as f64;
+        let edf = if penalized {
+            report.effective_dof
+        } else {
+            p as f64
+        };
         let safe_stat = (odr_chisq / mf).max(1e-300);
-        report.aic = mf.mul_add(safe_stat.ln(), 2.0 * pf);
-        report.bic = mf.mul_add(safe_stat.ln(), pf * mf.ln());
-        report.aicc = if m > p + 1 {
-            Some(report.aic + (2.0 * pf * (pf + 1.0)) / ((m - p - 1) as f64))
+        report.aic = mf.mul_add(safe_stat.ln(), 2.0 * edf);
+        report.bic = mf.mul_add(safe_stat.ln(), edf * mf.ln());
+        report.aicc = if mf > edf + 1.0 + 1e-9 {
+            Some(report.aic + (2.0 * edf * (edf + 1.0)) / (mf - edf - 1.0))
         } else {
             None
         };
@@ -651,16 +767,31 @@ impl<'a> OdrBuilder<'a> {
             } else {
                 1.0
             };
-            report.adj_r_squared = if report.dof > 0 && m > 1 {
-                Some(1.0 - (1.0 - report.r_squared) * ((m - 1) as f64) / (report.dof as f64))
+            report.adj_r_squared = if eff_resid_dof > 1e-6 && m > 1 {
+                Some(1.0 - (1.0 - report.r_squared) * ((m - 1) as f64) / eff_resid_dof)
             } else {
                 None
             };
         }
 
-        if self.scale_covar
-            && let Some(s2) = report.reduced_chisq
-        {
+        if self.scale_covar && eff_resid_dof > 1e-6 {
+            let s2 = if self.loss.is_linear() || m < 4 {
+                odr_chisq / eff_resid_dof
+            } else {
+                orth_dists.sort_by(f64::total_cmp);
+                let med = if m % 2 == 1 {
+                    orth_dists[m / 2]
+                } else {
+                    0.5 * (orth_dists[m / 2 - 1] + orth_dists[m / 2])
+                };
+                let sigma_mad = 1.482_602_218_505_602 * med;
+                let s2_mad = (sigma_mad * sigma_mad) * (m as f64) / eff_resid_dof;
+                if s2_mad > 0.0 {
+                    s2_mad
+                } else {
+                    (2.0 * final_data_cost) / eff_resid_dof
+                }
+            };
             let s = s2.max(0.0).sqrt();
             report.cov_phi *= s2;
             report.covariance *= s2;
@@ -691,6 +822,8 @@ impl<'a> OdrBuilder<'a> {
         let mut total_nfev = 0_usize;
         let mut total_njev = 0_usize;
         let mut outer_converged = false;
+        let mut cost_history = Vec::new();
+        let mut user_stopped = false;
 
         for outer in 0..max_outer {
             let cur_compiled = self.model.compile(&cur_params)?;
@@ -698,6 +831,7 @@ impl<'a> OdrBuilder<'a> {
                 &cur_compiled,
                 &mut scratch,
                 self.x,
+                self.sigma_x,
                 cur_compiled.initial_phi(),
                 &mut df_dx,
             )?;
@@ -713,19 +847,30 @@ impl<'a> OdrBuilder<'a> {
                 })
                 .collect();
 
-            let rep = self
+            let mut builder = self
                 .model
                 .fit(&cur_params, self.x, self.y)
                 .weights(Weights::Sigma(eff_sigma))
                 .loss(self.loss)
                 .priors(self.priors.clone())
                 .scale_covar(self.scale_covar)
-                .solver(TrustRegionLm::default())
-                .run()?;
+                .record_history(self.record_history)
+                .solver(TrustRegionLm::default());
+            if let Some(ref cb) = self.callback {
+                let cb_clone = Arc::clone(cb);
+                builder = builder.callback(move |info| cb_clone(info));
+            }
+            let rep = builder.run()?;
 
             total_niter += rep.niter;
             total_nfev += rep.nfev;
             total_njev += rep.njev;
+            if self.record_history {
+                cost_history.extend_from_slice(&rep.cost_history);
+            }
+            if rep.termination == TerminationReason::UserStopped {
+                user_stopped = true;
+            }
 
             let mut max_rel_change = 0.0_f64;
             if outer > 0
@@ -739,6 +884,9 @@ impl<'a> OdrBuilder<'a> {
             }
             cur_params = rep.params.clone();
             last_report = Some(rep);
+            if user_stopped {
+                break;
+            }
             if outer > 0 && max_rel_change <= self.xtol {
                 outer_converged = true;
                 break;
@@ -749,7 +897,10 @@ impl<'a> OdrBuilder<'a> {
         report.niter = total_niter;
         report.nfev = total_nfev;
         report.njev = total_njev;
-        if max_outer > 1 && !outer_converged {
+        report.cost_history = cost_history;
+        if user_stopped {
+            report.termination = TerminationReason::UserStopped;
+        } else if max_outer > 1 && !outer_converged {
             report.termination = TerminationReason::MaxIterations;
         }
         let odr_chisq = report.chisq;

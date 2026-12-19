@@ -27,6 +27,9 @@ pub struct BatchConfig {
     /// Override covariance scaling (`None` uses the weighting scheme's default:
     /// `true` for unweighted OLS, `false` when explicit weights/sigmas are supplied).
     pub scale_covar: Option<bool>,
+    /// Whether to record per-iteration total objective cost in each [`FitReport::cost_history`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub record_history: bool,
 }
 
 impl Default for BatchConfig {
@@ -36,6 +39,7 @@ impl Default for BatchConfig {
             objective: Objective::LeastSquares,
             priors: Vec::new(),
             scale_covar: None,
+            record_history: false,
         }
     }
 }
@@ -135,6 +139,8 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                 objective: config.objective.clone(),
                 priors: &config.priors,
                 scale_covar,
+                callback: None,
+                record_history: config.record_history,
             };
             solver.solve(self, &problem, scratch)
         };
@@ -189,6 +195,8 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                 objective: config.objective.clone(),
                 priors: &config.priors,
                 scale_covar,
+                callback: None,
+                record_history: config.record_history,
             };
             solver.solve(self, &problem, scratch)
         };
@@ -244,6 +252,8 @@ impl<X: Copy + Send + Sync + 'static> Model<X> {
                 objective: config.objective.clone(),
                 priors: &config.priors,
                 scale_covar,
+                callback: None,
+                record_history: config.record_history,
             };
             solver.solve(&compiled, &problem, &mut scratch)
         };

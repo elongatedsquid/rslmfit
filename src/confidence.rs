@@ -57,6 +57,15 @@ pub struct ProfileOptions {
     /// Number of jointly estimated parameters $k \ge 1$ for simultaneous confidence
     /// regions (`1` for marginal 1D intervals, `2` for 2D joint regions, etc.).
     pub joint_params: usize,
+    /// When `true`, force `self.loss` even when `self.loss == Loss::Linear` instead of
+    /// inheriting the [`FitReport`]'s fitted loss (set automatically by [`Self::with_loss`]).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub override_loss: bool,
+    /// When `true`, force `self.objective` even when `self.objective == Objective::LeastSquares`
+    /// instead of inheriting the [`FitReport`]'s fitted objective (set automatically by
+    /// [`Self::with_objective`]).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub override_objective: bool,
 }
 
 impl Default for ProfileOptions {
@@ -68,11 +77,31 @@ impl Default for ProfileOptions {
             sigma_level: 1.0,
             confidence: None,
             joint_params: 1,
+            override_loss: false,
+            override_objective: false,
         }
     }
 }
 
 impl ProfileOptions {
+    /// Construct [`ProfileOptions`] explicitly inheriting `loss` and `objective` from `report`.
+    #[must_use]
+    pub fn from_report<X: Copy + Send + Sync + 'static>(
+        report: &FitReport<X>,
+        weights: Weights,
+    ) -> Self {
+        Self {
+            weights,
+            loss: report.loss(),
+            objective: report.objective().clone(),
+            sigma_level: 1.0,
+            confidence: None,
+            joint_params: 1,
+            override_loss: true,
+            override_objective: true,
+        }
+    }
+
     /// Set the residual weighting scheme for profile re-optimization.
     #[must_use]
     pub fn with_weights(mut self, weights: Weights) -> Self {
@@ -84,6 +113,7 @@ impl ProfileOptions {
     #[must_use]
     pub const fn with_loss(mut self, loss: Loss) -> Self {
         self.loss = loss;
+        self.override_loss = true;
         self
     }
 
@@ -91,7 +121,24 @@ impl ProfileOptions {
     #[must_use]
     pub fn with_objective(mut self, objective: Objective) -> Self {
         self.objective = objective;
+        self.override_objective = true;
         self
+    }
+
+    const fn effective_loss(&self, report_loss: Loss) -> Loss {
+        if self.override_loss || !self.loss.is_linear() {
+            self.loss
+        } else {
+            report_loss
+        }
+    }
+
+    fn effective_objective<'a>(&'a self, report_obj: &'a Objective) -> &'a Objective {
+        if self.override_objective || self.objective != Objective::LeastSquares {
+            &self.objective
+        } else {
+            report_obj
+        }
     }
 
     /// Set the significance level in Gaussian $\sigma$ units (clears any explicit `confidence`).
@@ -189,6 +236,7 @@ fn resolve_profile_threshold(
     dof: usize,
     reduced_chisq: Option<f64>,
     scale_covar: bool,
+    eff_objective: &Objective,
     options: &ProfileOptions,
     min_joint_params: usize,
 ) -> Result<(f64, f64, f64, f64)> {
@@ -215,7 +263,7 @@ fn resolve_profile_threshold(
     };
 
     let p_clamped = confidence.clamp(1e-15, 1.0 - 1e-15);
-    let use_f = matches!(options.objective, Objective::LeastSquares) && scale_covar;
+    let use_f = matches!(eff_objective, Objective::LeastSquares) && scale_covar;
 
     if !use_f {
         let crit = if options.confidence.is_none() && k == 1 {
@@ -257,10 +305,15 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         y: &[f64],
         options: &ProfileOptions,
     ) -> Option<f64> {
+        let eff_loss = options.effective_loss(self.loss);
+        let eff_obj = options.effective_objective(&self.objective);
         let mut p_fixed = self.params.clone();
         for &(name, val) in fixed_pairs {
             p_fixed.fix(name, val).ok()?;
         }
+        // Nudge any free nuisance parameter sitting exactly on a finite box bound slightly
+        // interior so smooth latent-bijection sub-solvers do not stall with dtheta/dphi = 0.
+        nudge_exact_bound_free_params(&mut p_fixed);
         let compiled = self.compiled.source_model.compile(&p_fixed).ok()?;
         if compiled.n_free() == 0 {
             let mut sc = crate::tape::EvalScratch::new(&compiled, x.len());
@@ -276,8 +329,8 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 y,
                 sw,
                 cov_l,
-                options.loss,
-                &options.objective,
+                eff_loss,
+                eff_obj,
             )
             .ok()?;
             let c_prior = if self.priors.is_empty() {
@@ -292,11 +345,11 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             .source_model
             .fit(&p_fixed, x, y)
             .weights(options.weights.clone())
-            .loss(options.loss)
-            .objective(options.objective.clone())
+            .loss(eff_loss)
+            .objective(eff_obj.clone())
             .priors(self.priors.clone())
             .scale_covar(self.scale_covar);
-        let rep = match options.objective {
+        let rep = match eff_obj {
             Objective::PoissonCash => builder
                 .solver(PoissonFisher::default().with_max_iter(100))
                 .run()
@@ -332,12 +385,15 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         if y.iter().any(|v| !v.is_finite()) {
             return Err(FitError::NonFiniteInput("y"));
         }
-        options.loss.validate()?;
-        options.objective.validate(y.len())?;
+        let eff_loss = options.effective_loss(self.loss);
+        let eff_obj = options.effective_objective(&self.objective);
+        eff_loss.validate()?;
+        eff_obj.validate(y.len())?;
         let (confidence, sigma_level, delta_target, step_mult) = resolve_profile_threshold(
             self.dof,
             self.reduced_chisq,
             self.scale_covar,
+            eff_obj,
             options,
             1,
         )?;
@@ -550,7 +606,10 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         grid_y: &[f64],
         options: &ProfileOptions,
     ) -> Result<ProfileContourGrid2D> {
-        options.loss.validate()?;
+        let eff_loss = options.effective_loss(self.loss);
+        let eff_obj = options.effective_objective(&self.objective);
+        eff_loss.validate()?;
+        eff_obj.validate(y.len())?;
         if grid_x.is_empty() || grid_y.is_empty() {
             return Err(FitError::InvalidConfig(
                 "profile_contour_grid requires non-empty grid_x and grid_y",
@@ -591,6 +650,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             self.dof,
             self.reduced_chisq,
             self.scale_covar,
+            eff_obj,
             options,
             2,
         )?;
@@ -642,5 +702,45 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             critical_delta,
             confidence,
         })
+    }
+}
+
+/// Nudge any free (unfixed, untied) parameter sitting on an exact finite bound by a tiny
+/// relative interior margin so smooth latent-bijection warm starts retain non-zero gradient.
+pub(crate) fn nudge_exact_bound_free_params(params: &mut crate::params::Parameters) {
+    let names = params.names();
+    for name in names {
+        let Ok(p) = params.get_mut(name.as_str()) else {
+            continue;
+        };
+        if !p.vary || p.tie.is_some() {
+            continue;
+        }
+        match (p.min.is_finite(), p.max.is_finite()) {
+            (true, true) if p.max > p.min => {
+                let span = p.max - p.min;
+                let eps = 1e-7 * span;
+                if p.value <= 1e-13f64.mul_add(span, p.min) {
+                    p.value = (p.min + eps).min(0.5 * (p.min + p.max));
+                } else if p.value >= 1e-13f64.mul_add(-span, p.max) {
+                    p.value = (p.max - eps).max(0.5 * (p.min + p.max));
+                }
+            }
+            (true, false) => {
+                let s = p.min.abs().max(1.0);
+                let eps = 1e-7 * s;
+                if p.value <= 1e-13f64.mul_add(s, p.min) {
+                    p.value = p.min + eps;
+                }
+            }
+            (false, true) => {
+                let s = p.max.abs().max(1.0);
+                let eps = 1e-7 * s;
+                if p.value >= 1e-13f64.mul_add(-s, p.max) {
+                    p.value = p.max - eps;
+                }
+            }
+            _ => {}
+        }
     }
 }

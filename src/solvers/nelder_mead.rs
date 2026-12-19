@@ -6,8 +6,9 @@
 //! final Jacobian at the converged vertex to produce a full [`FitReport`].
 
 use crate::error::{FitError, Result};
+use crate::prior::count_effective_prior_terms;
 use crate::report::{FitReport, TerminationReason};
-use crate::solver::{FitProblem, Solver};
+use crate::solver::{CallbackAction, FitProblem, IterationInfo, Solver};
 use crate::solvers::common::{build_report, eval_problem_cost};
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -62,7 +63,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NelderMead {
         if p == 0 {
             return Err(FitError::NoFreeParameters);
         }
-        if m < p {
+        let n_eff_priors = count_effective_prior_terms(problem.priors);
+        if m + n_eff_priors < p {
             return Err(FitError::NotEnoughData {
                 data_points: m,
                 free_params: p,
@@ -109,6 +111,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NelderMead {
         let mut trial2 = vec![0.0_f64; p];
         let mut niter = 0_usize;
         let mut termination = TerminationReason::MaxIterations;
+        let mut cost_history = Vec::new();
         let init_scale = simplex
             .iter()
             .map(|(_, f)| *f)
@@ -126,6 +129,22 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NelderMead {
             if !f_best.is_finite() {
                 termination = TerminationReason::Stagnated;
                 break;
+            }
+            if problem.record_history {
+                cost_history.push(f_best);
+            }
+            if let Some(cb) = &problem.callback {
+                let info = IterationInfo {
+                    iter: niter,
+                    cost: f_best,
+                    grad_norm: f_worst - f_best,
+                    lambda: 0.0,
+                    nfev,
+                };
+                if cb(&info) == CallbackAction::Stop {
+                    termination = TerminationReason::UserStopped;
+                    break;
+                }
             }
 
             // Check simplex diameter and function spread
@@ -222,7 +241,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NelderMead {
         simplex.sort_by(|a, b| a.1.total_cmp(&b.1));
         let best_phi = simplex.swap_remove(0).0;
 
-        build_report(
+        let mut report = build_report(
             compiled,
             problem,
             scratch,
@@ -231,6 +250,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NelderMead {
             nfev,
             0,
             termination,
-        )
+        )?;
+        report.cost_history = cost_history;
+        Ok(report)
     }
 }

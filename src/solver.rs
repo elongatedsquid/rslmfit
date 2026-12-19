@@ -1,5 +1,8 @@
 //! Pluggable [`Solver<X>`] trait and fluent [`FitBuilder`] API.
 
+use std::fmt;
+use std::sync::Arc;
+
 use nalgebra::DMatrix;
 
 use crate::error::{FitError, Result};
@@ -36,8 +39,11 @@ pub enum CallbackAction {
     Stop,
 }
 
+/// Thread-safe per-iteration observer / early-stopping callback type shared across all solvers.
+pub type IterationCallback = Arc<dyn Fn(&IterationInfo) -> CallbackAction + Send + Sync>;
+
 /// Configuration passed into any [`Solver<X>`] implementation.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FitProblem<'a, X: Copy + Send + Sync + 'static> {
     /// Domain coordinates slice.
     pub x: &'a [X],
@@ -55,6 +61,27 @@ pub struct FitProblem<'a, X: Copy + Send + Sync + 'static> {
     pub priors: &'a [Prior],
     /// Whether to scale the covariance matrix by $s^2 = \text{RSS}/\text{dof}$.
     pub scale_covar: bool,
+    /// Optional per-iteration observer / early-stopping callback honored by all solvers.
+    pub callback: Option<IterationCallback>,
+    /// Whether to record per-iteration total objective cost in [`FitReport::cost_history`].
+    pub record_history: bool,
+}
+
+impl<X: Copy + Send + Sync + 'static + fmt::Debug> fmt::Debug for FitProblem<'_, X> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FitProblem")
+            .field("x", &self.x)
+            .field("y", &self.y)
+            .field("sqrt_weights", &self.sqrt_weights)
+            .field("cov_cholesky", &self.cov_cholesky)
+            .field("loss", &self.loss)
+            .field("objective", &self.objective)
+            .field("priors", &self.priors)
+            .field("scale_covar", &self.scale_covar)
+            .field("has_callback", &self.callback.is_some())
+            .field("record_history", &self.record_history)
+            .finish()
+    }
 }
 
 /// Pluggable optimization backend operating on a [`CompiledModel<X>`] and
@@ -71,7 +98,6 @@ pub trait Solver<X: Copy + Send + Sync + 'static>: std::fmt::Debug + Send + Sync
 }
 
 /// Fluent builder returned by [`Model::fit`].
-#[derive(Debug)]
 pub struct FitBuilder<'a, X: Copy + Send + Sync + 'static = f64> {
     model: Model<X>,
     params: &'a Parameters,
@@ -83,6 +109,27 @@ pub struct FitBuilder<'a, X: Copy + Send + Sync + 'static = f64> {
     priors: Vec<Prior>,
     scale_covar: Option<bool>,
     solver: Option<Box<dyn Solver<X>>>,
+    callback: Option<IterationCallback>,
+    record_history: bool,
+}
+
+impl<X: Copy + Send + Sync + 'static + fmt::Debug> fmt::Debug for FitBuilder<'_, X> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FitBuilder")
+            .field("model", &self.model)
+            .field("params", &self.params)
+            .field("x", &self.x)
+            .field("y", &self.y)
+            .field("weights", &self.weights)
+            .field("loss", &self.loss)
+            .field("objective", &self.objective)
+            .field("priors", &self.priors)
+            .field("scale_covar", &self.scale_covar)
+            .field("solver", &self.solver)
+            .field("has_callback", &self.callback.is_some())
+            .field("record_history", &self.record_history)
+            .finish()
+    }
 }
 
 impl<'a, X: Copy + Send + Sync + 'static> FitBuilder<'a, X> {
@@ -99,6 +146,8 @@ impl<'a, X: Copy + Send + Sync + 'static> FitBuilder<'a, X> {
             priors: Vec::new(),
             scale_covar: None,
             solver: None,
+            callback: None,
+            record_history: false,
         }
     }
 
@@ -142,6 +191,22 @@ impl<'a, X: Copy + Send + Sync + 'static> FitBuilder<'a, X> {
     /// and [`PoissonFisher`] for [`Objective::PoissonCash`]).
     pub fn solver(mut self, solver: impl Solver<X> + 'static) -> Self {
         self.solver = Some(Box::new(solver));
+        self
+    }
+
+    /// Attach a per-iteration observer / early-stopping callback honored by any [`Solver`].
+    pub fn callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(&IterationInfo) -> CallbackAction + Send + Sync + 'static,
+    {
+        self.callback = Some(Arc::new(callback));
+        self
+    }
+
+    /// Enable or disable recording per-iteration total objective cost in
+    /// [`FitReport::cost_history`] regardless of which [`Solver`] is selected.
+    pub const fn record_history(mut self, enabled: bool) -> Self {
+        self.record_history = enabled;
         self
     }
 
@@ -214,6 +279,8 @@ impl<'a, X: Copy + Send + Sync + 'static> FitBuilder<'a, X> {
             objective: self.objective.clone(),
             priors: &self.priors,
             scale_covar,
+            callback: self.callback,
+            record_history: self.record_history,
         };
         let mut scratch = EvalScratch::new(&compiled, self.x.len());
         let solver: Box<dyn Solver<X>> = self.solver.unwrap_or_else(|| match self.objective {

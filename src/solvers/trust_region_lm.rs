@@ -7,6 +7,12 @@
 //! - Column-equilibrated SVD step solve & Moore-Penrose covariance
 //! - Nielsen continuous damping update $\lambda \leftarrow \lambda \max(1/3, 1 - (2\rho - 1)^3)$
 //! - Optional Transtrum–Sethna Geodesic Acceleration via exact [`Jet2`](crate::autodiff::Jet2)
+//!   and optional Broyden rank-1 quasi-Newton Jacobian reuse
+//!
+//! ## References
+//! - Transtrum, M. K., & Sethna, J. P. (2012). *"Improvements to the Levenberg-Marquardt
+//!   algorithm for nonlinear least-squares minimization."* arXiv:1201.5885
+//!   (<https://doi.org/10.48550/arXiv.1201.5885>).
 
 use std::fmt;
 use std::sync::Arc;
@@ -15,8 +21,11 @@ use nalgebra::{DMatrix, DVector};
 
 use crate::error::{FitError, Result};
 use crate::objective::Objective;
+use crate::params::{BoundTransform, ParamMapping, ParamRole};
+use crate::prior::{Prior, count_effective_prior_terms};
 use crate::report::{FitReport, TerminationReason};
 use crate::solver::{CallbackAction, FitProblem, IterationInfo, Solver};
+pub use crate::solver::IterationCallback;
 use crate::solvers::PoissonFisher;
 use crate::solvers::common::{
     add_priors_to_normal_eqs, assemble_normal_equations, assemble_problem_weighted_system,
@@ -24,9 +33,6 @@ use crate::solvers::common::{
     scaled_gradient_cos_norm,
 };
 use crate::tape::{CompiledModel, EvalScratch};
-
-/// Shared iteration callback type for [`TrustRegionLm`].
-pub type IterationCallback = Arc<dyn Fn(&IterationInfo) -> CallbackAction + Send + Sync>;
 
 /// Trust-Region Levenberg-Marquardt optimizer.
 #[derive(Clone)]
@@ -54,6 +60,11 @@ pub struct TrustRegionLm {
     /// Enable Dennis–Gay–Welsch (`NL2SOL`) secant residual-curvature augmentation
     /// $S_k \approx \sum_i r_i \nabla^2 f_i$ for large-residual problems (default `false`).
     pub large_residual: bool,
+    /// Enable Transtrum–Sethna (2012, Section IV.A) Broyden rank-1 Jacobian updates
+    /// on high-agreement steps ($\rho \ge 0.5$), reducing full Jacobian evaluations
+    /// on expensive forward models while certifying convergence with an exact Jacobian
+    /// (default `false`).
+    pub broyden_updates: bool,
     /// Record per-iteration total objective cost in [`FitReport::cost_history`] (default `false`).
     pub record_history: bool,
     pub(crate) callback: Option<IterationCallback>,
@@ -72,6 +83,7 @@ impl fmt::Debug for TrustRegionLm {
             .field("max_accel_ratio", &self.max_accel_ratio)
             .field("qr_step", &self.qr_step)
             .field("large_residual", &self.large_residual)
+            .field("broyden_updates", &self.broyden_updates)
             .field("record_history", &self.record_history)
             .field("has_callback", &self.callback.is_some())
             .finish()
@@ -91,6 +103,7 @@ impl Default for TrustRegionLm {
             max_accel_ratio: 0.75,
             qr_step: true,
             large_residual: false,
+            broyden_updates: false,
             record_history: false,
             callback: None,
         }
@@ -130,6 +143,13 @@ impl TrustRegionLm {
         self
     }
 
+    /// Enable or disable Transtrum–Sethna (2012) Broyden rank-1 Jacobian reuse on
+    /// high-agreement steps ($\rho \ge 0.5$).
+    pub const fn with_broyden_updates(mut self, enabled: bool) -> Self {
+        self.broyden_updates = enabled;
+        self
+    }
+
     /// Enable or disable recording the objective cost at each outer iteration in
     /// [`FitReport::cost_history`].
     pub const fn with_record_history(mut self, enabled: bool) -> Self {
@@ -155,7 +175,27 @@ impl TrustRegionLm {
         scratch: &mut EvalScratch,
         initial_phi: &[f64],
     ) -> Result<FitReport<X>> {
-        if problem.objective == Objective::PoissonCash && problem.priors.is_empty() {
+        if problem.objective == Objective::PoissonCash
+            && problem.priors.is_empty()
+            && !self.broyden_updates
+        {
+            let mut pf_prob = problem.clone();
+            pf_prob.record_history = self.record_history || problem.record_history;
+            if let Some(ref s_cb) = self.callback {
+                let s_cb = Arc::clone(s_cb);
+                let p_cb = problem.callback.clone();
+                pf_prob.callback = Some(Arc::new(move |info| {
+                    if s_cb(info) == CallbackAction::Stop {
+                        return CallbackAction::Stop;
+                    }
+                    if let Some(ref pcb) = p_cb
+                        && pcb(info) == CallbackAction::Stop
+                    {
+                        return CallbackAction::Stop;
+                    }
+                    CallbackAction::Continue
+                }));
+            }
             return PoissonFisher {
                 max_iter: self.max_iter,
                 ftol: self.ftol,
@@ -164,7 +204,7 @@ impl TrustRegionLm {
                 initial_lambda: self.initial_lambda,
                 max_lambda: self.max_lambda,
             }
-            .solve_from_phi(compiled, problem, scratch, initial_phi);
+            .solve_from_phi(compiled, &pf_prob, scratch, initial_phi);
         }
 
         let m = problem.x.len();
@@ -178,12 +218,15 @@ impl TrustRegionLm {
         } else {
             0
         };
-        if m + n_prior_rows < p {
+        let n_eff_priors = count_effective_prior_terms(problem.priors);
+        if m + n_eff_priors < p {
             return Err(FitError::NotEnoughData {
                 data_points: m,
                 free_params: p,
             });
         }
+        let do_history = self.record_history || problem.record_history;
+        let prior_zero_d2 = priors_have_zero_latent_d2(problem.priors, compiled.mapping());
 
         let mut phi = initial_phi.to_vec();
         let mut phi_try = vec![0.0_f64; p];
@@ -238,15 +281,37 @@ impl TrustRegionLm {
         let mut njev = 0_usize;
         let mut termination = TerminationReason::MaxIterations;
         let mut cost_history = Vec::new();
+        let mut broyden_vals: Vec<f64> = Vec::new();
+        let mut broyden_jac: Vec<f64> = Vec::new();
+        let mut broyden_streak = 0_usize;
+        let n_total = compiled.n_total_params();
 
         for iter in 0..self.max_iter {
             niter = iter + 1;
 
-            let _ = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
+            let used_broyden = self.broyden_updates && broyden_streak > 0;
+            if used_broyden {
+                scratch.reg_vals[..m].copy_from_slice(&broyden_vals);
+                scratch.reg_jacs[..m * p].copy_from_slice(&broyden_jac);
+                compiled.mapping.decode_values_and_jacobian(
+                    &phi,
+                    &mut scratch.theta[..n_total],
+                    &mut scratch.m_jac[..n_total * p],
+                    &mut scratch.tie_dual[..compiled.mapping.max_tie_arity.max(1)],
+                );
+            } else {
+                let _ = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
+                nfev += 1;
+                njev += 1;
+                if self.broyden_updates {
+                    broyden_vals.clear();
+                    broyden_vals.extend_from_slice(&scratch.reg_vals[..m]);
+                    broyden_jac.clear();
+                    broyden_jac.extend_from_slice(&scratch.reg_jacs[..m * p]);
+                }
+            }
             let vals = &scratch.reg_vals[..m];
             let jac = &scratch.reg_jacs[..m * p];
-            nfev += 1;
-            njev += 1;
 
             let (cost, g_cos) = if use_qr {
                 let c = assemble_problem_weighted_system(
@@ -376,10 +441,10 @@ impl TrustRegionLm {
                 (c, gc)
             };
 
-            if self.record_history {
+            if do_history {
                 cost_history.push(cost);
             }
-            if let Some(cb) = &self.callback {
+            if self.callback.is_some() || problem.callback.is_some() {
                 let info = IterationInfo {
                     iter: niter,
                     cost,
@@ -387,13 +452,33 @@ impl TrustRegionLm {
                     lambda,
                     nfev,
                 };
-                if cb(&info) == CallbackAction::Stop {
+                if let Some(cb) = &self.callback
+                    && cb(&info) == CallbackAction::Stop
+                {
+                    termination = TerminationReason::UserStopped;
+                    break;
+                }
+                if let Some(cb) = &problem.callback
+                    && cb(&info) == CallbackAction::Stop
+                {
                     termination = TerminationReason::UserStopped;
                     break;
                 }
             }
 
             if g_cos <= self.gtol {
+                if used_broyden {
+                    // Refresh with an exact Jacobian before certifying GradientTolerance.
+                    broyden_streak = 0;
+                    let _ = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
+                    nfev += 1;
+                    njev += 1;
+                    broyden_vals.clear();
+                    broyden_vals.extend_from_slice(&scratch.reg_vals[..m]);
+                    broyden_jac.clear();
+                    broyden_jac.extend_from_slice(&scratch.reg_jacs[..m * p]);
+                    continue;
+                }
                 termination = TerminationReason::GradientTolerance;
                 break;
             }
@@ -446,29 +531,42 @@ impl TrustRegionLm {
 
                     let mut a_s_opt = None;
                     if self.geodesic_acceleration
+                        && !used_broyden
                         && problem.objective == Objective::LeastSquares
                         && problem.loss.is_linear()
-                        && problem.cov_cholesky.is_none()
-                        && problem.priors.is_empty()
+                        && prior_zero_d2
                         && let Ok(Some(_)) =
                             compiled.eval_directional_d2(scratch, problem.x, &phi, v_s.as_slice())
                     {
                         nfev += 1;
                         let f_vv = &scratch.fd_plus[..m];
-                        for i in 0..m {
-                            let swi = problem.sqrt_weights.map_or(1.0, |sw| sw[i]);
-                            aug_rhs[i] = -0.5 * swi * f_vv[i];
-                        }
-                        for r in 0..(n_rows - m + p) {
-                            aug_rhs[m + r] = 0.0;
-                        }
-                        qr.q_tr_mul(&mut aug_rhs);
-                        let qt_a = aug_rhs.rows(0, p).into_owned();
-                        if let Some(mut a_step) = r_tri.solve_upper_triangular(&qt_a) {
-                            for j in 0..p {
-                                a_step[j] /= diag_scale[j];
+                        let rhs_ok = if let Some(l) = problem.cov_cholesky {
+                            let fvv_vec = DVector::from_column_slice(f_vv);
+                            l.solve_lower_triangular(&fvv_vec).is_some_and(|z_vv| {
+                                for i in 0..m {
+                                    aug_rhs[i] = -0.5 * z_vv[i];
+                                }
+                                true
+                            })
+                        } else {
+                            for i in 0..m {
+                                let swi = problem.sqrt_weights.map_or(1.0, |sw| sw[i]);
+                                aug_rhs[i] = -0.5 * swi * f_vv[i];
                             }
-                            a_s_opt = Some(a_step);
+                            true
+                        };
+                        if rhs_ok {
+                            for r in 0..(n_rows - m + p) {
+                                aug_rhs[m + r] = 0.0;
+                            }
+                            qr.q_tr_mul(&mut aug_rhs);
+                            let qt_a = aug_rhs.rows(0, p).into_owned();
+                            if let Some(mut a_step) = r_tri.solve_upper_triangular(&qt_a) {
+                                for j in 0..p {
+                                    a_step[j] /= diag_scale[j];
+                                }
+                                a_s_opt = Some(a_step);
+                            }
                         }
                     }
                     (v_s, a_s_opt)
@@ -520,43 +618,60 @@ impl TrustRegionLm {
 
                     let mut a_s_opt = None;
                     if self.geodesic_acceleration
+                        && !used_broyden
                         && !self.large_residual
                         && problem.objective == Objective::LeastSquares
                         && problem.loss.is_linear()
-                        && problem.cov_cholesky.is_none()
-                        && problem.priors.is_empty()
+                        && prior_zero_d2
                         && let Ok(Some(_)) =
                             compiled.eval_directional_d2(scratch, problem.x, &phi, v_s.as_slice())
                     {
                         nfev += 1;
                         let f_vv = &scratch.fd_plus[..m];
-                        let jac_ref = &scratch.reg_jacs[..m * p];
                         rhs_a.fill(0.0);
-                        match problem.sqrt_weights {
-                            None => {
+                        let rhs_ok = if let Some(l) = problem.cov_cholesky {
+                            let fvv_vec = DVector::from_column_slice(f_vv);
+                            l.solve_lower_triangular(&fvv_vec).is_some_and(|z_vv| {
                                 for c in 0..p {
-                                    let col = &jac_ref[c * m..(c + 1) * m];
                                     let mut dot = 0.0;
-                                    for (&jci, &fvvi) in col.iter().zip(f_vv.iter()) {
-                                        dot = jci.mul_add(fvvi, dot);
+                                    for i in 0..m {
+                                        dot = jw_mat[(i, c)].mul_add(z_vv[i], dot);
                                     }
                                     rhs_a[c] = (-0.5 * dot) / diag_scale[c];
                                 }
-                            }
-                            Some(sw) => {
-                                for c in 0..p {
-                                    let col = &jac_ref[c * m..(c + 1) * m];
-                                    let mut dot = 0.0;
-                                    for ((&jci, &fvvi), &swi) in
-                                        col.iter().zip(f_vv.iter()).zip(sw.iter())
-                                    {
-                                        dot = (jci * swi).mul_add(fvvi * swi, dot);
+                                true
+                            })
+                        } else {
+                            let jac_ref = &scratch.reg_jacs[..m * p];
+                            match problem.sqrt_weights {
+                                None => {
+                                    for c in 0..p {
+                                        let col = &jac_ref[c * m..(c + 1) * m];
+                                        let mut dot = 0.0;
+                                        for (&jci, &fvvi) in col.iter().zip(f_vv.iter()) {
+                                            dot = jci.mul_add(fvvi, dot);
+                                        }
+                                        rhs_a[c] = (-0.5 * dot) / diag_scale[c];
                                     }
-                                    rhs_a[c] = (-0.5 * dot) / diag_scale[c];
+                                }
+                                Some(sw) => {
+                                    for c in 0..p {
+                                        let col = &jac_ref[c * m..(c + 1) * m];
+                                        let mut dot = 0.0;
+                                        for ((&jci, &fvvi), &swi) in
+                                            col.iter().zip(f_vv.iter()).zip(sw.iter())
+                                        {
+                                            dot = (jci * swi).mul_add(fvvi * swi, dot);
+                                        }
+                                        rhs_a[c] = (-0.5 * dot) / diag_scale[c];
+                                    }
                                 }
                             }
-                        }
-                        if let Ok(mut a_step) = svd.solve(&rhs_a, 1e-14) {
+                            true
+                        };
+                        if rhs_ok
+                            && let Ok(mut a_step) = svd.solve(&rhs_a, 1e-14)
+                        {
                             for j in 0..p {
                                 a_step[j] /= diag_scale[j];
                             }
@@ -568,8 +683,18 @@ impl TrustRegionLm {
 
                 let mut dphi = v_step.clone();
                 if let Some(a_step) = maybe_a_step {
-                    let v_norm = v_step.norm();
-                    let a_norm = a_step.norm();
+                    // Scale-invariant trust-region metric gate ||D a||_2 / ||D v||_2 <= max_accel_ratio
+                    // (Transtrum & Sethna 2012, Eq. 15).
+                    let mut dv_sq = 0.0_f64;
+                    let mut da_sq = 0.0_f64;
+                    for j in 0..p {
+                        let dv = diag_scale[j] * v_step[j];
+                        let da = diag_scale[j] * a_step[j];
+                        dv_sq = dv.mul_add(dv, dv_sq);
+                        da_sq = da.mul_add(da, da_sq);
+                    }
+                    let v_norm = dv_sq.sqrt();
+                    let a_norm = da_sq.sqrt();
                     if v_norm > 0.0
                         && a_norm.is_finite()
                         && (a_norm / v_norm) <= self.max_accel_ratio
@@ -617,6 +742,29 @@ impl TrustRegionLm {
 
                 if actual_red > 0.0 && pred_red > 0.0 {
                     let rho = actual_red / pred_red;
+                    if self.broyden_updates {
+                        let step_norm_sq: f64 = dphi.iter().map(|&v| v * v).sum();
+                        if rho >= 0.5 && broyden_streak + 1 < p && step_norm_sq > 1e-30 {
+                            // Rank-1 Broyden update: J_new = J_old + ((df - J_old * dphi) * dphi^T) / ||dphi||^2
+                            let new_vals = &scratch.reg_vals[..m];
+                            for i in 0..m {
+                                let df_i = new_vals[i] - broyden_vals[i];
+                                let mut j_dphi_i = 0.0_f64;
+                                for c in 0..p {
+                                    j_dphi_i = broyden_jac[c * m + i].mul_add(dphi[c], j_dphi_i);
+                                }
+                                let resid_i = (df_i - j_dphi_i) / step_norm_sq;
+                                for c in 0..p {
+                                    broyden_jac[c * m + i] =
+                                        resid_i.mul_add(dphi[c], broyden_jac[c * m + i]);
+                                }
+                            }
+                            broyden_vals.copy_from_slice(new_vals);
+                            broyden_streak += 1;
+                        } else {
+                            broyden_streak = 0;
+                        }
+                    }
                     phi.copy_from_slice(&phi_try);
 
                     let factor = (1.0 - 2.0f64.mul_add(rho, -1.0).powi(3)).max(1.0 / 3.0);
@@ -629,11 +777,19 @@ impl TrustRegionLm {
                         && pred_red <= self.ftol * tol_scale
                         && rho <= 2.0
                     {
-                        termination = TerminationReason::CostTolerance;
+                        if used_broyden {
+                            broyden_streak = 0;
+                        } else {
+                            termination = TerminationReason::CostTolerance;
+                        }
                     }
                     break;
                 }
 
+                // Rejected step: force an exact Jacobian refresh if we were on a Broyden iterate.
+                if used_broyden {
+                    broyden_streak = 0;
+                }
                 lambda *= nu;
                 nu *= 2.0;
             }
@@ -671,4 +827,33 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for TrustRegionLm {
     ) -> Result<FitReport<X>> {
         self.solve_from_phi(compiled, problem, scratch, compiled.initial_phi())
     }
+}
+
+/// Returns `true` when `priors` are quadratic and reference only unconstrained free/fixed
+/// parameters, so their pseudo-residuals are strictly affine in latent $\phi$ ($e''_{vv} = 0$).
+fn priors_have_zero_latent_d2(priors: &[Prior], mapping: &ParamMapping) -> bool {
+    if priors.is_empty() {
+        return true;
+    }
+    if !priors_are_quadratic(priors) {
+        return false;
+    }
+    let is_affine_param = |name: &str| -> bool {
+        let Some(idx) = mapping.index_of(name) else {
+            return false;
+        };
+        matches!(
+            mapping.roles[idx],
+            ParamRole::Fixed(_)
+                | ParamRole::Free {
+                    transform: BoundTransform::Unconstrained,
+                    ..
+                }
+        )
+    };
+    priors.iter().all(|pr| match pr {
+        Prior::Gaussian { param, .. } | Prior::HalfNormal { param, .. } => is_affine_param(param),
+        Prior::SmoothnessL2 { params, .. } => params.iter().all(|n| is_affine_param(n)),
+        _ => false,
+    })
 }

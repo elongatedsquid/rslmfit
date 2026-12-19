@@ -20,8 +20,9 @@ use nalgebra::{DMatrix, DVector};
 use crate::error::{FitError, Result};
 use crate::objective::Objective;
 use crate::params::{BoundTransform, ParamRole};
+use crate::prior::count_effective_prior_terms;
 use crate::report::{FitReport, TerminationReason};
-use crate::solver::{FitProblem, Solver};
+use crate::solver::{CallbackAction, FitProblem, IterationInfo, Solver};
 use crate::solvers::TrustRegionLm;
 use crate::solvers::common::{
     assemble_problem_weighted_system, build_report, eval_problem_cost, prior_row_count,
@@ -106,7 +107,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
         } else {
             0
         };
-        if m + n_prior_rows < p {
+        let n_eff_priors = count_effective_prior_terms(problem.priors);
+        if m + n_eff_priors < p {
             return Err(FitError::NotEnoughData {
                 data_points: m,
                 free_params: p,
@@ -198,6 +200,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
         let mut nfev = 0_usize;
         let mut njev = 0_usize;
         let mut termination = TerminationReason::MaxIterations;
+        let mut cost_history = Vec::new();
 
         // Helper closure: project linear parameters optimally (including GLS & quadratic
         // priors) for the current nonlinear slice of `phi_vec` via Lawson-Hanson BVLS.
@@ -409,6 +412,22 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
             }
 
             let g_cos = scaled_gradient_cos_norm(grad_nl.as_slice(), &h_nl, cost);
+            if problem.record_history {
+                cost_history.push(cost);
+            }
+            if let Some(cb) = &problem.callback {
+                let info = IterationInfo {
+                    iter: niter,
+                    cost,
+                    grad_norm: g_cos,
+                    lambda,
+                    nfev,
+                };
+                if cb(&info) == CallbackAction::Stop {
+                    termination = TerminationReason::UserStopped;
+                    break;
+                }
+            }
             if g_cos <= self.gtol {
                 termination = TerminationReason::GradientTolerance;
                 break;
@@ -520,7 +539,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
             phi_final[slot.free_idx] = slot.transform.to_latent(phi_vp[slot.free_idx]);
         }
 
-        build_report(
+        let mut report = build_report(
             compiled,
             problem,
             scratch,
@@ -529,6 +548,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
             nfev,
             njev,
             termination,
-        )
+        )?;
+        report.cost_history = cost_history;
+        Ok(report)
     }
 }

@@ -12,7 +12,7 @@ use crate::autodiff::Dual;
 use crate::error::{FitError, Result};
 use crate::objective::{Loss, Objective, ResolvedWeights, Weights};
 use crate::params::{ParamKey, Parameters, Tie};
-use crate::prior::{Prior, add_priors_normal_equations};
+use crate::prior::{Prior, add_priors_covariance_hessian};
 use crate::tape::{CompiledModel, EvalScratch};
 
 /// Small-sample leverage adjustment for Huber–White sandwich covariance estimators.
@@ -292,6 +292,18 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
     #[inline]
     pub const fn loss(&self) -> Loss {
         self.loss
+    }
+
+    /// Statistical [`Objective`] minimized during the fit.
+    #[inline]
+    pub const fn objective(&self) -> &Objective {
+        &self.objective
+    }
+
+    /// Whether residual variance scaling (`scale_covar`) was active during the fit.
+    #[inline]
+    pub const fn scale_covar(&self) -> bool {
+        self.scale_covar
     }
 
     /// MAP [`Prior`] penalties applied during the fit.
@@ -988,33 +1000,11 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             }
         }
 
-        // Compute leverages h_ii for HC2/HC3 if requested.
-        let leverages: Vec<f64> = if matches!(kind, SandwichKind::Hc2 | SandwichKind::Hc3) && m > 0 {
-            let mut h = vec![0.0_f64; m];
-            let svd = j_w.clone().svd(true, false);
-            if let Some(u) = &svd.u {
-                let s_max = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
-                let tol = s_max * 1e-13;
-                let k = svd.singular_values.len();
-                for i in 0..m {
-                    let mut hii = 0.0_f64;
-                    for j in 0..k {
-                        if svd.singular_values[j] > tol {
-                            let uij = u[(i, j)];
-                            hii = uij.mul_add(uij, hii);
-                        }
-                    }
-                    h[i] = hii.clamp(0.0, 1.0 - 1e-12);
-                }
-            }
-            h
-        } else {
-            vec![0.0; m]
-        };
-
-        // Assemble bread H and meat B in latent phi space.
+        // Assemble bread H in latent phi space first (including MAP/smoothness prior Hessian),
+        // so HC2/HC3 leverages h_ii use the exact penalized bread inverse when priors are active.
         let mut bread = DMatrix::<f64>::zeros(p, p);
-        let mut meat = DMatrix::<f64>::zeros(p, p);
+        let mut row_hw = vec![0.0_f64; m];
+        let mut row_score = vec![0.0_f64; m];
         for i in 0..m {
             let ri = r_w[i];
             let s = ri * ri;
@@ -1031,6 +1021,81 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                     (hw, d1 * ri)
                 }
             };
+            row_hw[i] = h_w;
+            row_score[i] = score_i;
+            for a in 0..p {
+                let ja = j_w[(i, a)];
+                for b in a..p {
+                    bread[(a, b)] = (h_w * ja).mul_add(j_w[(i, b)], bread[(a, b)]);
+                }
+            }
+        }
+        for a in 0..p {
+            for b in 0..a {
+                bread[(a, b)] = bread[(b, a)];
+            }
+        }
+
+        // Include prior Hessian in bread when MAP priors were used in the fit.
+        if !self.priors.is_empty() {
+            let mut dummy_rhs = DVector::<f64>::zeros(p);
+            let _ = add_priors_covariance_hessian(
+                &self.priors,
+                self.compiled.mapping(),
+                &scratch,
+                &mut bread,
+                &mut dummy_rhs,
+            )?;
+        }
+
+        let h_inv = sym_equilibrated_pinv(&bread);
+
+        // Compute leverages h_ii for HC2/HC3:
+        // - Unpenalized: thin SVD of J_w (avoids squaring condition number).
+        // - Penalized (including p >= N P-splines): penalized hat-matrix diagonal
+        //   h_ii = w_{bread,i} * j_{w,i}^T H_{bread}^+ j_{w,i} in [0, 1).
+        let leverages: Vec<f64> = if matches!(kind, SandwichKind::Hc2 | SandwichKind::Hc3) && m > 0 {
+            let mut h = vec![0.0_f64; m];
+            if self.priors.is_empty() {
+                let svd = j_w.clone().svd(true, false);
+                if let Some(u) = &svd.u {
+                    let s_max = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
+                    let tol = s_max * 1e-13;
+                    let k = svd.singular_values.len();
+                    for i in 0..m {
+                        let mut hii = 0.0_f64;
+                        for j in 0..k {
+                            if svd.singular_values[j] > tol {
+                                let uij = u[(i, j)];
+                                hii = uij.mul_add(uij, hii);
+                            }
+                        }
+                        h[i] = hii.clamp(0.0, 1.0 - 1e-12);
+                    }
+                }
+            } else {
+                for i in 0..m {
+                    let mut quad = 0.0_f64;
+                    for a in 0..p {
+                        let ja = j_w[(i, a)];
+                        let mut s_b = 0.0_f64;
+                        for b in 0..p {
+                            s_b = h_inv[(a, b)].mul_add(j_w[(i, b)], s_b);
+                        }
+                        quad = ja.mul_add(s_b, quad);
+                    }
+                    let w_h = row_hw[i].max(0.0);
+                    h[i] = (w_h * quad).clamp(0.0, 1.0 - 1e-12);
+                }
+            }
+            h
+        } else {
+            vec![0.0; m]
+        };
+
+        let mut meat = DMatrix::<f64>::zeros(p, p);
+        for i in 0..m {
+            let score_i = row_score[i];
             let hc_mult = match kind {
                 SandwichKind::Hc0 | SandwichKind::Hc1 => 1.0,
                 SandwichKind::Hc2 => 1.0 / (1.0 - leverages[i]),
@@ -1043,70 +1108,26 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             for a in 0..p {
                 let ja = j_w[(i, a)];
                 for b in a..p {
-                    let jb = j_w[(i, b)];
-                    let prod = ja * jb;
-                    bread[(a, b)] = h_w.mul_add(prod, bread[(a, b)]);
-                    meat[(a, b)] = b_w.mul_add(prod, meat[(a, b)]);
+                    meat[(a, b)] = (b_w * ja).mul_add(j_w[(i, b)], meat[(a, b)]);
                 }
             }
         }
         for a in 0..p {
             for b in 0..a {
-                bread[(a, b)] = bread[(b, a)];
                 meat[(a, b)] = meat[(b, a)];
             }
         }
 
-        // Include prior Hessian in bread when MAP priors were used in the fit.
-        if !self.priors.is_empty() {
-            let mut dummy_rhs = DVector::<f64>::zeros(p);
-            let _ = add_priors_normal_equations(
-                &self.priors,
-                self.compiled.mapping(),
-                &scratch,
-                &mut bread,
-                &mut dummy_rhs,
-            )?;
-        }
-
-        // Equilibrated pseudoinverse of symmetric bread H.
-        let mut d_inv = vec![1.0_f64; p];
-        let mut h_scaled = bread.clone();
-        for j in 0..p {
-            let dj = bread[(j, j)].abs().sqrt();
-            if dj > 1e-30 {
-                d_inv[j] = 1.0 / dj;
-            }
-        }
-        for a in 0..p {
-            for b in 0..p {
-                h_scaled[(a, b)] *= d_inv[a] * d_inv[b];
-            }
-        }
-        let eig = h_scaled.symmetric_eigen();
-        let max_ev = eig
-            .eigenvalues
-            .iter()
-            .copied()
-            .fold(0.0_f64, f64::max);
-        let tol = max_ev * 1e-13;
-        let inv_ev = DVector::from_iterator(
-            p,
-            eig.eigenvalues
-                .iter()
-                .map(|&ev| if ev > tol { 1.0 / ev } else { 0.0 }),
-        );
-        let mut h_inv =
-            &eig.eigenvectors * DMatrix::from_diagonal(&inv_ev) * eig.eigenvectors.transpose();
-        for a in 0..p {
-            for b in 0..p {
-                h_inv[(a, b)] *= d_inv[a] * d_inv[b];
-            }
-        }
-
         let mut cov_phi_sw = &h_inv * &meat * &h_inv;
-        if kind == SandwichKind::Hc1 && n_act > p {
-            cov_phi_sw *= (n_act as f64) / ((n_act - p) as f64);
+        if kind == SandwichKind::Hc1 {
+            let denom = if self.priors.is_empty() {
+                (n_act.saturating_sub(p)) as f64
+            } else {
+                (n_act as f64) - self.effective_dof
+            };
+            if denom > 1e-6 {
+                cov_phi_sw *= (n_act as f64) / denom;
+            }
         }
 
         // Map to physical parameter space via M = d(theta)/d(phi).
@@ -1309,27 +1330,55 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             _ => {}
         }
 
-        // Leverage h_ii = ||U_{i,:}||^2 from thin SVD of J_w (numerical rank-safe).
+        // Leverage h_ii:
+        // - Unpenalized: ||U_{i,:}||^2 from thin SVD of J_w (numerical rank-safe).
+        // - Penalized: [J_w (J_w^T J_w + H_prior)^+ J_w^T]_{ii} in [0, 1] (so p >= N P-splines
+        //   have sum_i h_ii = EDF instead of collapsing to h_ii = 1).
         let mut leverage = vec![0.0_f64; m];
         if p > 0 && m > 0 {
-            let svd = j_w.svd(true, false);
-            if let Some(u) = &svd.u {
-                let s_max = svd
-                    .singular_values
-                    .iter()
-                    .copied()
-                    .fold(0.0_f64, f64::max);
-                let tol = s_max * 1e-13;
-                let k = svd.singular_values.len();
-                for i in 0..m {
-                    let mut hii = 0.0_f64;
-                    for j in 0..k {
-                        if svd.singular_values[j] > tol {
-                            let uij = u[(i, j)];
-                            hii = uij.mul_add(uij, hii);
+            if self.priors.is_empty() {
+                let svd = j_w.svd(true, false);
+                if let Some(u) = &svd.u {
+                    let s_max = svd
+                        .singular_values
+                        .iter()
+                        .copied()
+                        .fold(0.0_f64, f64::max);
+                    let tol = s_max * 1e-13;
+                    let k = svd.singular_values.len();
+                    for i in 0..m {
+                        let mut hii = 0.0_f64;
+                        for j in 0..k {
+                            if svd.singular_values[j] > tol {
+                                let uij = u[(i, j)];
+                                hii = uij.mul_add(uij, hii);
+                            }
                         }
+                        leverage[i] = hii.clamp(0.0, 1.0);
                     }
-                    leverage[i] = hii.clamp(0.0, 1.0);
+                }
+            } else {
+                let mut h_pen = j_w.transpose() * &j_w;
+                let mut dummy_rhs = DVector::<f64>::zeros(p);
+                let _ = add_priors_covariance_hessian(
+                    &self.priors,
+                    self.compiled.mapping(),
+                    &scratch,
+                    &mut h_pen,
+                    &mut dummy_rhs,
+                )?;
+                let h_inv = sym_equilibrated_pinv(&h_pen);
+                for i in 0..m {
+                    let mut quad = 0.0_f64;
+                    for a in 0..p {
+                        let ja = j_w[(i, a)];
+                        let mut s_b = 0.0_f64;
+                        for b in 0..p {
+                            s_b = h_inv[(a, b)].mul_add(j_w[(i, b)], s_b);
+                        }
+                        quad = ja.mul_add(s_b, quad);
+                    }
+                    leverage[i] = quad.clamp(0.0, 1.0);
                 }
             }
         }
@@ -1340,7 +1389,11 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             1.0
         };
         let sigma = sigma2.sqrt();
-        let p_denom = (p.max(1)) as f64;
+        let p_denom = if self.priors.is_empty() {
+            (p.max(1)) as f64
+        } else {
+            self.effective_dof.max(1.0)
+        };
 
         let mut studentized_residuals = vec![0.0_f64; m];
         let mut cooks_distance = vec![0.0_f64; m];
@@ -1403,13 +1456,24 @@ impl<X: Copy + Send + Sync + 'static> std::fmt::Display for FitReport<X> {
             "    objective          = {:?}",
             self.objective
         )?;
-        writeln!(
-            f,
-            "    data points        = {} (dof = {}, free = {})",
-            self.n_active,
-            self.dof,
-            self.compiled.n_free()
-        )?;
+        if self.priors.is_empty() {
+            writeln!(
+                f,
+                "    data points        = {} (dof = {}, free = {})",
+                self.n_active,
+                self.dof,
+                self.compiled.n_free()
+            )?;
+        } else {
+            writeln!(
+                f,
+                "    data points        = {} (dof = {}, free = {}, edf = {:.2})",
+                self.n_active,
+                self.dof,
+                self.compiled.n_free(),
+                self.effective_dof
+            )?;
+        }
         writeln!(
             f,
             "    iterations / evals = {} iter, {} fev, {} jev",
@@ -1498,6 +1562,43 @@ impl<X: Copy + Send + Sync + 'static> std::fmt::Display for FitReport<X> {
         }
         Ok(())
     }
+}
+
+fn sym_equilibrated_pinv(mat: &DMatrix<f64>) -> DMatrix<f64> {
+    let p = mat.nrows();
+    if p == 0 {
+        return DMatrix::zeros(0, 0);
+    }
+    let mut d_inv = vec![1.0_f64; p];
+    let mut h_scaled = mat.clone();
+    for j in 0..p {
+        let dj = mat[(j, j)].abs().sqrt();
+        if dj > 1e-30 {
+            d_inv[j] = 1.0 / dj;
+        }
+    }
+    for a in 0..p {
+        for b in 0..p {
+            h_scaled[(a, b)] *= d_inv[a] * d_inv[b];
+        }
+    }
+    let eig = h_scaled.symmetric_eigen();
+    let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+    let tol = max_ev * 1e-13;
+    let inv_ev = DVector::from_iterator(
+        p,
+        eig.eigenvalues
+            .iter()
+            .map(|&ev| if ev > tol { 1.0 / ev } else { 0.0 }),
+    );
+    let mut h_inv =
+        &eig.eigenvectors * DMatrix::from_diagonal(&inv_ev) * eig.eigenvectors.transpose();
+    for a in 0..p {
+        for b in 0..p {
+            h_inv[(a, b)] *= d_inv[a] * d_inv[b];
+        }
+    }
+    h_inv
 }
 
 fn fmt_compact(v: f64) -> String {
