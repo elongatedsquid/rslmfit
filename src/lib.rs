@@ -3,41 +3,56 @@
 //! Composable nonlinear model-fitting and optimization library in pure Rust
 //! (`lmfit`-inspired), featuring a zero-allocation compiled bytecode tape
 //! evaluator with DAG common subexpression elimination, built-in forward-mode
-//! autodiff (`Dual` & `Jet2`), exact Poisson Cash and generalized likelihood
-//! fitting, and eleven pluggable optimization backends.
+//! autodiff ([`Dual`] & [`Jet2`]), ODE forward-sensitivity integration
+//! ([`OdeComponent`]), exact Poisson Cash / Wachter–Cash $W$-stat and
+//! generalized likelihood fitting, automatic REML/GCV/AICc smoothing
+//! ([`FitBuilder::fit_auto_smooth`]), and twelve pluggable optimization
+//! backends.
 //!
 //! ## Architecture
 //!
-//! 1. **Compose**: Build a [`Model`] from 11 built-in [`models`] families or custom
-//!    [`Component`] / [`DualComponent`] / [`FdComponent`] / [`FixedCurve`] leaves
-//!    using standard Rust operators (`+`, `-`, `*`, `/`, `+=`, `Iterator::sum`,
-//!    scalar ops, and 1D numerical convolution [`Model::convolve`]).
+//! 1. **Compose**: Build a [`Model`] from 11 built-in [`models`] families,
+//!    Dormand–Prince [`OdeComponent`] dynamical systems (`ode_component!`),
+//!    [`baseline`] estimators ([`baseline::snip`], [`baseline::arpls`]), or
+//!    custom [`Component`] / [`DualComponent`] / [`FdComponent`] / PCHIP
+//!    [`FixedCurve`] leaves using standard Rust operators (`+`, `-`, `*`, `/`,
+//!    `+=`, `Iterator::sum`, scalar ops, 1D quadrature or $O(M \log M)$ FFT
+//!    convolution [`Model::convolve`] / [`Model::convolve_grid`], finite-bin
+//!    integration [`Model::integrate_bins`], and coordinate warping
+//!    [`Model::warp_x`]).
 //! 2. **Parameterize**: Configure initial values, box bounds, fixed parameters,
-//!    linear or differentiable nonlinear [`Tie`] constraints (`tie_expr!`), MAP
-//!    [`Prior`]s (`prior_expr!`), and general nonlinear [`Constraint`]s
-//!    (`constraint_expr!`) in [`Parameters`].
+//!    linear or differentiable nonlinear [`Tie`] constraints (`tie_expr!`),
+//!    serializable MAP [`Prior`]s (`prior_expr!`), and general nonlinear
+//!    [`Constraint`]s (`constraint_expr!`) in [`Parameters`].
 //! 3. **Compile**: [`Model::compile`] flattens the expression DAG (with CSE) and
 //!    tie graph into a `Send + Sync` [`CompiledModel`] bytecode tape paired with a
 //!    reusable [`EvalScratch`] slab for zero-allocation hot-loop evaluation.
 //! 4. **Optimize**: Solve via any [`Solver`] backend — [`TrustRegionLm`] (with
-//!    geodesic acceleration, optional `NL2SOL` curvature, callbacks, and cost history),
-//!    [`Trf`], [`VarPro`] (with GLS, quadratic priors, and BVLS bounds),
-//!    [`PoissonFisher`], [`SparseLm`] (with CSR column graph coloring), [`Lbfgs`],
-//!    [`LbfgsB`], [`NelderMead`], [`DifferentialEvolution`], [`MultiStart`],
-//!    [`BasinHopping`], or [`AugmentedLagrangian`].
+//!    geodesic acceleration, Transtrum–Sethna Broyden updates, optional `NL2SOL`
+//!    curvature, callbacks, and cost history), [`Trf`], [`VarPro`] (with GLS,
+//!    quadratic priors, and O'Leary–Rust bounded covariance projection),
+//!    [`PoissonFisher`] (`PoissonCash` & `PoissonWStat`), [`SparseLm`] (zero
+//!    dense allocation CSR + colored FD), [`NnlsLasso`] (FISTA + active-set
+//!    Gauss–Newton sparse unmixing), [`Lbfgs`], [`LbfgsB`], [`NelderMead`],
+//!    [`DifferentialEvolution`], [`MultiStart`], [`BasinHopping`], or
+//!    [`AugmentedLagrangian`] — or automatically select P-spline/GAM smoothing
+//!    penalties via [`FitBuilder::fit_auto_smooth`].
 //! 5. **Infer**: Inspect the returned [`FitReport`] for parameter values,
-//!    equilibrated SVD and HC0–HC3 [`SandwichKind`] covariances, effective degrees
-//!    of freedom (`effective_dof`), delta-method [`DerivedValue`]s, goodness-of-fit
-//!    statistics, nested-model $F$-tests & LRT, prediction bands, bootstrap (including
-//!    Wild & BCa), 1D/2D profile-likelihood regions ([`ProfileOptions`]), and
-//!    Goodman–Weare [`EnsembleSampler`] MCMC.
+//!    equilibrated SVD and HC0–HC3 [`SandwichKind`] covariances, penalized
+//!    effective degrees of freedom (`effective_dof`), delta-method
+//!    [`DerivedValue`]s, Bonamente-corrected [`KaastraGof`], nested-model
+//!    $F$-tests & LRT, prediction bands, bootstrap (including Wild & BCa),
+//!    Venzon–Moolgavkar 1D/2D & derived-quantity profile-likelihood regions
+//!    ([`FitReport::profile_confidence_interval`],
+//!    [`FitReport::profile_derived_interval`]), Goodman–Weare [`EnsembleSampler`]
+//!    MCMC, and dynamic [`NutsSampler`] Hamiltonian Monte Carlo.
 //!
 //! ## Cargo Features
 //!
 //! | Feature | Default | Description |
 //! |---|---|---|
-//! | `parallel` | Yes | Parallelizes [`CompiledModel::fit_batch`] and [`DifferentialEvolution`] via `rayon` |
-//! | `serde` | Yes | Enables `serde::Serialize` / `serde::Deserialize` on parameters, ties, objectives, and report/confidence structs |
+//! | `parallel` | Yes | Parallelizes batch fitting, [`DifferentialEvolution`], [`MultiStart`], [`cross_validate`], [`FitReport::bootstrap`], [`EnsembleSampler`], [`NutsSampler`], and [`FitReport::profile_contour_grid`] via `rayon` |
+//! | `serde` | Yes | Enables `serde::Serialize` / `serde::Deserialize` on parameters, ties, priors, objectives, smoothing/sampler configs, and report/confidence structs |
 //!
 //! ## Example
 //! ```

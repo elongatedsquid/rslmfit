@@ -1,12 +1,12 @@
 //! Ordinary Differential Equation (`ODE`) initial-value trajectory fitting.
 //!
 //! Integrates vector fields via embedded Dormand–Prince 5(4) (`DOPRI5`) with exact forward-mode
-//! [`Dual`](crate::autodiff::Dual) sensitivities and second-order [`Jet2`](crate::autodiff::Jet2)
-//! directional derivatives.
+//! [`Dual`] sensitivities and second-order [`Jet2`] directional derivatives.
 //!
-//! Implement [`OdeSystem`] (or use [`ode_component!`] for inline closure systems) and wrap it in
-//! [`OdeComponent`] to fit kinetic rate constants, compartmental models, epidemic/population
-//! dynamics, or nonlinear oscillators with any `rslmfit` solver, objective, prior, or sampler.
+//! Implement [`OdeSystem`] (or use [`ode_component!`](crate::ode_component) for inline closure
+//! systems) and wrap it in [`OdeComponent`] to fit kinetic rate constants, compartmental models,
+//! epidemic/population dynamics, or nonlinear oscillators with any `rslmfit` solver, objective,
+//! prior, or sampler.
 //!
 //! Supports both:
 //! - Single-channel time series (`Component<f64>`, observing a selected state index $0..D$), and

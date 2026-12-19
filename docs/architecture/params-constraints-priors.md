@@ -7,20 +7,20 @@ flowchart TD
     subgraph PARAMS["Parameterization & Ties (params.rs)"]
         PID["ParamKey · ParamId · DerivedId"]
         PARAM["Parameter (initial value · bounds · vary · role)"]
-        TIE["Tie (alias · linear · NonlinearTie via ScalarTieKernel)"]
+        TIE["Tie (alias · linear · NonlinearTie via ScalarTieKernel · named & slice tie_expr!)"]
         PSET["Parameters (registry of free · fixed · tied params)"]
-        MAP["ParamMapping (topological CompiledTie order · BoundTransform · latent phi <-> physical theta · Jacobian M & log_jacobian_det)"]
+        MAP["ParamMapping (topological CompiledTie order · BoundTransform · latent phi ↔ physical theta · Jacobian M · log_jacobian_det_and_grad)"]
     end
 
     subgraph PRIORS["Priors & Regularization (prior.rs)"]
-        PR["Prior (Gaussian · SmoothnessL2 · log_normal · half_normal · student_t · laplace · uniform · Custom / prior_expr!)"]
-        PREVAL["eval_priors_cost · add_priors_cost_and_grad · add_priors_normal_equations · append_quadratic_prior_rows"]
+        PR["Prior (serializable Gaussian · HalfNormal · LogNormal · StudentT · Laplace · Uniform · SmoothnessL2 · Custom / prior_expr!)"]
+        PREVAL["Prior::validate · eval_priors_cost · add_priors_cost_and_grad · add_priors_normal_equations (IRLS) · add_priors_covariance_hessian"]
     end
 
     subgraph CONST["Constrained Optimization (constraints.rs)"]
-        CENUM["Constraint (Leq / Eq NonlinearTie · constraint_expr!)"]
-        KERN["LinearConstraintKernel · AlPenaltyKernel (implement ScalarTieKernel)"]
-        AL["AugmentedLagrangian (add_constraint · outer multiplier/penalty updates · constrained covariance)"]
+        CENUM["Constraint (Leq / Eq NonlinearTie · named & slice constraint_expr!)"]
+        KERN["LinearConstraintKernel · non-negative AlPenaltyKernel (implement ScalarTieKernel)"]
+        AL["AugmentedLagrangian (add_constraint · outer multiplier/penalty updates · active q_rank DOF & constrained covariance)"]
     end
 
     subgraph ERR["Errors & AD"]

@@ -1,26 +1,26 @@
-# Models, Multi-Output, Global Fits & ODR — Subsystem Map
+# Models, Baselines, ODEs, Multi-Output, Global Fits & ODR — Subsystem Map
 
-Covers all 11 built-in model families (`models/*`) plus the three higher-level fitting adapters (`multi_output.rs`, `global.rs`, `odr.rs`).
+Covers all 11 built-in model families (`models/*`), spectroscopic baseline estimators (`baseline.rs`), dynamical ODE components (`ode.rs`), and the three higher-level fitting adapters (`multi_output.rs`, `global.rs`, `odr.rs`).
 
 ```mermaid
 flowchart TD
-    subgraph BUILTIN["Built-In Model Families (src/models/)"]
-        M_PEAK["Peak Shapes: gaussian.rs · lorentzian.rs · voigt.rs · bortel.rs"]
-        M_SPEC["Spectroscopy: spectroscopy.rs (DoniachSunjic · Fano · PearsonVII · StudentsTPeak · Moffat · CrystalBall)"]
-        M_BKG["Baselines & Steps: polynomial.rs (Constant · Linear · Quadratic · Polynomial · Chebyshev) · step.rs"]
-        M_PHYS["Physics, Kinetics & Periodic: physics.rs · kinetics.rs (Hill · MichaelisMenten · StretchedExp · Planck · FermiDirac · BoseEinstein) · periodic.rs"]
-        M_SPL["Splines: spline.rs (B-Spline / P-Spline basis)"]
+    subgraph BUILTIN["Built-In Model Families, Baselines & ODEs"]
+        M_PEAK["Peak Shapes: gaussian.rs (Gaussian · SplitGaussian · erfc-stabilized SkewedGaussian · Gaussian2D) · lorentzian.rs · voigt.rs · bortel.rs"]
+        M_SPEC["Spectroscopy: spectroscopy.rs (DoniachSunjic · Fano · PearsonVII · StudentsTPeak · Moffat · CrystalBall · Phillips-Marlow Hypermet)"]
+        M_BKG["Baselines & Steps: polynomial.rs · step.rs · baseline.rs (Ryan-Morhac snip · Baek arpls pentadiagonal Whittaker)"]
+        M_PHYS["Physics, Kinetics & Periodic: physics.rs · kinetics.rs · periodic.rs · ode.rs (OdeComponent 1D & multi-compartment ChannelPoint)"]
+        M_SPL["Splines: spline.rs (Cox-de Boor BSpline · BoundaryMode Zero/Clamp · guess_baseline · P-Spline basis)"]
     end
 
     subgraph CORE_M["Core Composition"]
-        COMP["component.rs (Component · AnalyticKernel · DualComponent)"]
-        MODEL["expr.rs (Model) -> tape.rs (CompiledModel + EvalScratch)"]
+        COMP["component.rs (Component · AnalyticKernel · DualComponent · PCHIP FixedCurve)"]
+        MODEL["expr.rs (Model + convolve_grid + integrate_bins + warp_x) -> tape.rs (CompiledModel + EvalScratch)"]
     end
 
     subgraph ADAPT["High-Level Fitting Adapters"]
         MO["multi_output.rs: MultiOutputModel (const D) · ComplexModel (D=2) · ChannelPoint · stack_sigmas/weights · channel_residuals/r_squared"]
-        GL["global.rs: GlobalFit · GlobalDataset (shared + local params · Schur complement · local SEs · Objective/Prior/GLS) -> GlobalFitReport"]
-        ODR["odr.rs: OdrBuilder · OdrMethod (ExactOdr 2x2 cov_xy + Priors · EffectiveVariance) -> OdrReport"]
+        GL["global.rs: GlobalFit · GlobalDataset (shared + local params · local_priors · Schur complement · callbacks/history) -> GlobalFitReport"]
+        ODR["odr.rs: OdrBuilder · OdrMethod (ExactOdr 2x2 cov_xy + 2D Mahalanobis robust cov + Priors · EffectiveVariance · callbacks/history) -> OdrReport"]
     end
 
     subgraph SOLVE["Solver Infrastructure"]

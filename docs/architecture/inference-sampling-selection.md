@@ -1,41 +1,45 @@
-# Inference, Sampling & Model Selection — Subsystem Map
+# Inference, Profile Likelihood, MCMC/NUTS & Model Selection — Subsystem Map
 
-Covers `report.rs`, `confidence.rs`, `bootstrap.rs`, `mcmc.rs`, and `model_selection.rs`: everything computed from a converged `FitReport`.
+Covers `report.rs`, `confidence.rs`, `bootstrap.rs`, `mcmc.rs`, `nuts.rs`, and `model_selection.rs`: everything computed from a converged `FitReport`.
 
 ```mermaid
 flowchart TD
     subgraph REPORT["Fit Report & Diagnostics (report.rs)"]
-        REP["FitReport (compiled · phi · cov_phi · params · covariance · effective_dof · cost_history · derived · GOF · TerminationReason)"]
-        STATS["FitSummary · DerivedValue · SandwichKind (HC0-HC3) · FTestResult · LrtResult · KaastraGof · FitDiagnostics"]
-        BANDS["prediction / confidence bands (with_sigma) · sandwich_covariance_hc · f_test · likelihood_ratio_test · kaastra_gof"]
+        REP["FitReport (compiled · phi · cov_phi · params · covariance · penalized effective_dof · at_boundary · cost_history · derived · GOF)"]
+        STATS["FitSummary · DerivedValue · penalized SandwichKind (HC0-HC3) · FTestResult · LrtResult · Bonamente KaastraGof · FitDiagnostics"]
+        BANDS["prediction / confidence bands · sandwich_covariance_hc · f_test · likelihood_ratio_test · kaastra_gof & kaastra_gof_weighted"]
     end
 
     subgraph CONF["Profile Likelihood & Contours (confidence.rs)"]
-        PI["profile_confidence_interval (ProfileOptions -> ProfileInterval)"]
+        PI["profile_confidence_interval (Venzon-Moolgavkar tangent predictor + sqrt-dS secant -> ProfileInterval)"]
+        PDI["profile_derived_interval (Chen-Jennrich scale-normalized AugmentedLagrangian equality profiling over Tie)"]
         C2D["covariance_contour (ConfidenceContour2D ellipse) · profile_contour_grid (ProfileContourGrid2D · rayon)"]
     end
 
     subgraph BOOT["Bootstrap Resampling (bootstrap.rs)"]
-        BM["BootstrapMethod (Pairs · Residual · Wild · ParametricNormal · ParametricPoisson)"]
+        BM["BootstrapMethod (Pairs · Residual · Wild · ParametricNormal · Cash & joint WStat ParametricPoisson)"]
         BR["FitReport::bootstrap (BootstrapConfig -> BootstrapResult · percentile + BCa intervals · rayon parallel)"]
     end
 
-    subgraph MCMC_SUB["Bayesian MCMC Sampling (mcmc.rs)"]
-        ES["EnsembleSampler (McmcConfig · marginalize_sigma · Goodman-Weare stretch moves · rayon parallel)"]
+    subgraph MCMC_SUB["Bayesian MCMC & NUTS HMC Sampling (mcmc.rs · nuts.rs)"]
+        ES["EnsembleSampler (McmcConfig · sample_report · marginalize_sigma · Goodman-Weare stretch moves · rayon)"]
+        NUTS["NutsSampler (NutsConfig · Hoffman-Gelman dual averaging · Betancourt multinomial trajectory · dense cov_phi mass Cholesky -> NutsDiagnostics)"]
         CH["McmcChain (eval_derived · split R-hat / ESS) · McmcParamSummary"]
     end
 
     subgraph MSEL["Model Selection & Cross-Validation (model_selection.rs)"]
         CMP["compare_models (AIC / AICc / BIC weights -> ModelComparison)"]
-        CV["cross_validate (CvConfig · CvStrategy KFold / LeaveOneOut -> CvReport · subset_weights · rayon)"]
+        CV["cross_validate (CvConfig · KFold / LeaveOneOut -> CvReport with mean_deviance & converged check · rayon)"]
     end
 
     REP --> STATS
     REP --> BANDS
 
     REP --> PI
+    REP --> PDI
     REP --> C2D
-    PI -->|"fix target + refit nuisance via FitBuilder (LM / PoissonFisher)"| FBLD["solver.rs (FitBuilder)"]
+    PI -->|"fix target + refit nuisance via FitBuilder"| FBLD["solver.rs (FitBuilder)"]
+    PDI -->|"AL equality-constrained refits"| FBLD
     C2D -->|"grid refits"| FBLD
 
     REP --> BR
@@ -44,7 +48,9 @@ flowchart TD
     MSEL -->|"subset_weights"| BR
 
     REP --> ES --> CH
+    REP --> NUTS --> CH
     ES -->|"log-posterior"| COM["solvers/common.rs + prior.rs + ParamMapping"]
+    NUTS -->|"log-posterior & exact grad"| COM
 
     REP --> CMP
     CV -->|"compile once + fold solves"| SLV
