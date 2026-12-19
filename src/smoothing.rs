@@ -1,0 +1,767 @@
+//! Automatic smoothing-parameter ($\lambda$) selection for penalized P-splines and
+//! semiparametric additive models (`BSpline + Peak`, multi-spline GAMs, etc.):
+//! - [`SmoothCriterion::RemlFellnerSchall`]: Wood & Fasiolo (2017) Generalized Fellner–Schall
+//!   Restricted Maximum Likelihood (`REML`) fixed-point iteration supporting single or multiple
+//!   simultaneous [`Prior::SmoothnessL2`] penalties across Gaussian OLS/WLS/GLS, robust M-estimation,
+//!   and generalized count/binomial likelihoods (`PoissonCash`, `PoissonWStat`, `NegativeBinomial`, `Binomial`).
+//! - [`SmoothCriterion::Gcv`]: Generalized Cross-Validation (Craven & Wahba 1979; Eilers & Marx 1996)
+//!   optimized via bracketed Brent golden-section + parabolic interpolation in $\ln \lambda$.
+//! - [`SmoothCriterion::Aicc`]: Hurvich–Simonoff–Tsai small-sample corrected AIC for nonparametric
+//!   smoothers (Hurvich, Simonoff & Tsai 1998) using continuous effective degrees of freedom (`EDF`).
+
+use nalgebra::DMatrix;
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
+use crate::error::{FitError, Result};
+use crate::objective::{Objective, ResolvedWeights};
+use crate::params::Parameters;
+use crate::prior::{Prior, count_effective_prior_terms};
+use crate::report::FitReport;
+use crate::solver::{FitBuilder, FitProblem, Solver};
+use crate::solvers::{PoissonFisher, TrustRegionLm};
+use crate::tape::EvalScratch;
+
+/// Criterion optimized by [`FitBuilder::fit_auto_smooth`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum SmoothCriterion {
+    /// Generalized Fellner–Schall Restricted Maximum Likelihood (`REML`) fixed-point update.
+    ///
+    /// Simultaneous multi-penalty $O(1)$-evals-per-step update resistant to GCV undersmoothing
+    /// at finite sample sizes.
+    ///
+    /// # References
+    /// - Wood, S. N., & Fasiolo, M. (2017), *"A generalized Fellner-Schall method for smoothing
+    ///   parameter optimization with application to Tweedie location, scale and shape models"*,
+    ///   *Biometrics* 73(4), 1071–1081 (<https://doi.org/10.1111/biom.12666>).
+    #[default]
+    RemlFellnerSchall,
+    /// Generalized Cross-Validation:
+    /// $\operatorname{GCV}(\boldsymbol{\lambda}) = \frac{N \cdot D(\hat{\theta})}{(N - \operatorname{EDF})^2}$.
+    ///
+    /// # References
+    /// - Eilers, P. H. C., & Marx, B. D. (1996), *"Flexible smoothing with B-splines and penalties"*,
+    ///   *Stat. Sci.* 11(2), 89–121 (<https://doi.org/10.1214/ss/1038425655>).
+    Gcv,
+    /// Hurvich–Simonoff–Tsai corrected Akaike Information Criterion (`AICc`) using continuous
+    /// effective degrees of freedom `EDF`.
+    ///
+    /// # References
+    /// - Hurvich, C. M., Simonoff, J. S., & Tsai, C.-L. (1998), *"Smoothing parameter selection in
+    ///   nonparametric regression using an improved Akaike information criterion"*,
+    ///   *J. R. Stat. Soc. Ser. B* 60(2), 271–293 (<https://doi.org/10.1111/1467-9868.00125>).
+    Aicc,
+}
+
+/// Configuration for automatic smoothing-parameter selection via [`FitBuilder::fit_auto_smooth`].
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct AutoSmoothConfig {
+    /// Selection criterion (default: [`SmoothCriterion::RemlFellnerSchall`]).
+    pub criterion: SmoothCriterion,
+    /// Minimum allowed penalty weight $\lambda_{\min} > 0$ (default: `1e-8`).
+    pub min_lambda: f64,
+    /// Maximum allowed penalty weight $\lambda_{\max} > \lambda_{\min}$ (default: `1e11`).
+    pub max_lambda: f64,
+    /// Maximum number of outer smoothing updates or Brent evaluations (default: `40`).
+    pub max_outer_iter: usize,
+    /// Convergence tolerance on $|\Delta \ln \lambda_k|$ (default: `1e-3`, i.e., `~0.1%` in $\lambda$).
+    pub tol_log_lambda: f64,
+}
+
+impl Default for AutoSmoothConfig {
+    fn default() -> Self {
+        Self {
+            criterion: SmoothCriterion::RemlFellnerSchall,
+            min_lambda: 1e-8,
+            max_lambda: 1e11,
+            max_outer_iter: 40,
+            tol_log_lambda: 1e-3,
+        }
+    }
+}
+
+impl AutoSmoothConfig {
+    /// Select the smoothing criterion (`RemlFellnerSchall`, `Gcv`, or `Aicc`).
+    #[must_use]
+    pub const fn with_criterion(mut self, criterion: SmoothCriterion) -> Self {
+        self.criterion = criterion;
+        self
+    }
+
+    /// Set the admissible $[\lambda_{\min}, \lambda_{\max}]$ search bounds.
+    #[must_use]
+    pub const fn with_lambda_bounds(mut self, min_lambda: f64, max_lambda: f64) -> Self {
+        self.min_lambda = min_lambda;
+        self.max_lambda = max_lambda;
+        self
+    }
+
+    /// Set the maximum outer iteration / evaluation budget.
+    #[must_use]
+    pub const fn with_max_outer_iter(mut self, max_outer_iter: usize) -> Self {
+        self.max_outer_iter = max_outer_iter;
+        self
+    }
+
+    /// Set the log-smoothing convergence tolerance $|\Delta \ln \lambda|$.
+    #[must_use]
+    pub const fn with_tol_log_lambda(mut self, tol_log_lambda: f64) -> Self {
+        self.tol_log_lambda = tol_log_lambda;
+        self
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !self.min_lambda.is_finite()
+            || !self.max_lambda.is_finite()
+            || self.min_lambda <= 0.0
+            || self.max_lambda <= self.min_lambda
+        {
+            return Err(FitError::InvalidConfig(
+                "AutoSmoothConfig requires finite 0 < min_lambda < max_lambda",
+            ));
+        }
+        if self.max_outer_iter == 0 {
+            return Err(FitError::InvalidConfig(
+                "AutoSmoothConfig requires max_outer_iter >= 1",
+            ));
+        }
+        if !self.tol_log_lambda.is_finite() || self.tol_log_lambda <= 0.0 {
+            return Err(FitError::InvalidConfig(
+                "AutoSmoothConfig requires finite tol_log_lambda > 0",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Outcome of automatic smoothing-parameter optimization via [`FitBuilder::fit_auto_smooth`].
+#[derive(Debug, Clone)]
+pub struct AutoSmoothReport<X: Copy + Send + Sync + 'static = f64> {
+    /// Final converged [`FitReport`] evaluated at the optimal smoothing weights `lambdas`.
+    pub report: FitReport<X>,
+    /// Selected smoothing parameter $\hat{\lambda}_k > 0$ for each attached [`Prior::SmoothnessL2`]
+    /// in order of attachment.
+    pub lambdas: Vec<f64>,
+    /// Optimal value of the selected [`SmoothCriterion`] (`-2 ln L_REML`, `GCV`, or `AICc`).
+    pub criterion_value: f64,
+    /// Number of outer smoothing-parameter evaluations / fixed-point iterations performed.
+    pub outer_iters: usize,
+}
+
+/// Metadata for a single `Prior::SmoothnessL2` term inside `priors`.
+struct SmoothTermSpec {
+    prior_idx: usize,
+    param_indices: Vec<usize>,
+    order: usize,
+}
+
+impl SmoothTermSpec {
+    /// Build unscaled difference Jacobian $B_k = D_k M \in \mathbb{R}^{r_k \times p}$ in latent
+    /// free-parameter space and evaluate $\|D_k \hat{\theta}\|_2^2$.
+    fn assemble_latent_diff(
+        &self,
+        theta: &[f64],
+        m_jac: &[f64],
+        n_total: usize,
+        p: usize,
+    ) -> (DMatrix<f64>, f64, f64) {
+        let n_rows = self.param_indices.len().saturating_sub(self.order);
+        let mut b_mat = DMatrix::<f64>::zeros(n_rows, p);
+        let mut quad = 0.0_f64;
+
+        match self.order {
+            1 => {
+                for (r, w) in self.param_indices.windows(2).enumerate() {
+                    let d = theta[w[1]] - theta[w[0]];
+                    quad = d.mul_add(d, quad);
+                    for c in 0..p {
+                        let off = c * n_total;
+                        b_mat[(r, c)] = m_jac[off + w[1]] - m_jac[off + w[0]];
+                    }
+                }
+            }
+            _ => {
+                for (r, w) in self.param_indices.windows(3).enumerate() {
+                    let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                    quad = d.mul_add(d, quad);
+                    for c in 0..p {
+                        let off = c * n_total;
+                        b_mat[(r, c)] = (-2.0_f64).mul_add(
+                            m_jac[off + w[1]],
+                            m_jac[off + w[2]] + m_jac[off + w[0]],
+                        );
+                    }
+                }
+            }
+        }
+
+        let svd = b_mat.clone().svd(false, false);
+        let s_max = svd
+            .singular_values
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
+        let tol = s_max * 1e-11;
+        let rank = svd.singular_values.iter().filter(|&&s| s > tol).count() as f64;
+        (b_mat, quad, rank)
+    }
+}
+
+/// Evaluate the Laplace-approximated `-2 ln L_REML` marginal deviance and compute the
+/// Wood & Fasiolo (2017) Fellner–Schall updated `lambdas`.
+fn fellner_schall_step<X: Copy + Send + Sync + 'static>(
+    report: &FitReport<X>,
+    terms: &[SmoothTermSpec],
+    cur_lambdas: &[f64],
+    config: &AutoSmoothConfig,
+) -> (f64, Vec<f64>) {
+    let p = report.compiled.n_free();
+    let n_total = report.compiled.n_total_params();
+    let mut theta = vec![0.0_f64; n_total];
+    let mut m_jac = vec![0.0_f64; n_total * p];
+    let mut tie_dual = vec![crate::autodiff::Dual::constant(0.0); report.compiled.mapping.max_tie_arity.max(1)];
+    report.compiled.mapping.decode_values_and_jacobian(
+        &report.phi,
+        &mut theta,
+        &mut m_jac,
+        &mut tie_dual,
+    );
+
+    // Recover unscaled inverse penalized Hessian H_unscaled^{-1} = cov_phi / var_scale.
+    let v_scale = report.var_scale.max(1e-30);
+    let h_inv = if (v_scale - 1.0).abs() > 1e-15 {
+        &report.cov_phi / v_scale
+    } else {
+        report.cov_phi.clone()
+    };
+
+    let mut total_rank = 0.0_f64;
+    let mut smooth_quad_cost = 0.0_f64;
+    let mut rank_log_lam = 0.0_f64;
+    let mut term_stats = Vec::with_capacity(terms.len());
+
+    for (k, term) in terms.iter().enumerate() {
+        let lam_k = cur_lambdas[k];
+        let (b_mat, quad_k, rank_k) = term.assemble_latent_diff(&theta, &m_jac, n_total, p);
+        // tr(H_unscaled^{-1} S_k) = tr(B_k H_unscaled^{-1} B_k^T)
+        let bh = &b_mat * &h_inv;
+        let mut tr_k = 0.0_f64;
+        for r in 0..b_mat.nrows() {
+            for c in 0..p {
+                tr_k = bh[(r, c)].mul_add(b_mat[(r, c)], tr_k);
+            }
+        }
+        tr_k = tr_k.max(0.0);
+        total_rank += rank_k;
+        smooth_quad_cost = lam_k.mul_add(quad_k, smooth_quad_cost);
+        rank_log_lam = rank_k.mul_add(lam_k.ln(), rank_log_lam);
+        term_stats.push((quad_k, rank_k, tr_k));
+    }
+
+    // Profiled REML dispersion sigma^2 (Wood & Fasiolo 2017 Eq. 5):
+    // - For unknown-variance linear LeastSquares: (RSS + sum_k lambda_k ||D_k theta||^2) / (N - p_0),
+    //   which is strictly positive even when p >= N and equals RSS / (N - EDF) at the REML fixed point!
+    // - For robust M-estimation: MAD-based report.var_scale.
+    // - For known-variance WLS/GLS and count/binomial likelihoods: 1.0.
+    let p0 = ((p as f64) - total_rank).max(0.0);
+    let n_minus_p0 = ((report.n_active as f64) - p0).max(1.0);
+    let sigma2 = if report.objective == Objective::LeastSquares && report.scale_covar {
+        if report.loss.is_linear() {
+            ((report.chisq + smooth_quad_cost) / n_minus_p0).max(1e-30)
+        } else {
+            v_scale
+        }
+    } else {
+        1.0
+    };
+
+    // Compute ln |H_unscaled| = -sum_{ev > tol} ln(ev(H_unscaled^{-1}))
+    let eig = h_inv.symmetric_eigen();
+    let ev_max = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+    let ev_tol = ev_max * 1e-13;
+    let mut log_det_h = 0.0_f64;
+    for &ev in &eig.eigenvalues {
+        if ev > ev_tol {
+            log_det_h -= ev.ln();
+        }
+    }
+
+    let reml_val = if report.objective == Objective::LeastSquares && report.scale_covar {
+        let joint_stat = (report.objective_cost / n_minus_p0).max(1e-300);
+        n_minus_p0.mul_add(joint_stat.ln(), log_det_h - rank_log_lam)
+    } else {
+        report.objective_cost + log_det_h - rank_log_lam
+    };
+
+    let mut next_lambdas = Vec::with_capacity(terms.len());
+    for (k, &(quad_k, rank_k, tr_k)) in term_stats.iter().enumerate() {
+        let lam_k = cur_lambdas[k];
+        if rank_k <= 0.0 {
+            next_lambdas.push(lam_k);
+            continue;
+        }
+        // Wood & Fasiolo (2017) Eq. 4:
+        // lambda_new = (rank(S_k) - lambda * tr(H_unscaled^{-1} S_k)) / (||D_k theta||^2 / sigma^2)
+        //            = lambda * (rank(S_k) - lambda * tr(H_unscaled^{-1} S_k)) / (lambda * ||D_k theta||^2 / sigma^2)
+        let num = lam_k.mul_add(-tr_k, rank_k).clamp(1e-8 * rank_k, rank_k);
+        let denom = (lam_k * quad_k / sigma2).max(1e-30);
+        let ratio = (num / denom).clamp(1e-3, 1e3);
+        let updated = (lam_k * ratio).clamp(config.min_lambda, config.max_lambda);
+        next_lambdas.push(updated);
+    }
+
+    (reml_val, next_lambdas)
+}
+
+fn eval_criterion_from_report<X: Copy + Send + Sync + 'static>(
+    report: &FitReport<X>,
+    criterion: SmoothCriterion,
+) -> f64 {
+    match criterion {
+        SmoothCriterion::Gcv => {
+            let n = report.n_active as f64;
+            let denom = n - report.effective_dof;
+            if denom <= 1e-6 {
+                f64::INFINITY
+            } else {
+                (n * report.chisq) / (denom * denom)
+            }
+        }
+        SmoothCriterion::Aicc => report.aicc.unwrap_or(f64::INFINITY),
+        SmoothCriterion::RemlFellnerSchall => report.aic,
+    }
+}
+
+/// Brent's derivative-free 1D minimization on `[ax, bx]` with interior starting point `cx_init`.
+fn brent_minimize_1d<F>(
+    ax: f64,
+    bx: f64,
+    cx_init: f64,
+    tol: f64,
+    max_iter: usize,
+    mut f: F,
+) -> (f64, f64, usize)
+where
+    F: FnMut(f64) -> f64,
+{
+    const CGOLD: f64 = 0.381_966_011_250_105_1; // (3 - sqrt(5)) / 2
+    let mut a = ax.min(bx);
+    let mut b = ax.max(bx);
+    let mut x = cx_init.clamp(a, b);
+    let mut w = x;
+    let mut v = x;
+    let mut fx = f(x);
+    let mut fw = fx;
+    let mut fv = fx;
+    let mut d = 0.0_f64;
+    let mut e = 0.0_f64;
+    let mut evals = 1_usize;
+
+    for _ in 0..max_iter {
+        let xm = 0.5 * (a + b);
+        let tol1 = tol.mul_add(x.abs(), 1e-10);
+        let tol2 = 2.0 * tol1;
+        if (x - xm).abs() <= 0.5f64.mul_add(-(b - a), tol2) {
+            break;
+        }
+        let mut use_golden = true;
+        if e.abs() > tol1 {
+            let r = (x - w) * (fx - fv);
+            let mut q = (x - v) * (fx - fw);
+            let mut p = (x - v).mul_add(q, -(x - w) * r);
+            q = 2.0 * (q - r);
+            if q > 0.0 {
+                p = -p;
+            }
+            q = q.abs();
+            let etemp = e;
+            e = d;
+            if p.abs() < (0.5 * q * etemp).abs() && p > q * (a - x) && p < q * (b - x) {
+                d = p / q;
+                let u = x + d;
+                if (u - a) < tol2 || (b - u) < tol2 {
+                    d = if xm >= x { tol1 } else { -tol1 };
+                }
+                use_golden = false;
+            }
+        }
+        if use_golden {
+            e = if x >= xm { a - x } else { b - x };
+            d = CGOLD * e;
+        }
+        let u = if d.abs() >= tol1 {
+            x + d
+        } else if d > 0.0 {
+            x + tol1
+        } else {
+            x - tol1
+        };
+        let fu = f(u);
+        evals += 1;
+        if fu <= fx {
+            if u >= x {
+                a = x;
+            } else {
+                b = x;
+            }
+            v = w;
+            fv = fw;
+            w = x;
+            fw = fx;
+            x = u;
+            fx = fu;
+        } else {
+            if u < x {
+                a = u;
+            } else {
+                b = u;
+            }
+            if fu <= fw || (w - x).abs() <= f64::EPSILON {
+                v = w;
+                fv = fw;
+                w = u;
+                fw = fu;
+            } else if fu <= fv || (v - x).abs() <= f64::EPSILON || (v - w).abs() <= f64::EPSILON {
+                v = u;
+                fv = fu;
+            }
+        }
+    }
+    (x, fx, evals)
+}
+
+pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
+    builder: FitBuilder<'_, X>,
+    config: &AutoSmoothConfig,
+) -> Result<AutoSmoothReport<X>> {
+    config.validate()?;
+    if builder.x.len() != builder.y.len() {
+        return Err(FitError::LengthMismatch {
+            field: "y",
+            expected: builder.x.len(),
+            got: builder.y.len(),
+        });
+    }
+    if builder.y.iter().any(|v| !v.is_finite()) {
+        return Err(FitError::NonFiniteInput("y"));
+    }
+    builder.loss.validate()?;
+    if !builder.loss.is_linear() && builder.objective != Objective::LeastSquares {
+        return Err(FitError::InvalidConfig(
+            "non-linear robust Loss is only supported with Objective::LeastSquares",
+        ));
+    }
+    builder.objective.validate(builder.y.len())?;
+
+    let base_compiled = builder.model.compile(builder.params)?;
+    let mut priors = builder.priors;
+    for prior in &priors {
+        prior.validate(base_compiled.mapping())?;
+    }
+
+    let mut terms = Vec::new();
+    let mut lambdas = Vec::new();
+    for (idx, prior) in priors.iter_mut().enumerate() {
+        if let Prior::SmoothnessL2 {
+            params,
+            order,
+            lambda,
+        } = prior
+        {
+            let param_indices = params
+                .iter()
+                .map(|n| {
+                    base_compiled
+                        .mapping()
+                        .index_of(n)
+                        .ok_or_else(|| FitError::UnknownParameter(n.clone()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let init_lam = if *lambda > 0.0 {
+                lambda.clamp(config.min_lambda, config.max_lambda)
+            } else {
+                (config.min_lambda * config.max_lambda).sqrt()
+            };
+            *lambda = init_lam;
+            terms.push(SmoothTermSpec {
+                prior_idx: idx,
+                param_indices,
+                order: *order,
+            });
+            lambdas.push(init_lam);
+        }
+    }
+    if terms.is_empty() {
+        return Err(FitError::InvalidConfig(
+            "fit_auto_smooth requires at least one Prior::SmoothnessL2 attached to FitBuilder",
+        ));
+    }
+
+    let n_free = base_compiled.n_free();
+    if n_free == 0 {
+        return Err(FitError::NoFreeParameters);
+    }
+
+    let resolved_w = builder.weights.resolve_whitening(builder.y)?;
+    let n_active = match &resolved_w {
+        ResolvedWeights::Diag(sw) => sw.iter().filter(|&&s| s > 0.0).count(),
+        _ => builder.y.len(),
+    };
+    let n_prior_terms = count_effective_prior_terms(&priors);
+    if n_active + n_prior_terms < n_free {
+        return Err(FitError::NotEnoughData {
+            data_points: n_active,
+            free_params: n_free,
+        });
+    }
+    let (sqrt_weights, cov_cholesky) = match &resolved_w {
+        ResolvedWeights::Unweighted => (None, None),
+        ResolvedWeights::Diag(sw) => (Some(sw.as_slice()), None),
+        ResolvedWeights::Cholesky(l) => (None, Some(l)),
+    };
+    let scale_covar = builder.scale_covar.unwrap_or_else(|| {
+        builder.objective == Objective::LeastSquares && builder.weights.default_scale_covar()
+    });
+    let solver: Box<dyn Solver<X>> =
+        builder.solver.unwrap_or_else(|| match builder.objective {
+            Objective::PoissonCash | Objective::PoissonWStat { .. } => {
+                Box::new(PoissonFisher::default())
+            }
+            _ => Box::new(TrustRegionLm::default()),
+        });
+
+    let solve_at = |trial_lambdas: &[f64],
+                    warm_params: &Parameters,
+                    work_priors: &mut [Prior]|
+     -> Result<FitReport<X>> {
+        for (term, &lam) in terms.iter().zip(trial_lambdas.iter()) {
+            if let Prior::SmoothnessL2 { lambda, .. } = &mut work_priors[term.prior_idx] {
+                *lambda = lam;
+            }
+        }
+        let compiled = builder.model.compile(warm_params)?;
+        let problem = FitProblem {
+            x: builder.x,
+            y: builder.y,
+            sqrt_weights,
+            cov_cholesky,
+            loss: builder.loss,
+            objective: builder.objective.clone(),
+            priors: work_priors,
+            scale_covar,
+            callback: builder.callback.clone(),
+            record_history: builder.record_history,
+        };
+        let mut scratch = EvalScratch::new(&compiled, builder.x.len());
+        solver.solve(&compiled, &problem, &mut scratch)
+    };
+
+    match config.criterion {
+        SmoothCriterion::RemlFellnerSchall => {
+            let mut warm = builder.params.clone();
+            let mut cur_report = solve_at(&lambdas, &warm, &mut priors)?;
+            warm = cur_report.params.clone();
+            let (mut cur_reml, mut proposed) =
+                fellner_schall_step(&cur_report, &terms, &lambdas, config);
+            let mut outer_iters = 1_usize;
+
+            // When p is close to or exceeds N and initial lambdas are tiny, EDF -> N places
+            // the joint (lambda, sigma^2) EM map on its T'(0) = 1 interpolation boundary plateau.
+            // Probe geometric upward steps (accepting strictly only when -2 ln L_REML improves!)
+            // to enter the interior contraction basin without harming genuinely noiseless fits.
+            if cur_report.effective_dof > 0.9 * (cur_report.n_active as f64) {
+                for mult in [1e2_f64, 1e4, 1e6] {
+                    if outer_iters >= config.max_outer_iter {
+                        break;
+                    }
+                    let probe_lams: Vec<f64> = lambdas
+                        .iter()
+                        .map(|&l| (l * mult).clamp(config.min_lambda, config.max_lambda))
+                        .collect();
+                    if let Ok(rep) = solve_at(&probe_lams, &warm, &mut priors) {
+                        outer_iters += 1;
+                        let (probe_reml, probe_next) =
+                            fellner_schall_step(&rep, &terms, &probe_lams, config);
+                        if probe_reml < cur_reml {
+                            lambdas = probe_lams;
+                            warm = rep.params.clone();
+                            let edf_now = rep.effective_dof;
+                            let n_now = rep.n_active as f64;
+                            cur_report = rep;
+                            cur_reml = probe_reml;
+                            proposed = probe_next;
+                            if edf_now <= 0.85 * n_now {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for _ in 1..config.max_outer_iter {
+                let max_dlog = lambdas
+                    .iter()
+                    .zip(proposed.iter())
+                    .map(|(&a, &b)| (b.ln() - a.ln()).abs())
+                    .fold(0.0_f64, f64::max);
+                if max_dlog <= config.tol_log_lambda {
+                    break;
+                }
+
+                // Backtrack in log-lambda space if a strongly nonlinear model increases REML NLL.
+                let mut step_scale = 1.0_f64;
+                let mut accepted = None;
+                for _bt in 0..4 {
+                    let cand_lams: Vec<f64> = lambdas
+                        .iter()
+                        .zip(proposed.iter())
+                        .map(|(&old, &new_l)| {
+                            let u = step_scale.mul_add(new_l.ln() - old.ln(), old.ln());
+                            u.exp().clamp(config.min_lambda, config.max_lambda)
+                        })
+                        .collect();
+                    if let Ok(rep) = solve_at(&cand_lams, &warm, &mut priors) {
+                        outer_iters += 1;
+                        let (cand_reml, cand_next) =
+                            fellner_schall_step(&rep, &terms, &cand_lams, config);
+                        if cand_reml <= 1e-6f64.mul_add(cur_reml.abs().max(1.0), cur_reml)
+                            || _bt == 3
+                        {
+                            accepted = Some((cand_lams, rep, cand_reml, cand_next));
+                            break;
+                        }
+                    }
+                    step_scale *= 0.5;
+                }
+
+                let Some((new_lams, new_rep, new_reml, next_prop)) = accepted else {
+                    break;
+                };
+                let step_dlog = lambdas
+                    .iter()
+                    .zip(new_lams.iter())
+                    .map(|(&a, &b)| (b.ln() - a.ln()).abs())
+                    .fold(0.0_f64, f64::max);
+                lambdas = new_lams;
+                warm = new_rep.params.clone();
+                cur_report = new_rep;
+                cur_reml = new_reml;
+                proposed = next_prop;
+
+                if step_dlog <= config.tol_log_lambda || outer_iters >= config.max_outer_iter {
+                    break;
+                }
+            }
+
+            Ok(AutoSmoothReport {
+                report: cur_report,
+                lambdas,
+                criterion_value: cur_reml,
+                outer_iters,
+            })
+        }
+        SmoothCriterion::Gcv | SmoothCriterion::Aicc => {
+            let ln_min = config.min_lambda.ln();
+            let ln_max = config.max_lambda.ln();
+            let mut outer_iters = 0_usize;
+            let mut warm = builder.params.clone();
+
+            // For multi-penalty models (K > 1), run 3 fast Fellner-Schall steps first to obtain
+            // a well-scaled starting point before coordinate-wise Brent refinement.
+            if terms.len() > 1
+                && let Ok(mut rep) = solve_at(&lambdas, &warm, &mut priors)
+            {
+                outer_iters += 1;
+                warm = rep.params.clone();
+                for _ in 0..2 {
+                    let (_, next_l) = fellner_schall_step(&rep, &terms, &lambdas, config);
+                    if let Ok(r2) = solve_at(&next_l, &warm, &mut priors) {
+                        outer_iters += 1;
+                        lambdas = next_l;
+                        warm = r2.params.clone();
+                        rep = r2;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            let n_cycles = if terms.len() == 1 { 1 } else { 2 };
+            for _cycle in 0..n_cycles {
+                for k in 0..terms.len() {
+                    // Coarse 9-point log-grid scan to bracket the global valley reliably
+                    // (avoiding boundary traps at EDF -> N where GCV/AICc diverge).
+                    let n_grid = 9_usize;
+                    let mut grid_u = Vec::with_capacity(n_grid);
+                    let mut best_idx = 0_usize;
+                    let mut best_v = f64::INFINITY;
+                    let mut trial = lambdas.clone();
+
+                    for g in 0..n_grid {
+                        let frac = (g as f64) / ((n_grid - 1) as f64);
+                        let u = frac.mul_add(ln_max - ln_min, ln_min);
+                        trial[k] = u.exp();
+                        if let Ok(rep) = solve_at(&trial, &warm, &mut priors) {
+                            outer_iters += 1;
+                            let cv = eval_criterion_from_report(&rep, config.criterion);
+                            if cv < best_v {
+                                best_v = cv;
+                                best_idx = g;
+                                warm = rep.params;
+                            }
+                        }
+                        grid_u.push(u);
+                    }
+
+                    let lo_u = if best_idx > 0 {
+                        grid_u[best_idx - 1]
+                    } else {
+                        ln_min
+                    };
+                    let hi_u = if best_idx + 1 < n_grid {
+                        grid_u[best_idx + 1]
+                    } else {
+                        ln_max
+                    };
+                    let mid_u = grid_u[best_idx];
+                    let rem_budget = config
+                        .max_outer_iter
+                        .saturating_sub(outer_iters)
+                        .clamp(6, 25);
+
+                    let mut trial_brent = lambdas.clone();
+                    let warm_ref = warm.clone();
+                    let (opt_u, _, b_evals) = brent_minimize_1d(
+                        lo_u,
+                        hi_u,
+                        mid_u,
+                        config.tol_log_lambda,
+                        rem_budget,
+                        |u| {
+                            trial_brent[k] = u.exp().clamp(config.min_lambda, config.max_lambda);
+                            solve_at(&trial_brent, &warm_ref, &mut priors).map_or(
+                                f64::INFINITY,
+                                |rep| eval_criterion_from_report(&rep, config.criterion),
+                            )
+                        },
+                    );
+                    outer_iters += b_evals;
+                    lambdas[k] = opt_u.exp().clamp(config.min_lambda, config.max_lambda);
+                }
+            }
+
+            let final_report = solve_at(&lambdas, &warm, &mut priors)?;
+            outer_iters += 1;
+            let criterion_value = eval_criterion_from_report(&final_report, config.criterion);
+            Ok(AutoSmoothReport {
+                report: final_report,
+                lambdas,
+                criterion_value,
+                outer_iters,
+            })
+        }
+    }
+}

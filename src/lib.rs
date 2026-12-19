@@ -102,6 +102,7 @@ pub mod odr;
 pub mod params;
 pub mod prior;
 pub mod report;
+pub mod smoothing;
 pub mod solver;
 pub mod solvers;
 pub mod special;
@@ -134,6 +135,7 @@ pub use report::{
     DerivedValue, FTestResult, FitDiagnostics, FitReport, FitSummary, KaastraGof, LrtResult,
     SandwichKind, TerminationReason,
 };
+pub use smoothing::{AutoSmoothConfig, AutoSmoothReport, SmoothCriterion};
 pub use solver::{
     CallbackAction, FitBuilder, FitProblem, IterationCallback, IterationInfo, Solver,
 };

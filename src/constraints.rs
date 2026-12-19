@@ -595,7 +595,9 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
                     && old_resid_dof > 1e-6
                     && new_resid_dof > 1e-6
                 {
-                    cov_con *= old_resid_dof / new_resid_dof;
+                    let ratio = old_resid_dof / new_resid_dof;
+                    cov_con *= ratio;
+                    final_rep.var_scale *= ratio;
                 }
                 final_rep.dof = new_dof;
                 final_rep.effective_dof = new_eff_dof;

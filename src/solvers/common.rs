@@ -1643,12 +1643,14 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
     // For non-LeastSquares likelihood objectives, inverse Fisher information is already properly scaled.
     // Under MAP/smoothness priors, use continuous `eff_resid_dof = N - EDF` for all p (avoiding
     // any discontinuity between p = N - 1 and p >= N).
+    let mut var_scale = 1.0_f64;
     if problem.objective == Objective::LeastSquares && problem.scale_covar && has_resid_dof {
         let s2 = if problem.loss.is_linear() {
             primary_stat / eff_resid_dof
         } else {
             robust_variance_scale(vals, problem.y, problem.sqrt_weights, data_cost, eff_resid_dof)
         };
+        var_scale = s2;
         cov_phi *= s2;
     }
 
@@ -1801,6 +1803,7 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
         phi,
         cov_phi,
         scale_covar: problem.scale_covar,
+        var_scale,
         is_unweighted: problem.sqrt_weights.is_none() && problem.cov_cholesky.is_none(),
         loss: problem.loss,
         priors: problem.priors.to_vec(),

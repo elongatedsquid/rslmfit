@@ -225,6 +225,7 @@ where
     pub(crate) phi: Vec<f64>,
     pub(crate) cov_phi: DMatrix<f64>,
     pub(crate) scale_covar: bool,
+    pub(crate) var_scale: f64,
     pub(crate) is_unweighted: bool,
     pub(crate) loss: Loss,
     pub(crate) priors: Vec<Prior>,

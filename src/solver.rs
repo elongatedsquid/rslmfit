@@ -99,18 +99,18 @@ pub trait Solver<X: Copy + Send + Sync + 'static>: std::fmt::Debug + Send + Sync
 
 /// Fluent builder returned by [`Model::fit`].
 pub struct FitBuilder<'a, X: Copy + Send + Sync + 'static = f64> {
-    model: Model<X>,
-    params: &'a Parameters,
-    x: &'a [X],
-    y: &'a [f64],
-    weights: Weights,
-    loss: Loss,
-    objective: Objective,
-    priors: Vec<Prior>,
-    scale_covar: Option<bool>,
-    solver: Option<Box<dyn Solver<X>>>,
-    callback: Option<IterationCallback>,
-    record_history: bool,
+    pub(crate) model: Model<X>,
+    pub(crate) params: &'a Parameters,
+    pub(crate) x: &'a [X],
+    pub(crate) y: &'a [f64],
+    pub(crate) weights: Weights,
+    pub(crate) loss: Loss,
+    pub(crate) objective: Objective,
+    pub(crate) priors: Vec<Prior>,
+    pub(crate) scale_covar: Option<bool>,
+    pub(crate) solver: Option<Box<dyn Solver<X>>>,
+    pub(crate) callback: Option<IterationCallback>,
+    pub(crate) record_history: bool,
 }
 
 impl<X: Copy + Send + Sync + 'static + fmt::Debug> fmt::Debug for FitBuilder<'_, X> {
@@ -290,5 +290,18 @@ impl<'a, X: Copy + Send + Sync + 'static> FitBuilder<'a, X> {
             _ => Box::new(TrustRegionLm::default()),
         });
         solver.solve(&compiled, &problem, &mut scratch)
+    }
+
+    /// Automatically optimize all attached [`Prior::SmoothnessL2`] penalty weights $\lambda_k > 0$
+    /// using Generalized Fellner–Schall Restricted Maximum Likelihood (`REML`, Wood & Fasiolo 2017),
+    /// Generalized Cross-Validation (`GCV`, Eilers & Marx 1996), or corrected `AICc`.
+    ///
+    /// Returns an [`crate::smoothing::AutoSmoothReport`] containing the converged [`FitReport`],
+    /// the optimal penalty weights `lambdas`, the final criterion value, and the outer iteration count.
+    pub fn fit_auto_smooth(
+        self,
+        config: &crate::smoothing::AutoSmoothConfig,
+    ) -> Result<crate::smoothing::AutoSmoothReport<X>> {
+        crate::smoothing::run_auto_smooth(self, config)
     }
 }
