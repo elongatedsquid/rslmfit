@@ -317,7 +317,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
 
         if self.polish && termination != TerminationReason::UserStopped {
             let polish_res = match problem.objective {
-                Objective::PoissonCash => {
+                Objective::PoissonCash | Objective::PoissonWStat { .. } => {
                     PoissonFisher::default().solve_from_phi(compiled, problem, scratch, &best_phi)
                 }
                 _ => TrustRegionLm::default().solve_from_phi(compiled, problem, scratch, &best_phi),

@@ -53,6 +53,80 @@ pub fn cash_deviance_masked(
     Ok(2.0 * c)
 }
 
+/// Closed-form single-bin Wachter–Cash (`W-stat`) profile likelihood solution
+/// (Wachter, Leach & Kellogg 1979, ApJ 230, 274, <https://doi.org/10.1086/157084>).
+///
+/// Given predicted net source counts `si` ($\ge 0$), observed source-region counts `yi` ($\ge 0$),
+/// observed background-region counts `bi` ($\ge 0$), and exposure ratio `alpha` ($> 0$),
+/// analytically maximizes
+/// $\ell_i(s_i, \beta_i) = y_i \ln(s_i + \alpha \beta_i) - (s_i + \alpha \beta_i) + B_i \ln \beta_i - \beta_i$
+/// over $\beta_i \ge 0$, returning `(half_deviance_cost_i, mu_s_hat_i, b_hat_i)` where
+/// $\mu_{s,i} = s_i + \alpha \hat{\beta}_i$ and $2 \cdot \text{half\_deviance\_cost}_i = W_i \ge 0$.
+#[inline]
+pub fn wstat_bin_profile(si: f64, yi: f64, bi: f64, alpha: f64) -> Result<(f64, f64, f64)> {
+    if yi < 0.0 || bi < 0.0 {
+        return Err(FitError::NonFiniteInput("negative count in PoissonWStat"));
+    }
+    if !si.is_finite() || si < 0.0 {
+        return Err(FitError::NonFiniteEvaluation);
+    }
+    let one_plus_a = 1.0 + alpha;
+    let b_hat = if bi == 0.0 {
+        let thresh = alpha * yi;
+        let scaled_s = one_plus_a * si;
+        if scaled_s >= thresh {
+            0.0
+        } else {
+            (thresh - scaled_s) / (alpha * one_plus_a)
+        }
+    } else {
+        // Quadratic: alpha*(1 + alpha)*b^2 + [(1 + alpha)*s - alpha*(y + B)]*b - B*s = 0.
+        // Cancellation-free root selection for both signs of c1.
+        let c1 = one_plus_a.mul_add(si, -alpha * (yi + bi));
+        let disc = c1.mul_add(c1, 4.0 * alpha * one_plus_a * bi * si).max(0.0);
+        let sqrt_disc = disc.sqrt();
+        if c1 <= 0.0 {
+            (-c1 + sqrt_disc) / (2.0 * alpha * one_plus_a)
+        } else {
+            (2.0 * bi * si) / (c1 + sqrt_disc).max(1e-300)
+        }
+    };
+    let mu_s = alpha.mul_add(b_hat, si);
+    let pois_s = if yi > 0.0 {
+        yi.mul_add(-(mu_s.max(1e-300) / yi).ln(), mu_s - yi)
+    } else {
+        mu_s
+    };
+    let pois_b = if bi > 0.0 {
+        bi.mul_add(-(b_hat.max(1e-300) / bi).ln(), b_hat - bi)
+    } else {
+        b_hat
+    };
+    Ok(((pois_s + pois_b).max(0.0), mu_s, b_hat))
+}
+
+/// Compute Wachter–Cash `W-stat` deviance ($W = 2 \sum_i -\Delta \ell_i$), skipping masked bins.
+#[inline]
+pub fn wstat_deviance_masked(
+    vals: &[f64],
+    y: &[f64],
+    bg_counts: &[f64],
+    exposure_ratio: f64,
+    sqrt_weights: Option<&[f64]>,
+) -> Result<f64> {
+    let mut half_sum = 0.0_f64;
+    for i in 0..y.len() {
+        if let Some(sw) = sqrt_weights
+            && sw[i] <= 0.0
+        {
+            continue;
+        }
+        let (cost_i, _, _) = wstat_bin_profile(vals[i], y[i], bg_counts[i], exposure_ratio)?;
+        half_sum += cost_i;
+    }
+    Ok(2.0 * half_sum)
+}
+
 /// Overflow-free `(-ln Phi(z), phi(z)/Phi(z))` for standard Normal CDF $\Phi(z)$
 /// (used in Tobit / left-censored Normal likelihood).
 #[inline]
@@ -251,6 +325,10 @@ pub fn eval_scalar_cost_gls(
             }
             Ok(sum)
         }
+        Objective::PoissonWStat {
+            bg_counts,
+            exposure_ratio,
+        } => Ok(0.5 * wstat_deviance_masked(vals, y, bg_counts, *exposure_ratio, sqrt_weights)?),
         Objective::CensoredNormal { upper_limit } => {
             let mut sum = 0.0_f64;
             for i in 0..y.len() {
@@ -469,6 +547,32 @@ pub fn eval_scalar_cost_and_grad_gls(
                 let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
                 let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
                 let factor = 1.0 - yi / mu;
+                for c in 0..p {
+                    grad_out[c] = jac[c * m + i].mul_add(factor, grad_out[c]);
+                }
+            }
+            Ok(cost)
+        }
+        Objective::PoissonWStat {
+            bg_counts,
+            exposure_ratio,
+        } => {
+            let alpha = *exposure_ratio;
+            let mut cost = 0.0_f64;
+            for i in 0..m {
+                if let Some(sw) = sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    continue;
+                }
+                let yi = y[i];
+                let (cost_i, mu_s, _) = wstat_bin_profile(vals[i], yi, bg_counts[i], alpha)?;
+                cost += cost_i;
+                let factor = if yi > 0.0 {
+                    1.0 - yi / mu_s.max(1e-300)
+                } else {
+                    1.0
+                };
                 for c in 0..p {
                     grad_out[c] = jac[c * m + i].mul_add(factor, grad_out[c]);
                 }
@@ -721,6 +825,42 @@ pub fn assemble_problem_weighted_system<X: Copy + Send + Sync + 'static>(
                 let eff_var = if b_hat > 0.0 { mu + s2 } else { mu };
                 let fisher_sqrt = 1.0 / eff_var.sqrt();
                 rw_vec[i] = ((yi - mu) / mu) / fisher_sqrt;
+                for c in 0..p {
+                    jw_mat[(i, c)] = jac[c * m + i] * fisher_sqrt;
+                }
+            }
+            cost
+        }
+        Objective::PoissonWStat {
+            bg_counts,
+            exposure_ratio,
+        } => {
+            let alpha = *exposure_ratio;
+            let a2 = alpha * alpha;
+            let mut cost = 0.0_f64;
+            for i in 0..m {
+                if let Some(sw) = problem.sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    rw_vec[i] = 0.0;
+                    for c in 0..p {
+                        jw_mat[(i, c)] = 0.0;
+                    }
+                    continue;
+                }
+                let yi = problem.y[i];
+                let (cost_i, mu_s, b_hat) =
+                    wstat_bin_profile(vals[i], yi, bg_counts[i], alpha)?;
+                cost += cost_i;
+                // Schur-complement profile expected Fisher weight: 1 / (mu_s + alpha^2 * b_hat).
+                let eff_var = a2.mul_add(b_hat, mu_s).max(POISSON_MODEL_FLOOR);
+                let fisher_sqrt = 1.0 / eff_var.sqrt();
+                let score_i = if yi > 0.0 {
+                    (yi - mu_s) / mu_s.max(1e-300)
+                } else {
+                    -1.0
+                };
+                rw_vec[i] = score_i / fisher_sqrt;
                 for c in 0..p {
                     jw_mat[(i, c)] = jac[c * m + i] * fisher_sqrt;
                 }
@@ -1006,6 +1146,59 @@ pub fn assemble_poisson_fisher_masked(
     }
 
     Ok(0.5 * deviance)
+}
+
+/// Assemble Schur-complement profile expected Fisher Information Matrix `F` and score
+/// vector for [`Objective::PoissonWStat`], skipping any bin masked with `sw[i] <= 0.0`.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_wstat_fisher_masked(
+    vals: &[f64],
+    jac: &[f64],
+    y: &[f64],
+    bg_counts: &[f64],
+    exposure_ratio: f64,
+    sqrt_weights: Option<&[f64]>,
+    f_mat: &mut DMatrix<f64>,
+    score: &mut DVector<f64>,
+) -> Result<f64> {
+    let m = y.len();
+    let p = score.len();
+    let a2 = exposure_ratio * exposure_ratio;
+    f_mat.fill(0.0);
+    score.fill(0.0);
+    let mut cost = 0.0_f64;
+
+    for i in 0..m {
+        if let Some(sw) = sqrt_weights
+            && sw[i] <= 0.0
+        {
+            continue;
+        }
+        let yi = y[i];
+        let (cost_i, mu_s, b_hat) = wstat_bin_profile(vals[i], yi, bg_counts[i], exposure_ratio)?;
+        cost += cost_i;
+        let inv_eff_var = 1.0 / a2.mul_add(b_hat, mu_s).max(POISSON_MODEL_FLOOR);
+        let score_i = if yi > 0.0 {
+            (yi - mu_s) / mu_s.max(1e-300)
+        } else {
+            -1.0
+        };
+        for c in 0..p {
+            let jci = jac[c * m + i];
+            score[c] = jci.mul_add(score_i, score[c]);
+            let jci_w = jci * inv_eff_var;
+            for k in c..p {
+                f_mat[(c, k)] = jci_w.mul_add(jac[k * m + i], f_mat[(c, k)]);
+            }
+        }
+    }
+    for c in 0..p {
+        for k in (c + 1)..p {
+            f_mat[(k, c)] = f_mat[(c, k)];
+        }
+    }
+
+    Ok(cost)
 }
 
 /// Scale-invariant MINPACK gradient cosine infinity-norm:

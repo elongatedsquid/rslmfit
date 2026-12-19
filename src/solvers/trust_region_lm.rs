@@ -175,8 +175,10 @@ impl TrustRegionLm {
         scratch: &mut EvalScratch,
         initial_phi: &[f64],
     ) -> Result<FitReport<X>> {
-        if problem.objective == Objective::PoissonCash
-            && problem.priors.is_empty()
+        if matches!(
+            problem.objective,
+            Objective::PoissonCash | Objective::PoissonWStat { .. }
+        ) && problem.priors.is_empty()
             && !self.broyden_updates
         {
             let mut pf_prob = problem.clone();

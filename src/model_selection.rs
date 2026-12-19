@@ -370,6 +370,26 @@ pub(crate) fn subset_objective(objective: &Objective, indices: &[usize]) -> Resu
                 bg_sigma: sub_sig,
             })
         }
+        Objective::PoissonWStat {
+            bg_counts,
+            exposure_ratio,
+        } => {
+            let mut sub_bg = Vec::with_capacity(indices.len());
+            for &i in indices {
+                let Some(&b) = bg_counts.get(i) else {
+                    return Err(FitError::LengthMismatch {
+                        field: "bg_counts",
+                        expected: i + 1,
+                        got: bg_counts.len(),
+                    });
+                };
+                sub_bg.push(b);
+            }
+            Ok(Objective::PoissonWStat {
+                bg_counts: sub_bg,
+                exposure_ratio: *exposure_ratio,
+            })
+        }
         Objective::CensoredNormal { upper_limit } => {
             let mut sub_ul = Vec::with_capacity(indices.len());
             for &i in indices {

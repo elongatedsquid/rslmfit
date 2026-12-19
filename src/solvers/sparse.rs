@@ -652,6 +652,37 @@ fn compute_sparse_data_weights_and_residuals<X: Copy + Send + Sync + 'static>(
             }
             Ok(cost)
         }
+        Objective::PoissonWStat {
+            bg_counts,
+            exposure_ratio,
+        } => {
+            let alpha = *exposure_ratio;
+            let a2 = alpha * alpha;
+            let mut cost = 0.0_f64;
+            for i in 0..m {
+                if let Some(sw) = problem.sqrt_weights
+                    && sw[i] <= 0.0
+                {
+                    row_w[i] = 0.0;
+                    rw_out[i] = 0.0;
+                    continue;
+                }
+                let yi = problem.y[i];
+                let (cost_i, mu_s, b_hat) =
+                    crate::solvers::common::wstat_bin_profile(vals[i], yi, bg_counts[i], alpha)?;
+                cost += cost_i;
+                let eff_var = a2.mul_add(b_hat, mu_s).max(POISSON_MODEL_FLOOR);
+                let fisher_sqrt = 1.0 / eff_var.sqrt();
+                let score_i = if yi > 0.0 {
+                    (yi - mu_s) / mu_s.max(1e-300)
+                } else {
+                    -1.0
+                };
+                row_w[i] = fisher_sqrt;
+                rw_out[i] = score_i / fisher_sqrt;
+            }
+            Ok(cost)
+        }
         Objective::CensoredNormal { upper_limit } => {
             let cost = eval_scalar_cost(
                 vals,

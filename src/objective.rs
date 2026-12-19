@@ -42,6 +42,30 @@ pub enum Objective {
         /// Background standard deviation $\sigma_{b,i} > 0$ per bin.
         bg_sigma: Vec<f64>,
     },
+    /// Joint source-plus-background Poisson profile likelihood (`W-stat` / Wachter–Cash):
+    /// models source-region counts $y_i \sim \operatorname{Poisson}(f_i(\theta) + \alpha \beta_i)$
+    /// and off-source background counts $B_i \sim \operatorname{Poisson}(\beta_i)$, profiling out
+    /// each bin's nuisance background rate $\hat{\beta}_i \ge 0$ in closed form without
+    /// Gaussian background approximation or negative net-count subtraction bias.
+    ///
+    /// Here $f_i(\theta) \ge 0$ is the predicted **net source counts** in the source exposure
+    /// and $\alpha = \text{exposure\_ratio} = (t_{\text{src}} A_{\text{src}}) / (t_{\text{bg}} A_{\text{bg}}) > 0$
+    /// scales background counts from the background spectrum into the source region.
+    ///
+    /// # References
+    /// - Wachter, K., Leach, R., & Kellogg, E. (1979), *"Parameter estimation in X-ray
+    ///   astronomy using maximum likelihood"*, *Astrophys. J.* 230, 274–287
+    ///   (<https://doi.org/10.1086/157084>).
+    /// - Cash, W. (1979), *"Parameter estimation in astronomy through application of the
+    ///   likelihood ratio"*, *Astrophys. J.* 228, 939–947 (<https://doi.org/10.1086/156922>).
+    /// - Barlow, R., & Beeston, C. (1993), *"Fitting using finite Monte Carlo samples"*,
+    ///   *Comput. Phys. Commun.* 77(2), 219–228 (<https://doi.org/10.1016/0010-4655(93)90005-W>).
+    PoissonWStat {
+        /// Raw Poisson counts $B_i \ge 0$ measured in the background region/exposure per bin.
+        bg_counts: Vec<f64>,
+        /// Exposure and area ratio $\alpha = (t_{\text{src}} A_{\text{src}}) / (t_{\text{bg}} A_{\text{bg}}) > 0$.
+        exposure_ratio: f64,
+    },
     /// Tobit / left-censored Normal negative log-likelihood (scaled by 2) supporting
     /// upper-limit observations (`upper_limit[i] == true` means $Y_i \le y_i$).
     CensoredNormal {
@@ -96,6 +120,32 @@ impl Objective {
                 }
                 Ok(())
             }
+            Self::PoissonWStat {
+                bg_counts,
+                exposure_ratio,
+            } => {
+                if bg_counts.len() != n_points {
+                    return Err(FitError::LengthMismatch {
+                        field: "bg_counts",
+                        expected: n_points,
+                        got: bg_counts.len(),
+                    });
+                }
+                if !exposure_ratio.is_finite() || *exposure_ratio <= 0.0 {
+                    return Err(FitError::InvalidConfig(
+                        "Objective::PoissonWStat requires finite exposure_ratio > 0",
+                    ));
+                }
+                if bg_counts.iter().any(|v| !v.is_finite()) {
+                    return Err(FitError::NonFiniteInput("PoissonWStat bg_counts"));
+                }
+                if bg_counts.iter().any(|&b| b < 0.0) {
+                    return Err(FitError::InvalidConfig(
+                        "Objective::PoissonWStat requires non-negative bg_counts",
+                    ));
+                }
+                Ok(())
+            }
             Self::CensoredNormal { upper_limit } => {
                 if upper_limit.len() != n_points {
                     return Err(FitError::LengthMismatch {
@@ -118,6 +168,7 @@ impl Objective {
             Self::NegativeBinomial { .. } => "NegativeBinomial",
             Self::Binomial => "Binomial",
             Self::PoissonGaussianBg { .. } => "PoissonGaussianBg",
+            Self::PoissonWStat { .. } => "PoissonWStat",
             Self::CensoredNormal { .. } => "CensoredNormal",
         }
     }

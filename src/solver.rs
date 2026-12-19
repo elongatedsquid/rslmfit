@@ -284,7 +284,9 @@ impl<'a, X: Copy + Send + Sync + 'static> FitBuilder<'a, X> {
         };
         let mut scratch = EvalScratch::new(&compiled, self.x.len());
         let solver: Box<dyn Solver<X>> = self.solver.unwrap_or_else(|| match self.objective {
-            Objective::PoissonCash => Box::new(PoissonFisher::default()),
+            Objective::PoissonCash | Objective::PoissonWStat { .. } => {
+                Box::new(PoissonFisher::default())
+            }
             _ => Box::new(TrustRegionLm::default()),
         });
         solver.solve(&compiled, &problem, &mut scratch)

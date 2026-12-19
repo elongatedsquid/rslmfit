@@ -254,6 +254,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 | Objective::NegativeBinomial { .. }
                 | Objective::Binomial
                 | Objective::PoissonGaussianBg { .. }
+                | Objective::PoissonWStat { .. }
         ) {
             return Err(FitError::InvalidConfig(
                 "Residual, Wild, and ParametricNormal bootstrap generate signed continuous y values and cannot be used with count or Binomial likelihoods; use Pairs or ParametricPoisson",
@@ -422,10 +423,41 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 }
                 BootstrapMethod::ParametricPoisson => {
                     let mut yb = Vec::with_capacity(m);
-                    for &fi in &fitted {
-                        yb.push(rng.next_poisson(fi.max(0.0)) as f64);
-                    }
-                    (x.to_vec(), yb, weights.clone(), self.objective.clone())
+                    let obj_b = if let Objective::PoissonWStat {
+                        bg_counts,
+                        exposure_ratio,
+                    } = &self.objective
+                    {
+                        let alpha = *exposure_ratio;
+                        let mut bg_b = Vec::with_capacity(m);
+                        for i in 0..m {
+                            let (mu_s, b_hat) = crate::solvers::common::wstat_bin_profile(
+                                fitted[i].max(0.0),
+                                y[i],
+                                bg_counts[i],
+                                alpha,
+                            )
+                            .map_or_else(
+                                |_| {
+                                    let b = bg_counts[i].max(0.0);
+                                    (alpha.mul_add(b, fitted[i].max(0.0)), b)
+                                },
+                                |(_, ms, bh)| (ms.max(0.0), bh.max(0.0)),
+                            );
+                            yb.push(rng.next_poisson(mu_s) as f64);
+                            bg_b.push(rng.next_poisson(b_hat) as f64);
+                        }
+                        Objective::PoissonWStat {
+                            bg_counts: bg_b,
+                            exposure_ratio: alpha,
+                        }
+                    } else {
+                        for &fi in &fitted {
+                            yb.push(rng.next_poisson(fi.max(0.0)) as f64);
+                        }
+                        self.objective.clone()
+                    };
+                    (x.to_vec(), yb, weights.clone(), obj_b)
                 }
             };
 
@@ -681,6 +713,22 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                         let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
                         (y[i] - mu) / mu
                     }
+                    Objective::PoissonWStat {
+                        bg_counts,
+                        exposure_ratio,
+                    } => crate::solvers::common::wstat_bin_profile(
+                        fi.max(0.0),
+                        y[i],
+                        bg_counts[i],
+                        *exposure_ratio,
+                    )
+                    .map_or(0.0, |(_, mu_s, _)| {
+                        if y[i] > 0.0 {
+                            (y[i] - mu_s) / mu_s.max(POISSON_MODEL_FLOOR)
+                        } else {
+                            -1.0
+                        }
+                    }),
                     Objective::CensoredNormal { upper_limit } => {
                         let rw = swi * ri;
                         if upper_limit[i] {

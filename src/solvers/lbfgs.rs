@@ -312,6 +312,32 @@ fn lbfgs_cosine_grad_and_diag<X: Copy + Send + Sync + 'static>(
                         (col[i] * col[i]) / eff_var
                     })
                     .sum(),
+                Objective::PoissonWStat {
+                    bg_counts,
+                    exposure_ratio,
+                } => {
+                    let alpha = *exposure_ratio;
+                    let a2 = alpha * alpha;
+                    (0..m)
+                        .map(|i| {
+                            if let Some(sw) = problem.sqrt_weights
+                                && sw[i] <= 0.0
+                            {
+                                return 0.0;
+                            }
+                            let Ok((_, mu_s, b_hat)) = crate::solvers::common::wstat_bin_profile(
+                                vals[i],
+                                problem.y[i],
+                                bg_counts[i],
+                                alpha,
+                            ) else {
+                                return 0.0;
+                            };
+                            let eff_var = a2.mul_add(b_hat, mu_s).max(POISSON_MODEL_FLOOR);
+                            (col[i] * col[i]) / eff_var
+                        })
+                        .sum()
+                }
                 Objective::CensoredNormal { upper_limit } => (0..m)
                     .map(|i| {
                         let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);

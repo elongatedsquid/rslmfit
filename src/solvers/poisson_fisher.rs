@@ -15,12 +15,13 @@ use crate::prior::count_effective_prior_terms;
 use crate::report::{FitReport, TerminationReason};
 use crate::solver::{CallbackAction, FitProblem, IterationInfo, Solver};
 use crate::solvers::common::{
-    add_priors_to_normal_eqs, assemble_poisson_fisher_masked, build_report, cash_deviance_masked,
-    is_step_converged, scaled_gradient_cos_norm,
+    add_priors_to_normal_eqs, assemble_poisson_fisher_masked, assemble_wstat_fisher_masked,
+    build_report, cash_deviance_masked, is_step_converged, scaled_gradient_cos_norm,
+    wstat_deviance_masked,
 };
 use crate::tape::{CompiledModel, EvalScratch};
 
-/// Damped Fisher-scoring trust-region solver for [`Objective::PoissonCash`].
+/// Damped Fisher-scoring trust-region solver for [`Objective::PoissonCash`] and [`Objective::PoissonWStat`].
 #[derive(Debug, Clone)]
 pub struct PoissonFisher {
     /// Maximum number of outer Fisher-scoring iterations (default `300`).
@@ -72,7 +73,10 @@ impl PoissonFisher {
         scratch: &mut EvalScratch,
         initial_phi: &[f64],
     ) -> Result<FitReport<X>> {
-        if problem.objective != Objective::PoissonCash {
+        if !matches!(
+            problem.objective,
+            Objective::PoissonCash | Objective::PoissonWStat { .. }
+        ) {
             return Err(FitError::IncompatibleObjective {
                 solver: "PoissonFisher",
                 objective: problem.objective.name(),
@@ -114,14 +118,29 @@ impl PoissonFisher {
             nfev += 1;
             njev += 1;
 
-            let mut cost = assemble_poisson_fisher_masked(
-                &scratch.reg_vals[..m],
-                &scratch.reg_jacs[..m * p],
-                problem.y,
-                problem.sqrt_weights,
-                &mut f_mat,
-                &mut score,
-            )?;
+            let mut cost = match &problem.objective {
+                Objective::PoissonWStat {
+                    bg_counts,
+                    exposure_ratio,
+                } => assemble_wstat_fisher_masked(
+                    &scratch.reg_vals[..m],
+                    &scratch.reg_jacs[..m * p],
+                    problem.y,
+                    bg_counts,
+                    *exposure_ratio,
+                    problem.sqrt_weights,
+                    &mut f_mat,
+                    &mut score,
+                )?,
+                _ => assemble_poisson_fisher_masked(
+                    &scratch.reg_vals[..m],
+                    &scratch.reg_jacs[..m * p],
+                    problem.y,
+                    problem.sqrt_weights,
+                    &mut f_mat,
+                    &mut score,
+                )?,
+            };
             if !problem.priors.is_empty() {
                 cost += add_priors_to_normal_eqs(
                     problem.priors,
@@ -207,10 +226,25 @@ impl PoissonFisher {
                 };
                 nfev += 1;
 
-                // Reject steps that produce non-positive predicted counts f_i <= 0
-                let Ok(deviance_try) =
-                    cash_deviance_masked(&scratch.reg_vals[..m], problem.y, problem.sqrt_weights)
-                else {
+                // Reject steps that violate Poisson domain constraints (f_i <= 0 for Cash, f_i < 0 for W-stat)
+                let dev_res = match &problem.objective {
+                    Objective::PoissonWStat {
+                        bg_counts,
+                        exposure_ratio,
+                    } => wstat_deviance_masked(
+                        &scratch.reg_vals[..m],
+                        problem.y,
+                        bg_counts,
+                        *exposure_ratio,
+                        problem.sqrt_weights,
+                    ),
+                    _ => cash_deviance_masked(
+                        &scratch.reg_vals[..m],
+                        problem.y,
+                        problem.sqrt_weights,
+                    ),
+                };
+                let Ok(deviance_try) = dev_res else {
                     lambda *= nu;
                     nu *= 2.0;
                     continue;
@@ -268,13 +302,12 @@ impl PoissonFisher {
             }
         }
 
-        // Ensure report uses PoissonCash Fisher covariance even if caller invoked PoissonFisher directly
-        let mut cash_problem = problem.clone();
-        cash_problem.objective = Objective::PoissonCash;
-        cash_problem.scale_covar = false;
+        // Ensure report uses unscaled Fisher covariance while preserving PoissonCash / PoissonWStat
+        let mut fisher_problem = problem.clone();
+        fisher_problem.scale_covar = false;
         let mut report = build_report(
             compiled,
-            &cash_problem,
+            &fisher_problem,
             scratch,
             phi,
             niter,

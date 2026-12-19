@@ -350,7 +350,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             .priors(self.priors.clone())
             .scale_covar(self.scale_covar);
         let rep = match eff_obj {
-            Objective::PoissonCash => builder
+            Objective::PoissonCash | Objective::PoissonWStat { .. } => builder
                 .solver(PoissonFisher::default().with_max_iter(100))
                 .run()
                 .ok()?,

@@ -99,20 +99,36 @@ pub struct LrtResult {
     pub df: usize,
 }
 
-/// Kaastra (2017) exact low-count Poisson Cash-statistic goodness-of-fit test.
+/// Kaastra (2017) and Bonamente (2020) exact low-count Poisson Cash-statistic
+/// goodness-of-fit test.
 ///
-/// Computes the exact expected value $C_e = \sum_i C_e(\hat{\mu}_i)$ and variance
-/// $C_v = \sum_i C_v(\hat{\mu}_i)$ of the Cash statistic under the fitted Poisson
-/// rates $\hat{\mu}_i$, avoiding the $\chi^2$ breakdown when expected counts are small.
+/// Computes the exact finite-count expected value and variance of the Cash statistic
+/// across active bins under the fitted Poisson rates $\hat{\mu}_i$, applying the
+/// Bonamente (2020) degrees-of-freedom reduction for the $p_{\text{eff}}$ parameters
+/// estimated from the data so both low-count ($\mu_i \ll 1$) and high-count
+/// ($\mu_i \gg 1$, where $C \to \chi^2_{N - p}$) regimes are unbiased.
+///
+/// # References
+/// - Kaastra, J. S. (2017), *"Use of C-stat in testing models for X-ray spectra"*,
+///   *Astron. Astrophys.* 605, A51 (<https://doi.org/10.1051/0004-6361/201629319>).
+/// - Bonamente, M. (2020), *"Distribution of the C statistic with applications to
+///   the sample mean of Poisson data"*, *J. Appl. Stat.* 47(11), 2044–2065
+///   (<https://doi.org/10.1080/02664763.2019.1704703>).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct KaastraGof {
-    /// Observed Cash deviance $C$.
+    /// Observed Cash deviance $C(\hat{\theta})$.
     pub c_stat: f64,
-    /// Expected Cash deviance $C_e = \sum_i C_e(\hat{\mu}_i)$ under the fitted model.
+    /// Expected Cash deviance $C_e$ after Bonamente (2020) fitted-parameter adjustment.
     pub expected_c: f64,
-    /// Variance of the Cash deviance $C_v = \sum_i C_v(\hat{\mu}_i)$ under the fitted model.
+    /// Variance of the Cash deviance $C_v$ after Bonamente (2020) fitted-parameter adjustment.
     pub variance_c: f64,
+    /// Unadjusted parent-model expected deviance $\sum_{i \in \text{active}} C_e(\hat{\mu}_i)$ (Kaastra 2017).
+    pub raw_expected_c: f64,
+    /// Unadjusted parent-model deviance variance $\sum_{i \in \text{active}} C_v(\hat{\mu}_i)$ (Kaastra 2017).
+    pub raw_variance_c: f64,
+    /// Effective number of fitted parameters subtracted ($p_{\text{eff}} = \text{EDF}$).
+    pub effective_params: f64,
     /// Standardized $z$-score $(C - C_e) / \sqrt{C_v}$.
     pub z_score: f64,
     /// Upper-tail normal-approximation goodness-of-fit $p$-value $P(Z \ge z)$.
@@ -1156,39 +1172,126 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         Ok(out)
     }
 
-    /// Kaastra (2017) exact low-count Poisson Cash-statistic goodness-of-fit test.
+    /// Kaastra (2017) and Bonamente (2020) exact low-count Poisson Cash-statistic
+    /// goodness-of-fit test on unmasked spectra.
     ///
-    /// Computes the exact expected value $C_e = \sum_i C_e(\hat{\mu}_i)$ and variance
-    /// $C_v = \sum_i C_v(\hat{\mu}_i)$ of the Cash statistic over all bins at the
-    /// fitted Poisson rates $\hat{\mu}_i = f(x_i; \hat{\theta})$.
+    /// For spectra with zero-weight masked channels (`Weights::Direct`), call
+    /// [`FitReport::kaastra_gof_weighted`] instead.
     ///
     /// Returns [`FitError::IncompatibleObjective`] if the report was not fitted with
     /// [`Objective::PoissonCash`].
     pub fn kaastra_gof(&self, x: &[X]) -> Result<KaastraGof> {
+        self.kaastra_gof_weighted(x, &Weights::Unweighted)
+    }
+
+    /// Kaastra (2017) and Bonamente (2020) exact low-count Poisson Cash-statistic
+    /// goodness-of-fit test supporting zero-weight masked channels (`Weights::Direct`).
+    ///
+    /// Evaluates exact per-bin Cash moments $(C_e(\hat{\mu}_i), C_v(\hat{\mu}_i))$ over active
+    /// bins (`sw_i > 0`) and subtracts the Bonamente (2020) finite-count parameter-estimation
+    /// reduction $p_{\text{eff}} \cdot C_e(\bar{M})$ and $p_{\text{eff}} \cdot C_v(\bar{M})$
+    /// at $\bar{M} = \left(\sum_{i \in \text{active}} \hat{\mu}_i\right) / p_{\text{eff}}$.
+    pub fn kaastra_gof_weighted(&self, x: &[X], weights: &Weights) -> Result<KaastraGof> {
         if self.objective != Objective::PoissonCash {
             return Err(FitError::IncompatibleObjective {
                 solver: "kaastra_gof",
                 objective: "non-PoissonCash",
             });
         }
-        if x.len() != self.n_active {
+        let m = x.len();
+        let active_mask: Option<Vec<bool>> = match weights {
+            Weights::Unweighted => None,
+            Weights::Direct(ws) => {
+                if ws.len() != m {
+                    return Err(FitError::LengthMismatch {
+                        field: "weights",
+                        expected: m,
+                        got: ws.len(),
+                    });
+                }
+                if ws.iter().any(|w| !w.is_finite()) {
+                    return Err(FitError::NonFiniteInput("weights"));
+                }
+                if ws.iter().any(|&w| w < 0.0) {
+                    return Err(FitError::InvalidConfig(
+                        "Weights::Direct requires non-negative weights",
+                    ));
+                }
+                Some(ws.iter().map(|&w| w > 0.0).collect())
+            }
+            Weights::Sigma(sigmas) => {
+                if sigmas.len() != m {
+                    return Err(FitError::LengthMismatch {
+                        field: "sigma",
+                        expected: m,
+                        got: sigmas.len(),
+                    });
+                }
+                Some(vec![true; m])
+            }
+            Weights::PoissonNeyman { floor } => {
+                if !floor.is_finite() || *floor <= 0.0 {
+                    return Err(FitError::InvalidConfig(
+                        "Weights::PoissonNeyman floor must be strictly positive",
+                    ));
+                }
+                Some(vec![true; m])
+            }
+            Weights::Covariance(_) => {
+                return Err(FitError::InvalidConfig(
+                    "Weights::Covariance cannot be used with kaastra_gof_weighted",
+                ));
+            }
+        };
+        let n_act = active_mask
+            .as_ref()
+            .map_or(m, |mask| mask.iter().filter(|&&b| b).count());
+        if n_act != self.n_active {
             return Err(FitError::LengthMismatch {
-                field: "x",
+                field: "active x bins",
                 expected: self.n_active,
-                got: x.len(),
+                got: n_act,
             });
         }
+
         let mu = self.eval(x)?;
-        let mut expected_c = 0.0_f64;
-        let mut variance_c = 0.0_f64;
-        for &m_i in &mu {
+        let mut raw_expected_c = 0.0_f64;
+        let mut raw_variance_c = 0.0_f64;
+        let mut total_mu = 0.0_f64;
+        for (i, &m_i) in mu.iter().enumerate() {
+            if active_mask.as_ref().is_some_and(|mask| !mask[i]) {
+                continue;
+            }
             if !m_i.is_finite() || m_i <= 0.0 {
                 return Err(FitError::NonFiniteEvaluation);
             }
             let (ce, cv) = kaastra_bin_moments(m_i);
-            expected_c += ce;
-            variance_c += cv;
+            raw_expected_c += ce;
+            raw_variance_c += cv;
+            total_mu += m_i;
         }
+
+        let effective_params = self.effective_dof.clamp(0.0, n_act as f64);
+        let (expected_c, variance_c) = if effective_params > 1e-12 && total_mu > 0.0 {
+            let mu_per_param = (total_mu / effective_params).max(1e-30);
+            let (ce_p, cv_p) = kaastra_bin_moments(mu_per_param);
+            let delta_ce = effective_params * ce_p;
+            let delta_cv = effective_params * cv_p;
+            let resid_frac = if n_act > 0 {
+                (((n_act as f64) - effective_params) / (n_act as f64)).max(0.0)
+            } else {
+                0.0
+            };
+            let min_ce = 0.1 * raw_expected_c * resid_frac;
+            let min_cv = 0.1 * raw_variance_c * resid_frac;
+            (
+                (raw_expected_c - delta_ce).max(min_ce),
+                (raw_variance_c - delta_cv).max(min_cv),
+            )
+        } else {
+            (raw_expected_c, raw_variance_c)
+        };
+
         let c_stat = self.chisq;
         let z_score = if variance_c > 0.0 {
             (c_stat - expected_c) / variance_c.sqrt()
@@ -1202,6 +1305,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             c_stat,
             expected_c,
             variance_c,
+            raw_expected_c,
+            raw_variance_c,
+            effective_params,
             z_score,
             p_value,
         })
@@ -1315,6 +1421,30 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                     r_w[i] = w_s * (y[i] - fi);
                     for c in 0..p {
                         j_w[(i, c)] = w_s * jac_phi[c * m + i];
+                    }
+                }
+            }
+            Objective::PoissonWStat {
+                bg_counts,
+                exposure_ratio,
+            } => {
+                let alpha = *exposure_ratio;
+                let a2 = alpha * alpha;
+                for i in 0..m {
+                    if !active[i] {
+                        continue;
+                    }
+                    let (_, mu_s, b_hat) = crate::solvers::common::wstat_bin_profile(
+                        vals[i].max(0.0),
+                        y[i],
+                        bg_counts[i],
+                        alpha,
+                    )?;
+                    let eff_var = a2.mul_add(b_hat, mu_s).max(1e-12);
+                    let fisher_sqrt = 1.0 / eff_var.sqrt();
+                    r_w[i] = (y[i] - alpha.mul_add(bg_counts[i], vals[i])) * fisher_sqrt;
+                    for c in 0..p {
+                        j_w[(i, c)] = jac_phi[c * m + i] * fisher_sqrt;
                     }
                 }
             }
@@ -1482,6 +1612,7 @@ impl<X: Copy + Send + Sync + 'static> std::fmt::Display for FitReport<X> {
         let stat_label = match self.objective {
             Objective::LeastSquares => "chi-square",
             Objective::PoissonCash => "Cash C-stat",
+            Objective::PoissonWStat { .. } => "Wachter W-stat",
             _ => "deviance",
         };
         writeln!(f, "    {stat_label:<18} = {:.6e}", self.chisq)?;
