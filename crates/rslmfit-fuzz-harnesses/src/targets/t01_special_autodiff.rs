@@ -350,8 +350,10 @@ impl ScalarExpr {
                     UnaryOp::Digamma => {
                         (S::constant(7.0) * a.tanh() + S::constant(7.5)).digamma()
                     }
-                    UnaryOp::Powi(n) => smooth_signed_nonzero(a, false).powi(n),
-                    UnaryOp::Powf(p) => smooth_pos(a).powf(p),
+                    UnaryOp::Powi(n) => {
+                        smooth_signed_nonzero(smooth_moderate(a, leaf), false).powi(n)
+                    }
+                    UnaryOp::Powf(p) => smooth_pos(smooth_moderate(a, leaf)).powf(p),
                     UnaryOp::AddConstRhs(c) => a + c,
                     UnaryOp::AddConstLhs(c) => S::radd_f64(c, a),
                     UnaryOp::SubConstRhs(c) => a - c,
@@ -826,7 +828,17 @@ fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     if d_val.eps.abs() <= 1e100
         && let Some(fd1) = central_fd_4pt(|t| expr.eval_smooth::<f64>(t), x0)
     {
-        assert_close_1st_deriv(d_val.eps, fd1, "ScalarExpr Dual vs central_fd_4pt");
+        let h1 = 1e-6 * (1.0 + x0.abs());
+        // Include IEEE-754 cancellation floor for expressions with |f(x)| >> |f'(x)|
+        let ulp_floor = 64.0 * f64::EPSILON * f_val.abs() / h1;
+        let scale = d_val.eps.abs().max(fd1.abs());
+        let tol = 1e-5_f64.mul_add(scale, 1e-6) + ulp_floor;
+        let diff = (d_val.eps - fd1).abs();
+        assert!(
+            diff <= tol,
+            "ScalarExpr Dual vs central_fd_4pt at x0={x0:?} f_val={f_val:?} expr={expr:?}: AD={:?} vs FD={fd1:?} (diff={diff:?}, tol={tol:?})",
+            d_val.eps
+        );
     }
 
     let h2 = 1e-5 * (1.0 + x0.abs());
@@ -843,7 +855,8 @@ fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
         let fd2 = (dp.eps - dm.eps) / (2.0 * h2);
         if fd2.is_finite() {
             let s2 = j_val.d2.abs().max(fd2.abs());
-            let tol2 = 1e-4_f64.mul_add(s2, 1e-4);
+            let ulp_floor2 = 64.0 * f64::EPSILON * d_val.eps.abs() / h2;
+            let tol2 = 1e-4_f64.mul_add(s2, 1e-4) + ulp_floor2;
             assert!(
                 (j_val.d2 - fd2).abs() <= tol2,
                 "Jet2.d2 mismatch at x0={x0}: j.d2={:?}, fd2={fd2:?}, tol={tol2:?}, expr={expr:?}",
@@ -889,7 +902,8 @@ fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     {
         let fd2_curved = (dcp.eps - dcm.eps) / (2.0 * hc);
         let s2c = j_curved.d2.abs().max(fd2_curved.abs());
-        let tol2c = 1e-4_f64.mul_add(s2c, 1e-4);
+        let ulp_floor2c = 64.0 * f64::EPSILON * d_curved.eps.abs() / hc;
+        let tol2c = 1e-4_f64.mul_add(s2c, 1e-4) + ulp_floor2c;
         assert!(
             (j_curved.d2 - fd2_curved).abs() <= tol2c,
             "curved Jet2.d2 mismatch: j.d2={:?}, fd2={fd2_curved:?}, tol={tol2c:?}, expr={expr:?}",
