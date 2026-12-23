@@ -6,3 +6,5 @@ pub mod t03_params_ties_priors;
 pub mod t04_models_components;
 pub mod t05_dag_tape_operators;
 pub mod t06_tape_zero_alloc;
+pub mod t07_objectives_common;
+pub mod t08_solvers_smoothing;

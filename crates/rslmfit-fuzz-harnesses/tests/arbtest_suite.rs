@@ -1,16 +1,17 @@
 //! Deterministic smoke tests and `arbtest` property suites for `rslmfit` fuzz harnesses.
 
 use arbitrary::Unstructured;
+use rslmfit::__fuzz_internals::{
+    eval_priors_cost_and_grad_at_phi, is_jointly_linear, log_jacobian_det_and_grad,
+};
 use rslmfit::models::Linear;
 use rslmfit::{FitError, Model};
 #[cfg(feature = "serde")]
 use rslmfit::{ParamMapping, Parameter, Parameters};
-use rslmfit::__fuzz_internals::{
-    eval_priors_cost_and_grad_at_phi, is_jointly_linear, log_jacobian_det_and_grad,
-};
 use rslmfit_fuzz_harnesses::{
     arbtest_budget, fuzz_dag_tape_and_operators, fuzz_models_and_components,
-    fuzz_params_ties_priors_constraints, fuzz_serde_wire, fuzz_special_and_autodiff,
+    fuzz_objectives_and_common, fuzz_params_ties_priors_constraints, fuzz_serde_wire,
+    fuzz_solvers_and_smoothing, fuzz_special_and_autodiff,
 };
 
 #[test]
@@ -371,4 +372,304 @@ fn arbtest_t04_models_and_components() {
 #[test]
 fn arbtest_t05_dag_tape_operators() {
     arbtest::arbtest(fuzz_dag_tape_and_operators).budget(arbtest_budget());
+}
+
+#[test]
+fn test_target07_empty_and_short_slices() {
+    for slice in [&[][..], &[0_u8][..], &[0xFF_u8; 2][..], &[0xFF_u8; 3][..]] {
+        let mut u = Unstructured::new(slice);
+        let _ = fuzz_objectives_and_common(&mut u);
+    }
+}
+
+#[test]
+fn test_target08_empty_and_short_slices() {
+    for slice in [&[][..], &[0_u8][..], &[0xFF_u8; 2][..], &[0xFF_u8; 3][..]] {
+        let mut u = Unstructured::new(slice);
+        let _ = fuzz_solvers_and_smoothing(&mut u);
+    }
+}
+
+#[test]
+fn test_target07_08_extremal_fill_slices() {
+    for fill in [0x00_u8, 0x7F_u8, 0x80_u8, 0xC0_u8, 0xFE_u8, 0xFF_u8] {
+        let buf = [fill; 768];
+        let _ = fuzz_objectives_and_common(&mut Unstructured::new(&buf));
+        let _ = fuzz_solvers_and_smoothing(&mut Unstructured::new(&buf));
+    }
+}
+
+/// Run `make_solver()` on a rank-deficient `Linear + Constant` problem (collinear intercepts)
+/// under `LeastSquares` and `PoissonCash`, with and without a `CallbackAction::Stop` request at
+/// iteration 1, asserting totality and `FitReport` invariants on every `Ok`.
+fn exercise_stop_and_singular<S, F>(name: &str, make_solver: F)
+where
+    S: rslmfit::Solver<f64> + 'static,
+    F: Fn() -> S,
+{
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use rslmfit::models::Constant;
+    use rslmfit::{CallbackAction, Objective, TerminationReason};
+    use rslmfit_fuzz_harnesses::rng::assert_fit_report_invariants;
+
+    let model = Model::leaf(Linear::new("l_")) + Model::leaf(Constant::new("c_"));
+    let mut params = rslmfit::Parameters::new();
+    for (name, v) in [("l_slope", 0.5), ("l_intercept", 0.2), ("c_c0", 0.3)] {
+        params
+            .insert(rslmfit::Parameter::new(name, v))
+            .expect("distinct names");
+    }
+    let x_spread: Vec<f64> = (0..10).map(f64::from).collect();
+    let x_dup = vec![1.5_f64; 10];
+    let y_lin: Vec<f64> = x_spread
+        .iter()
+        .map(|&xi| 2.0_f64.mul_add(xi, 1.0))
+        .collect();
+    let y_zero = vec![0.0_f64; 10];
+
+    for (x, y) in [(&x_spread, &y_lin), (&x_dup, &y_lin), (&x_spread, &y_zero)] {
+        for objective in [Objective::LeastSquares, Objective::PoissonCash] {
+            for stop_at in [None, Some(1_usize)] {
+                let stop_requested = Arc::new(AtomicBool::new(false));
+                let flag = Arc::clone(&stop_requested);
+                let mut builder = model
+                    .fit(&params, x, y)
+                    .objective(objective.clone())
+                    .solver(make_solver());
+                if let Some(k) = stop_at {
+                    builder = builder.callback(move |info| {
+                        if info.iter >= k {
+                            flag.store(true, Ordering::SeqCst);
+                            CallbackAction::Stop
+                        } else {
+                            CallbackAction::Continue
+                        }
+                    });
+                }
+                match builder.run() {
+                    Ok(rep) => {
+                        assert_fit_report_invariants(&rep, &params, x.len());
+                        if stop_requested.load(Ordering::SeqCst) {
+                            assert!(
+                                rep.termination == TerminationReason::UserStopped
+                                    || rep.termination.is_converged(),
+                                "{name}: callback Stop ignored (termination = {:?})",
+                                rep.termination
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        assert!(!format!("{e}").is_empty(), "{name}: empty error message");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_all_solvers_handle_callback_early_stop_and_singular_inputs() {
+    use rslmfit::{
+        AugmentedLagrangian, AutoSmoothConfig, BasinHopping, Constraint, DifferentialEvolution,
+        Lbfgs, LbfgsB, MultiStart, NelderMead, NnlsLasso, Objective, PoissonFisher, Prior,
+        SamplingStrategy, SmoothCriterion, SparseLm, Trf, TrustRegionLm, VarPro,
+    };
+    use rslmfit_fuzz_harnesses::rng::assert_fit_report_invariants;
+
+    let lm = || {
+        let mut s = TrustRegionLm::default();
+        s.max_iter = 20;
+        s
+    };
+    exercise_stop_and_singular("TrustRegionLm", lm);
+    exercise_stop_and_singular("Trf", || Trf {
+        max_iter: 20,
+        ..Trf::default()
+    });
+    exercise_stop_and_singular("PoissonFisher", || PoissonFisher {
+        max_iter: 20,
+        ..PoissonFisher::default()
+    });
+    exercise_stop_and_singular("SparseLm", || SparseLm {
+        max_iter: 20,
+        ..SparseLm::default()
+    });
+    exercise_stop_and_singular("VarPro", || VarPro {
+        max_iter: 20,
+        ..VarPro::default()
+    });
+    exercise_stop_and_singular("NnlsLasso", || NnlsLasso {
+        max_iter: 20,
+        ..NnlsLasso::new(0.1)
+    });
+    exercise_stop_and_singular("Lbfgs", || Lbfgs {
+        max_iter: 20,
+        ..Lbfgs::default()
+    });
+    exercise_stop_and_singular("LbfgsB", || LbfgsB {
+        max_iter: 20,
+        ..LbfgsB::default()
+    });
+    exercise_stop_and_singular("NelderMead", || NelderMead {
+        max_iter: 20,
+        ..NelderMead::default()
+    });
+    exercise_stop_and_singular("DifferentialEvolution", || DifferentialEvolution {
+        pop_factor: 1,
+        max_generations: 6,
+        polish: true,
+        ..DifferentialEvolution::default()
+    });
+    exercise_stop_and_singular("MultiStart", || MultiStart {
+        strategy: SamplingStrategy::LatinHypercube,
+        ..MultiStart::new(lm(), 4)
+    });
+    exercise_stop_and_singular("BasinHopping", || BasinHopping::new(lm(), 3));
+    exercise_stop_and_singular("AugmentedLagrangian", || AugmentedLagrangian {
+        max_outer_iter: 4,
+        ..AugmentedLagrangian::new(lm(), vec![Constraint::linear_leq([("l_slope", 1.0)], -1.0)])
+    });
+
+    // fit_auto_smooth over a rank-deficient SmoothnessL2 chain for every criterion.
+    let model = Model::leaf(Linear::new("l_")) + Model::leaf(rslmfit::models::Constant::new("c_"));
+    let mut params = rslmfit::Parameters::new();
+    for (name, v) in [("l_slope", 0.5), ("l_intercept", 0.2), ("c_c0", 0.3)] {
+        params
+            .insert(rslmfit::Parameter::new(name, v))
+            .expect("distinct names");
+    }
+    let x: Vec<f64> = (0..10).map(f64::from).collect();
+    let y: Vec<f64> = x.iter().map(|&xi| 2.0_f64.mul_add(xi, 1.0)).collect();
+    for criterion in [
+        SmoothCriterion::RemlFellnerSchall,
+        SmoothCriterion::Gcv,
+        SmoothCriterion::Aicc,
+    ] {
+        let config = AutoSmoothConfig::default()
+            .with_criterion(criterion)
+            .with_max_outer_iter(8);
+        let res = model
+            .fit(&params, &x, &y)
+            .objective(Objective::LeastSquares)
+            .prior(Prior::smoothness_l2(
+                ["l_slope", "l_intercept", "c_c0"],
+                1,
+                1.0,
+            ))
+            .solver(lm())
+            .callback(|info| {
+                if info.iter >= 1 {
+                    rslmfit::CallbackAction::Stop
+                } else {
+                    rslmfit::CallbackAction::Continue
+                }
+            })
+            .fit_auto_smooth(&config);
+        if let Ok(rep) = res {
+            assert_fit_report_invariants(&rep.report, &params, x.len());
+            // REML honours max_outer_iter (+3 backtracking slack); GCV/AICc always run a 9-point
+            // grid scan plus a [6, 25]-evaluation Brent search, so only bounded termination holds.
+            let bound = if criterion == SmoothCriterion::RemlFellnerSchall {
+                8 + 3
+            } else {
+                3 + 2 * (9 + 25) + 1
+            };
+            assert!(
+                rep.outer_iters <= bound,
+                "auto-smooth outer_iters={} > {bound}",
+                rep.outer_iters
+            );
+            assert!(rep.lambdas.iter().all(|l| l.is_finite() && *l > 0.0));
+            assert!(rep.criterion_value.is_finite());
+        }
+    }
+}
+
+#[test]
+fn arbtest_t07_objectives_and_common() {
+    arbtest::arbtest(fuzz_objectives_and_common).budget(arbtest_budget());
+}
+
+#[test]
+fn arbtest_t08_solvers_and_smoothing() {
+    arbtest::arbtest(fuzz_solvers_and_smoothing).budget(arbtest_budget());
+}
+
+#[test]
+fn test_target07_negative_binomial_tiny_alpha_regression() {
+    // Promoted from cargo-fuzz: NegativeBinomial { alpha: 2.25e-23 } cancelled catastrophically
+    // and returned a negative deviance (chisq = -5.77) inside Ok(FitReport).
+    const CRASH_INPUT: &[u8] = &[
+        61, 61, 61, 61, 61, 61, 61, 61, 61, 61, 61, 61, 61, 61, 61, 61, 61, 61, 61, 61, 61, 61, 61,
+        61, 0, 0, 0, 0, 0, 0, 255, 255, 255, 246, 0, 0, 0, 0, 214, 214, 214, 214, 214, 214, 214,
+        214, 214, 214, 214, 214, 214, 214, 214, 214, 214, 214, 81, 81, 81, 81, 81, 81, 81, 81, 81,
+        81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81,
+        81, 81, 81, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+        236, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+        17, 17, 17, 17, 17, 17, 81, 81, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+        17, 17, 17, 17, 236, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+        17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+        17, 17, 17, 17, 17, 17, 17, 17, 17, 0, 0, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59,
+        59, 59, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 0,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 26, 26, 26, 0, 26, 0,
+    ];
+    let _ = fuzz_objectives_and_common(&mut Unstructured::new(CRASH_INPUT));
+}
+
+#[test]
+fn test_target07_poisson_fisher_overflowing_fisher_svd_regression() {
+    // Promoted from cargo-fuzz: PoissonCash with |x| ~ 6e187 overflowed the Fisher matrix and
+    // panicked inside nalgebra's SVD ("Singular value was NaN").
+    const CRASH_INPUT: &[u8] = &[
+        40, 255, 255, 255, 255, 125, 125, 125, 125, 125, 125, 125, 125, 125, 125, 125, 120, 125,
+        125, 125, 125, 125, 125, 61, 133, 125, 125, 125, 125, 125, 125, 125, 125, 125, 125, 125,
+        125, 0, 0, 0, 0, 0, 158, 0, 0, 95, 97, 109, 112, 108, 105, 116, 117, 100, 101, 125, 125,
+        125, 125, 125, 125, 125, 125, 125, 125, 214, 214, 214, 214, 214, 214, 214, 214, 214, 214,
+        214, 214, 214, 214, 214, 214, 214, 214, 214, 214, 214, 214, 214, 0, 0, 0, 59, 59, 59, 59,
+        59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59,
+        59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59,
+        59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59,
+        255, 255, 255, 246, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59,
+        59, 59, 59, 59, 59, 230, 235, 230, 230, 230, 230, 230, 230, 230, 230, 230, 230, 230, 255,
+        255, 255, 255, 255, 255, 255, 0, 230, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255,
+        97, 109, 112, 108, 105, 116, 117, 100, 101, 125, 125, 125, 125, 125, 125, 125, 125, 125,
+        97, 109, 112, 108, 105, 116, 117, 100, 101, 125, 125, 125, 125, 125, 125, 125, 125, 125,
+        125, 14, 0, 17, 0, 0, 0, 0, 0, 0, 0, 125, 125, 125, 64, 255, 255, 255, 255, 255, 210, 255,
+        255, 255, 222, 235, 125, 255, 255, 255, 255, 222, 235, 125, 125, 125, 125, 125, 125, 255,
+        255,
+    ];
+    let _ = fuzz_objectives_and_common(&mut Unstructured::new(CRASH_INPUT));
+}
+
+#[test]
+fn test_target07_subnormal_chisq_p_value_regression() {
+    // Promoted from cargo-fuzz: a subnormal chi-square statistic underflowed inside statrs'
+    // ChiSquared::sf and panicked in gamma_ur (XInvalid).
+    const CRASH_INPUT: &[u8] = &[
+        10, 83, 19, 83, 83, 83, 83, 83, 83, 83, 247, 254, 83, 83, 83, 83, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 255, 255, 255, 255, 73, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 83,
+        128, 83, 83, 83, 83, 103, 95, 115, 105, 102, 109, 97, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83,
+        83, 83, 67, 83, 83, 83, 103, 95, 115, 105, 103, 109, 97, 83, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 255, 255, 255, 255, 73, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 40,
+        40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+        40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+        40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+        40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 24, 0, 0, 0, 0, 0, 0, 0, 83, 103,
+        95, 115, 105, 103, 109, 97, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 254, 83, 4, 0, 0, 0, 0, 0,
+        0, 0, 83, 83, 83, 26, 42, 148, 37, 65, 128, 83, 83, 83, 83, 103, 95, 37, 115, 105, 103,
+        109, 97, 83, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 254, 83, 4, 0, 3, 58, 0, 0, 0, 0,
+        83, 83, 83, 69, 148, 37, 65, 83, 83, 83, 63, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 5,
+        83, 83, 43, 10, 10,
+    ];
+    let _ = fuzz_objectives_and_common(&mut Unstructured::new(CRASH_INPUT));
 }

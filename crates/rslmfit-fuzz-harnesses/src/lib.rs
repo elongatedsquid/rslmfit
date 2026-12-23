@@ -16,6 +16,8 @@ pub use targets::t03_params_ties_priors::fuzz_params_ties_priors_constraints;
 pub use targets::t04_models_components::fuzz_models_and_components;
 pub use targets::t05_dag_tape_operators::fuzz_dag_tape_and_operators;
 pub use targets::t06_tape_zero_alloc::fuzz_tape_zero_alloc;
+pub use targets::t07_objectives_common::fuzz_objectives_and_common;
+pub use targets::t08_solvers_smoothing::fuzz_solvers_and_smoothing;
 
 /// Return the per-target `arbtest` execution budget from `ARBTEST_BUDGET_MS`
 /// (defaulting to `200 ms` when unset or invalid).

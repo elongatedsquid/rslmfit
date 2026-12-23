@@ -55,3 +55,17 @@ path = "fuzz_targets/tape_zero_alloc.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "objectives_and_common"
+path = "fuzz_targets/objectives_and_common.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "solvers_and_smoothing"
+path = "fuzz_targets/solvers_and_smoothing.rs"
+test = false
+doc = false
+bench = false
