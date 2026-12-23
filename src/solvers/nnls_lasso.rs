@@ -412,7 +412,12 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
                                 }
                                 h_sub[(a, a)] = 1e-8f64.mul_add(h_sub[(a, a)].abs().max(1.0), h_sub[(a, a)]);
                             }
-                            if let Ok(d_sub) = h_sub.svd(true, true).solve(&r_sub, 1e-13) {
+                            // Overflowing penalties (e.g. `l2_lambda` near `f64::MAX`) make the
+                            // subproblem non-finite; nalgebra's SVD panics on NaN singular values.
+                            let finite_sub = h_sub.iter().chain(r_sub.iter()).all(|v| v.is_finite());
+                            if let Some(Ok(d_sub)) = finite_sub
+                                .then(|| h_sub.clone().svd(true, true).solve(&r_sub, 1e-13))
+                            {
                                 let mut alpha = 1.0_f64;
                                 for _ls in 0..8 {
                                     let mut x_cand = x.clone();
@@ -730,6 +735,9 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
                         termination = TerminationReason::GradientTolerance;
                         break;
                     }
+                    if !h_sub.iter().chain(rhs_sub.iter()).all(|v| v.is_finite()) {
+                        break;
+                    }
                     let Ok(delta_sub) = h_sub.svd(true, true).solve(&rhs_sub, 1e-13) else {
                         break;
                     };
@@ -864,6 +872,10 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
         let reg_pen = eval_l1_penalty(&x, &is_penalized, self.l1_lambda)
             + eval_l2_penalty(&x, &is_penalized, self.l2_lambda);
         report.objective_cost = 2.0f64.mul_add(reg_pen, report.objective_cost);
+        if !report.objective_cost.is_finite() || cost_history.iter().any(|c| !c.is_finite()) {
+            // A finite but enormous `l1_lambda` / `l2_lambda` can overflow the penalized objective.
+            return Err(FitError::NonFiniteEvaluation);
+        }
         report.cost_history = cost_history;
         Ok(report)
     }
@@ -966,5 +978,29 @@ mod tests {
             }
         }
         assert_ne!(rep.termination, TerminationReason::UserStopped);
+    }
+
+    /// Regression (fuzz Target 08): a finite but enormous `l1_lambda` (e.g. `f64::MAX`) overflowed
+    /// the reported penalized objective to `inf` inside an `Ok(FitReport)`.
+    #[test]
+    fn overflowing_penalty_never_leaks_non_finite_objective_into_ok() {
+        let x: Vec<f64> = (0..8).map(f64::from).collect();
+        let y: Vec<f64> = x.iter().map(|&xi| 0.5_f64.mul_add(xi, 1.0)).collect();
+        let model = Model::leaf(crate::models::Linear::new("l_"));
+        let mut params = Parameters::new();
+        params.insert(Parameter::new("l_slope", 2.0)).expect("distinct");
+        params.insert(Parameter::new("l_intercept", -3.0)).expect("distinct");
+        for (l1, l2) in [(f64::MAX, 0.0), (0.0, f64::MAX), (f64::MAX, f64::MAX)] {
+            let mut solver = NnlsLasso::elastic_net(l1, l2);
+            solver.max_iter = 15;
+            if let Ok(rep) = model.fit(&params, &x, &y).solver(solver).run() {
+                assert!(
+                    rep.objective_cost().is_finite(),
+                    "l1={l1:e} l2={l2:e}: objective_cost={}",
+                    rep.objective_cost()
+                );
+                assert!(rep.cost_history.iter().all(|c| c.is_finite()));
+            }
+        }
     }
 }
