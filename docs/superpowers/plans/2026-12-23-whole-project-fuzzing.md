@@ -103,29 +103,29 @@
     pub fn fuzz_special_and_autodiff(u: &mut Unstructured<'_>) -> arbitrary::Result<()>;
     ```
 
-- [ ] **Step 1: Scaffold workspace manifests and write failing tests in `crates/rslmfit-fuzz-harnesses/tests/arbtest_suite.rs`**
+- [x] **Step 1: Scaffold workspace manifests and write failing tests in `crates/rslmfit-fuzz-harnesses/tests/arbtest_suite.rs`**
 
 Update root `Cargo.toml` (`[workspace]` with `members = [".", "crates/rslmfit-fuzz-harnesses"]`, `exclude = ["fuzz"]`; `[package] exclude = ["crates/", "fuzz/", "docs/"]`; `[features] fuzz-internals = []`), `.gitignore`, `crates/rslmfit-fuzz-harnesses/Cargo.toml`, and `fuzz/Cargo.toml`. Write `tests/arbtest_suite.rs` containing:
 1. `test_fuzz_internals_rejects_mismatched_lengths_and_oob_indices` asserting `is_jointly_linear(&compiled, &[usize::MAX]) == false`, `log_jacobian_det_and_grad(compiled.mapping(), &[], &mut [])` returns `Err(FitError::LengthMismatch { .. })`, and `eval_priors_cost_and_grad_at_phi(&[], compiled.mapping(), &[], &mut [0.0; 99])` returns `Err(FitError::LengthMismatch { .. })`.
 2. `test_target01_empty_and_short_slices` running `fuzz_special_and_autodiff` on `&[]`, `&[0]`, `&[0xFF; 3]`.
 3. `arbtest_t01_special_and_autodiff` running `arbtest::arbtest(fuzz_special_and_autodiff).budget(arbtest_budget())`.
 
-- [ ] **Step 2: Run `cargo test -p rslmfit-fuzz-harnesses` to verify compilation fails before implementation**
+- [x] **Step 2: Run `cargo test -p rslmfit-fuzz-harnesses` to verify compilation fails before implementation**
 
 Run: `cargo test -p rslmfit-fuzz-harnesses`
 Expected: FAIL (`__fuzz_internals` and `fuzz_special_and_autodiff` not yet implemented).
 
-- [ ] **Step 3: Implement `src/fuzz_internals.rs`, `crates/rslmfit-fuzz-harnesses/src/{rng.rs, targets/t01_special_autodiff.rs, lib.rs}`, and `fuzz/fuzz_targets/special_and_autodiff.rs`**
+- [x] **Step 3: Implement `src/fuzz_internals.rs`, `crates/rslmfit-fuzz-harnesses/src/{rng.rs, targets/t01_special_autodiff.rs, lib.rs}`, and `fuzz/fuzz_targets/special_and_autodiff.rs`**
 
 In `src/fuzz_internals.rs`, validate `phi.len() == mapping.n_free()` and `grad_out.len() == mapping.n_free()` (returning `FitError::LengthMismatch`) in every `_at_phi` and `log_jacobian_*` wrapper, and allocate/decode a temporary `EvalScratch`-sized `(theta, m_jac, tie_f64, tie_dual)` buffer inside `eval_priors_*_at_phi` so callers never read uninitialized `scratch.theta`.
 In `t01_special_autodiff.rs`, implement Regime A (IEEE-754 bit patterns + Cody `0.46875`, `4.0`, `-26.628` dictionary across `special::*` and depth-`<= 5` `Scalar` expression trees checking `f64`/`Dual`/`Jet2` primal parity and `min`/`max`/`clamp` `NaN` parity) and Regime B (`erfcx(x)` vs `(x*x).exp() * erfc(x)` on `[-3.0, 15.0]` within `1e-13 * erfcx(x)`, `erf_deriv`/`erfcx_deriv`/`erfcx_deriv2`, `faddeeva_w` Cauchy–Riemann equations for `y in [0.05, 6.0]`, and `Scalar` expression trees comparing `Dual` vs `central_fd_4pt` and `Jet2` `(val, d1, d2)` vs `Dual`).
 
-- [ ] **Step 4: Verify tests, clippy, and nightly `fuzz` binary check pass**
+- [x] **Step 4: Verify tests, clippy, and nightly `fuzz` binary check pass**
 
 Run: `cargo test --workspace && cargo clippy --workspace --all-targets && cargo +nightly check --manifest-path fuzz/Cargo.toml --bins`
 Expected: All unit, integration, `arbtest`, clippy, and nightly `libFuzzer` binary checks PASS with 0 warnings.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add Cargo.toml .gitignore src/lib.rs src/fuzz_internals.rs crates/rslmfit-fuzz-harnesses fuzz
@@ -155,29 +155,29 @@ git commit -m "feat(fuzz): add dual-runner workspace, white-box hooks, and Targe
   pub fn fuzz_params_ties_priors_constraints(u: &mut Unstructured<'_>) -> arbitrary::Result<()>;
   ```
 
-- [ ] **Step 1: Add failing tests to `crates/rslmfit-fuzz-harnesses/tests/arbtest_suite.rs`**
+- [x] **Step 1: Add failing tests to `crates/rslmfit-fuzz-harnesses/tests/arbtest_suite.rs`**
 
 Add:
 1. `test_deserialized_adversarial_parameter_invariants` (`#[cfg(feature = "serde")]`): deserialize JSON `Parameter` values with `min > max`, `min = -1e308` & `max = 1e308` (`!(max - min).is_finite()`), `value: NaN` (via struct mutation post-deserialize), and `vary: true` paired with a cyclic `Tie::Alias`, pass into `ParamMapping::compile` / `Model::compile`, and assert `Err(FitError::*)` with zero panics and zero `NaN` entries in `initial_phi()` whenever `Ok`.
 2. `test_serde_target_compiles_and_runs_under_current_features`: calls `fuzz_serde_wire(&mut Unstructured::new(b"{\"name\":\"p\",\"value\":1.0}"))`.
 3. `arbtest_t02_serde_wire` and `arbtest_t03_params_ties_priors_constraints`.
 
-- [ ] **Step 2: Run `cargo test -p rslmfit-fuzz-harnesses` to verify failure**
+- [x] **Step 2: Run `cargo test -p rslmfit-fuzz-harnesses` to verify failure**
 
 Run: `cargo test -p rslmfit-fuzz-harnesses`
 Expected: FAIL (`fuzz_serde_wire` and `fuzz_params_ties_priors_constraints` missing).
 
-- [ ] **Step 3: Implement `t02_serde_wire.rs`, `t03_params_ties_priors.rs`, and `fuzz` binaries (fixing any `rslmfit` validation gaps)**
+- [x] **Step 3: Implement `t02_serde_wire.rs`, `t03_params_ties_priors.rs`, and `fuzz` binaries (fixing any `rslmfit` validation gaps)**
 
 - `t02_serde_wire.rs`: Under `#[cfg(feature = "serde")]`, Branch 1 dispatches raw byte slices to `serde_json::from_slice` across all existing `Deserialize` types (`ParamId`, `DerivedId`, `Parameter`, `Parameters`, `Prior`, `GridAxis`, `Objective`, `Weights`, `Loss`, `BinaryOp`, `GaussOrder`, `ParamLinearity`, `Extrapolation`, `OdeMethod`, `OdeConfig`, `Pde1DConfig`, `Pde2DConfig`, `EdgePadding`, `Deconv2DReport`, `GpKernel<1>`, `GpKernel<2>`, `GpMean`, `GpApproximation<1>`, `GpConfig<1>`, `GpPrediction`, `GpLooReport`, `SmoothCriterion`, `AutoSmoothConfig`, `ProfileOptions`, `ConfidenceContour2D`, `ProfileInterval`, `ProfileContourGrid2D`, `BootstrapMethod`, `BootstrapParamSummary`, `BootstrapResult`, `McmcConfig`, `McmcChain`, `NutsConfig`, `NutsDiagnostics`, `CvStrategy`, `CvReport`, `ModelComparison`, `BatchConfig`, `SandwichKind`, `TerminationReason`, `DerivedValue`, `FTestResult`, `LrtResult`, `KaastraGof`, `FitDiagnostics`, `FitSummary`); Branch 2 mutates deserialized configs and executes `compile` / `validate` / short 2-step `FitBuilder::run` / `OdeComponent` / `Pde1DComponent` / `GaussianProcess::fit` to verify zero panics/hangs. Fix any `rslmfit` consumer that panics on bypassed `pub` fields (e.g., `OdeConfig` / `Pde*Config` non-positive tolerances or `ParamMapping::compile` unvalidated bounds).
 - `t03_params_ties_priors.rs`: Generates `1..=10` parameters with mixed bounds and directed `Tie` graphs (`Alias`, `Scale`, `Affine`, `LinearComb`, `tie_expr!`, including multi-hop diamonds, self-loops, and cycles), all `Prior` variants (incl. `SmoothnessL2`, `SmoothnessGrid2D`, `prior_expr!`), and `Constraint` (`Leq`, `Eq`). Asserts cycle/invalid rejection in Regime A; in Regime B asserts `phi -> theta -> phi` round-trip on `[-6.0, 6.0]^p`, bound compliance on `[-1e6, 1e6]^p`, `decode_values_and_jacobian` & `decode_jet2` vs central FD, `log_jacobian_det_and_grad` vs central FD of `log_jacobian_det`, and `eval_priors_cost_and_grad_at_phi` / `eval_priors_normal_equations_at_phi` vs central FD of `eval_priors_cost_at_phi`.
 
-- [ ] **Step 4: Verify default features, `--no-default-features`, clippy, and nightly `fuzz` check**
+- [x] **Step 4: Verify default features, `--no-default-features`, clippy, and nightly `fuzz` check**
 
 Run: `cargo test --workspace && cargo test -p rslmfit-fuzz-harnesses --no-default-features && cargo clippy --workspace --all-targets && cargo +nightly check --manifest-path fuzz/Cargo.toml --bins`
 Expected: PASS with 0 warnings across both feature configurations.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add Cargo.toml src crates/rslmfit-fuzz-harnesses fuzz tests
