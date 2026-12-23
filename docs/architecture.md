@@ -11,7 +11,7 @@ Every module, compiler layer, solver backend, statistical inference engine, and 
 | Models, Baselines, 2D Deconv, GPs, Global & ODR | [models-multioutput-global.md](architecture/models-multioutput-global.md) — 11 `models/*`, `baseline`, `ode`, `pde`, `deconv2d`, `gp`, `multi_output`, `global`, `odr` |
 | Objectives, Auto-Smoothing & 12 Solver Backends | [objectives-and-solvers.md](architecture/objectives-and-solvers.md) — `objective`, `smoothing`, `solver`, `solvers/common`, 12 solvers |
 | Inference, Profile Likelihood, MCMC/NUTS & Selection | [inference-sampling-selection.md](architecture/inference-sampling-selection.md) — `report`, `confidence`, `bootstrap`, `mcmc`, `nuts`, `model_selection` |
-| Batch Execution & Test Suites | [batch-and-tests.md](architecture/batch-and-tests.md) — `batch` (`rayon` thread-local `EvalScratch`) & 33 integration suites |
+| Batch Execution, Test Suites & Fuzzing | [batch-and-tests.md](architecture/batch-and-tests.md) — `batch` (`rayon` thread-local `EvalScratch`), 33 integration suites, & dual-runner fuzzing (`crates/rslmfit-fuzz-harnesses` + `fuzz/`) |
 
 ## End-to-End Runtime Execution Flows
 
@@ -65,6 +65,12 @@ flowchart TD
         MSEL["model_selection.rs (compare_models AIC/AICc/BIC · deviance-aware cross_validate KFold/LOO)"]
     end
 
+    subgraph FUZZ["6. Dual-Runner Verification & Fuzzing"]
+        FHOOK["fuzz_internals.rs (opt-in fuzz-internals hidden white-box math hooks)"]
+        FHARN["crates/rslmfit-fuzz-harnesses (Two-Regime Unstructured targets t01..t03 + stable arbtest)"]
+        FCFUZZ["fuzz/ (excluded nightly cargo-fuzz / libFuzzer targets)"]
+    end
+
     subgraph DEPS["External Dependencies"]
         EXT["nalgebra · statrs · libm · thiserror · optional rayon (parallel) · optional serde"]
     end
@@ -95,4 +101,10 @@ flowchart TD
 
     SLVS --- EXT
     AD --- EXT
+
+    AD --> FHOOK
+    PAR --> FHOOK
+    CON --> FHOOK
+    COM --> FHOOK
+    FHOOK --> FHARN --> FCFUZZ
 ```

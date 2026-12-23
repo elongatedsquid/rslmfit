@@ -1,6 +1,6 @@
-# Batch Execution & Integration Test Suites — Subsystem Map
+# Batch Execution, Integration Test Suites & Dual-Runner Fuzzing — Subsystem Map
 
-Covers `batch.rs` (high-throughput parallel fitting via `rayon` with thread-local `EvalScratch` reuse) and the 33 integration test suites under `tests/`.
+Covers `batch.rs` (high-throughput parallel fitting via `rayon` with thread-local `EvalScratch` reuse), the 33 deterministic integration test suites under `tests/`, and the single-source dual-runner (`arbtest` on stable `cargo test` + `cargo-fuzz` / `libFuzzer` on nightly) structure-aware and differential fuzzing workspace (`src/fuzz_internals.rs`, `crates/rslmfit-fuzz-harnesses`, and `fuzz/`).
 
 ```mermaid
 flowchart TD
@@ -11,9 +11,10 @@ flowchart TD
         FBP["Model::fit_batch_with_params (per-dataset Parameters compilation)"]
     end
 
-    subgraph CORE["Hot-Loop Targets"]
+    subgraph CORE["Core Library & White-Box Hooks"]
         TAPE["CompiledModel + EvalScratch (zero heap alloc per eval)"]
         SLV["S: Solver + Sync"]
+        HOOK["src/fuzz_internals.rs (opt-in fuzz-internals hidden white-box math hooks)"]
     end
 
     subgraph TESTS["33 Integration Test Suites (tests/)"]
@@ -21,6 +22,14 @@ flowchart TD
         T_SLV["phase1_solvers.rs · phase2_solvers.rs · phase2_objectives_and_multioutput.rs · audit2_priors_and_constraints.rs · audit2_solvers.rs · audit2_solver_features.rs · v04_milestone2_solvers_and_inference.rs · v04_milestone4_wstat_and_kaastra.rs"]
         T_ADV["phase3_global_sparse_constraints.rs · phase3_models.rs · phase4_odr.rs · audit2_workflows.rs · audit2_models.rs · audit2_new_models.rs · v04_milestone5_hypermet_and_baseline.rs · v04_milestone6_auto_smoothing.rs · v04_milestone7_ode_lasso_and_varpro.rs · v04_deconv2d_and_spatial_pdes.rs"]
         T_INF["phase5_inference_and_sampling.rs · phase6_splines.rs · statistical_inference.rs · audit2_inference.rs · v04_milestone8_profile_and_nuts.rs · v04_subclause_completions.rs · v04_gaussian_process_and_kriging.rs"]
+    end
+
+    subgraph FUZZ["Dual-Runner Fuzzing Workspace (crates/rslmfit-fuzz-harnesses & fuzz/)"]
+        RNG["rng.rs (Two-Regime 40% Adversarial / 60% Smooth generators · 4-pt central FD · FitReport invariants)"]
+        L1["Layer 1: t01_special_autodiff (special::* · depth-5 Scalar f64/Dual/Jet2 parity & FD)"]
+        L2["Layer 2: t02_serde_wire (all 54 Deserialize wire types & consumers) · t03_params_ties_priors (Tie DAGs · bijections · Prior AD/Hessian)"]
+        ARB["Stable Runner: crates/rslmfit-fuzz-harnesses/tests/arbtest_suite.rs (cargo test --workspace)"]
+        LIBF["Nightly Runner: fuzz/fuzz_targets/*.rs (excluded cargo-fuzz / libFuzzer workspace)"]
     end
 
     CFG --> FB --> TAPE
@@ -34,4 +43,17 @@ flowchart TD
     T_SLV -.->|"verifies"| SLV
     T_ADV -.->|"verifies"| SLV
     T_INF -.->|"verifies"| SLV
+
+    TAPE --> HOOK
+    SLV --> HOOK
+    HOOK --> L1
+    HOOK --> L2
+    RNG --> L1
+    RNG --> L2
+    L1 --> ARB
+    L2 --> ARB
+    L1 --> LIBF
+    L2 --> LIBF
 ```
+
+> **Layer Roadmap**: Layers 1–2 (Targets 01–03) are implemented and active under both `cargo test --workspace` (`arbtest`) and nightly `cargo +nightly fuzz`; Layers 3–6 (Targets 04–12) are specified in [`../superpowers/plans/2026-12-23-whole-project-fuzzing.md`](../superpowers/plans/2026-12-23-whole-project-fuzzing.md).
