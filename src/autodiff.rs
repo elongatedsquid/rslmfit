@@ -590,15 +590,23 @@ impl Scalar for Dual {
         if exp.eps == 0.0 {
             return self.powf(exp.re);
         }
-        if self.re == 0.0 && exp.re > 0.0 {
-            if self.eps == 0.0 || exp.re > 1.0 {
-                return Self::constant(0.0);
-            }
-            if exp.re == 1.0 {
-                return Self::new(0.0, self.eps);
-            }
+        let val = self.re.powf(exp.re);
+        if !self.re.is_finite() || !exp.re.is_finite() || self.re < 0.0 {
+            return Self::new(val, f64::NAN);
         }
-        (exp * self.ln()).exp()
+        if self.re == 0.0 {
+            if exp.re > 0.0 {
+                if self.eps == 0.0 || exp.re > 1.0 {
+                    return Self::new(val, 0.0);
+                }
+                if exp.re == 1.0 {
+                    return Self::new(val, self.eps);
+                }
+            }
+            return Self::new(val, f64::NAN);
+        }
+        let w = exp * self.ln();
+        w.chain(val, val)
     }
     #[inline]
     fn erf(self) -> Self {
@@ -648,7 +656,9 @@ impl Scalar for Dual {
             self
         } else if self.re.is_nan() {
             other
-        } else if self.re <= other.re {
+        } else if self.re < other.re
+            || (self.re == other.re && self.re.to_bits() == self.re.min(other.re).to_bits())
+        {
             self
         } else {
             other
@@ -660,7 +670,9 @@ impl Scalar for Dual {
             self
         } else if self.re.is_nan() {
             other
-        } else if self.re >= other.re {
+        } else if self.re > other.re
+            || (self.re == other.re && self.re.to_bits() == self.re.max(other.re).to_bits())
+        {
             self
         } else {
             other
@@ -730,6 +742,13 @@ impl Scalar for Dual {
                 trigamma_f64(self.re),
             )
         }
+    }
+    #[inline]
+    fn mul_add(self, a: Self, b: Self) -> Self {
+        Self::new(
+            self.re.mul_add(a.re, b.re),
+            self.eps.mul_add(a.re, self.re.mul_add(a.eps, b.eps)),
+        )
     }
 }
 
@@ -1070,15 +1089,26 @@ impl Scalar for Jet2 {
         if exp.d1 == 0.0 && exp.d2 == 0.0 {
             return self.powf(exp.val);
         }
-        if self.val == 0.0 && exp.val > 0.0 {
-            if (self.d1 == 0.0 && self.d2 == 0.0) || exp.val > 2.0 {
-                return Self::constant(0.0);
-            }
-            if exp.val == 1.0 && self.d1 == 0.0 && self.d2 == 0.0 {
-                return Self::constant(0.0);
-            }
+        let val = self.val.powf(exp.val);
+        if !self.val.is_finite() || !exp.val.is_finite() || self.val < 0.0 {
+            return Self::new(val, f64::NAN, f64::NAN);
         }
-        (exp * self.ln()).exp()
+        if self.val == 0.0 {
+            if exp.val > 0.0 {
+                if (self.d1 == 0.0 && self.d2 == 0.0) || exp.val > 2.0 {
+                    return Self::new(val, 0.0, 0.0);
+                }
+                if exp.val > 1.0 {
+                    return Self::new(val, 0.0, f64::NAN);
+                }
+                if exp.val == 1.0 {
+                    return Self::new(val, self.d1, f64::NAN);
+                }
+            }
+            return Self::new(val, f64::NAN, f64::NAN);
+        }
+        let w = exp * self.ln();
+        w.chain(val, val, val)
     }
     #[inline]
     fn erf(self) -> Self {
@@ -1152,7 +1182,9 @@ impl Scalar for Jet2 {
             self
         } else if self.val.is_nan() {
             other
-        } else if self.val <= other.val {
+        } else if self.val < other.val
+            || (self.val == other.val && self.val.to_bits() == self.val.min(other.val).to_bits())
+        {
             self
         } else {
             other
@@ -1164,7 +1196,9 @@ impl Scalar for Jet2 {
             self
         } else if self.val.is_nan() {
             other
-        } else if self.val >= other.val {
+        } else if self.val > other.val
+            || (self.val == other.val && self.val.to_bits() == self.val.max(other.val).to_bits())
+        {
             self
         } else {
             other
@@ -1246,6 +1280,17 @@ impl Scalar for Jet2 {
                 tetragamma_f64(self.val),
             )
         }
+    }
+    #[inline]
+    fn mul_add(self, a: Self, b: Self) -> Self {
+        Self::new(
+            self.val.mul_add(a.val, b.val),
+            self.d1.mul_add(a.val, self.val.mul_add(a.d1, b.d1)),
+            self.d2.mul_add(
+                a.val,
+                (2.0 * self.d1).mul_add(a.d1, self.val.mul_add(a.d2, b.d2)),
+            ),
+        )
     }
 }
 
@@ -1387,5 +1432,61 @@ mod tests {
         assert!((j.val - eval_all(x0)).abs() < 1e-13);
         assert!((j.d1 - d.eps).abs() < 1e-13);
         assert!((j.d2 - fd2).abs() / fd2.abs() < 1e-8);
+    }
+
+    #[test]
+    fn scalar_primal_and_edge_parity_across_f64_dual_and_jet2() {
+        // 1. Signed-zero parity in min / max (ensures downstream 1/x and atan2 signs match f64)
+        for (a, b) in [(0.0_f64, -0.0_f64), (-0.0, 0.0), (0.0, 0.0), (-0.0, -0.0)] {
+            let min_f = Scalar::min(a, b);
+            let min_d = Dual::variable(a).min(Dual::new(b, -2.0));
+            let min_j = Jet2::variable(a).min(Jet2::new(b, -2.0, 3.0));
+            assert_eq!(min_f.to_bits(), min_d.re.to_bits());
+            assert_eq!(min_f.to_bits(), min_j.val.to_bits());
+
+            let max_f = Scalar::max(a, b);
+            let max_d = Dual::variable(a).max(Dual::new(b, -2.0));
+            let max_j = Jet2::variable(a).max(Jet2::new(b, -2.0, 3.0));
+            assert_eq!(max_f.to_bits(), max_d.re.to_bits());
+            assert_eq!(max_f.to_bits(), max_j.val.to_bits());
+        }
+
+        // 2. Variable-exponent pow primal parity (0^0, negative base with integer power, 1^inf)
+        //    and Dual/Jet2 d1 parity at 0^p (p == 1.0 and 1.0 < p <= 2.0)
+        for (base, exp) in [
+            (0.0_f64, 0.0_f64),
+            (-2.0, 2.0),
+            (1.0, f64::INFINITY),
+            (f64::INFINITY, 0.0),
+        ] {
+            let pf = Scalar::pow(base, exp);
+            let pd = Dual::variable(base).pow(Dual::new(exp, 1.0));
+            let pj = Jet2::variable(base).pow(Jet2::new(exp, 1.0, 0.0));
+            assert_eq!(pf.to_bits(), pd.re.to_bits());
+            assert_eq!(pf.to_bits(), pj.val.to_bits());
+        }
+
+        let d_p15 = Dual::new(0.0, 2.5).pow(Dual::new(1.5, 1.0));
+        let j_p15 = Jet2::new(0.0, 2.5, 0.0).pow(Jet2::new(1.5, 1.0, 0.0));
+        assert_eq!(d_p15.re, 0.0);
+        assert_eq!(j_p15.val, 0.0);
+        assert_eq!(d_p15.eps, 0.0);
+        assert_eq!(j_p15.d1, 0.0);
+
+        let d_p1 = Dual::new(0.0, 2.5).pow(Dual::new(1.0, 1.0));
+        let j_p1 = Jet2::new(0.0, 2.5, 0.0).pow(Jet2::new(1.0, 1.0, 0.0));
+        assert_eq!(d_p1.re, 0.0);
+        assert_eq!(j_p1.val, 0.0);
+        assert_eq!(d_p1.eps, 2.5);
+        assert_eq!(j_p1.d1, 2.5);
+
+        // 3. Fused mul_add overflow-free primal parity across f64, Dual, and Jet2
+        let (x, a, b) = (1.0e308_f64, 2.0_f64, -1.0e308_f64);
+        let fma_f = Scalar::mul_add(x, a, b);
+        let fma_d = Dual::variable(x).mul_add(Dual::new(a, 0.5), Dual::new(b, -1.0));
+        let fma_j = Jet2::variable(x).mul_add(Jet2::new(a, 0.5, 0.2), Jet2::new(b, -1.0, 0.3));
+        assert!(fma_f.is_finite());
+        assert_eq!(fma_f.to_bits(), fma_d.re.to_bits());
+        assert_eq!(fma_f.to_bits(), fma_j.val.to_bits());
     }
 }
