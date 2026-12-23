@@ -486,19 +486,7 @@ impl Parameter {
 
     /// Set lower and upper bounds, clamping `value` inside `[min, max]`.
     pub fn bounds(&mut self, min: f64, max: f64) -> Result<&mut Self> {
-        if min.is_nan()
-            || max.is_nan()
-            || min > max
-            || min == f64::INFINITY
-            || max == f64::NEG_INFINITY
-            || (min.is_finite() && max.is_finite() && !(max - min).is_finite())
-        {
-            return Err(FitError::InvalidBounds {
-                name: self.name.clone(),
-                min,
-                max,
-            });
-        }
+        validate_raw_bounds(&self.name, min, max)?;
         self.min = min;
         self.max = max;
         if self.value < min {
@@ -671,21 +659,26 @@ pub(crate) enum BoundTransform {
     Box { min: f64, max: f64 },
 }
 
+fn validate_raw_bounds(name: &str, min: f64, max: f64) -> Result<()> {
+    if min.is_nan()
+        || max.is_nan()
+        || min > max
+        || min == f64::INFINITY
+        || max == f64::NEG_INFINITY
+        || (min.is_finite() && max.is_finite() && !(max - min).is_finite())
+    {
+        return Err(FitError::InvalidBounds {
+            name: name.to_owned(),
+            min,
+            max,
+        });
+    }
+    Ok(())
+}
+
 impl BoundTransform {
     pub(crate) fn from_bounds(name: &str, min: f64, max: f64) -> Result<Self> {
-        if min.is_nan()
-            || max.is_nan()
-            || min > max
-            || min == f64::INFINITY
-            || max == f64::NEG_INFINITY
-            || (min.is_finite() && max.is_finite() && !(max - min).is_finite())
-        {
-            return Err(FitError::InvalidBounds {
-                name: name.to_owned(),
-                min,
-                max,
-            });
-        }
+        validate_raw_bounds(name, min, max)?;
         match (min.is_finite(), max.is_finite()) {
             (false, false) => Ok(Self::Unconstrained),
             (true, false) => Ok(Self::Lower(min)),
@@ -923,6 +916,7 @@ impl ParamMapping {
             if !p.value.is_finite() {
                 return Err(FitError::NonFiniteInput("initial parameter value"));
             }
+            validate_raw_bounds(name, p.min, p.max)?;
 
             if let Some(tie) = &p.tie {
                 let compiled = match tie {
@@ -1021,9 +1015,17 @@ impl ParamMapping {
                         max: p.max,
                     });
                 }
+                let phi0 = transform.to_latent(p.value);
+                if !phi0.is_finite() {
+                    return Err(FitError::InvalidBounds {
+                        name: name.clone(),
+                        min: p.min,
+                        max: p.max,
+                    });
+                }
                 let free_idx = free_to_param.len();
                 free_to_param.push(idx);
-                initial_phi.push(transform.to_latent(p.value));
+                initial_phi.push(phi0);
                 roles.push(ParamRole::Free {
                     free_idx,
                     transform,
@@ -1405,6 +1407,82 @@ mod tests {
         ));
         assert!(matches!(
             BoundTransform::from_bounds("x", f64::NEG_INFINITY, f64::NEG_INFINITY),
+            Err(FitError::InvalidBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn param_mapping_rejects_unvalidated_struct_bounds_and_latent_overflow() {
+        let req = vec!["a".to_owned(), "b".to_owned()];
+
+        // Fixed parameter with overflowing span or NaN bound
+        let mut params_span = Parameters::new();
+        params_span
+            .insert(Parameter {
+                name: "a".to_owned(),
+                value: 0.0,
+                min: -1e308,
+                max: 1e308,
+                vary: false,
+                tie: None,
+            })
+            .unwrap();
+        params_span.insert(Parameter::new("b", 1.0)).unwrap();
+        assert!(matches!(
+            ParamMapping::compile(&req, &params_span),
+            Err(FitError::InvalidBounds { .. })
+        ));
+
+        let mut params_nan_fixed = Parameters::new();
+        params_nan_fixed
+            .insert(Parameter {
+                name: "a".to_owned(),
+                value: 0.0,
+                min: f64::NAN,
+                max: 1.0,
+                vary: false,
+                tie: None,
+            })
+            .unwrap();
+        params_nan_fixed.insert(Parameter::new("b", 1.0)).unwrap();
+        assert!(matches!(
+            ParamMapping::compile(&req, &params_nan_fixed),
+            Err(FitError::InvalidBounds { .. })
+        ));
+
+        // Tied parameter with inverted min > max bounds
+        let mut params_tied_inv = Parameters::new();
+        params_tied_inv
+            .insert(Parameter {
+                name: "a".to_owned(),
+                value: 1.0,
+                min: 5.0,
+                max: 2.0,
+                vary: false,
+                tie: Some(Tie::Alias("b".to_owned())),
+            })
+            .unwrap();
+        params_tied_inv.insert(Parameter::new("b", 1.0)).unwrap();
+        assert!(matches!(
+            ParamMapping::compile(&req, &params_tied_inv),
+            Err(FitError::InvalidBounds { .. })
+        ));
+
+        // One-sided lower/upper bounds where value - min or max - value overflows to +inf
+        let mut params_lower_ovf = Parameters::new();
+        params_lower_ovf
+            .insert(Parameter {
+                name: "a".to_owned(),
+                value: 1e308,
+                min: -1e308,
+                max: f64::INFINITY,
+                vary: true,
+                tie: None,
+            })
+            .unwrap();
+        params_lower_ovf.insert(Parameter::new("b", 1.0)).unwrap();
+        assert!(matches!(
+            ParamMapping::compile(&req, &params_lower_ovf),
             Err(FitError::InvalidBounds { .. })
         ));
     }

@@ -50,6 +50,10 @@ use crate::component::{Component, ParamSpec};
 use crate::expr::Model;
 use crate::params::ParamId;
 
+/// Upper guard on total spatial finite-difference nodes (`nx` in 1D, `nx * ny` in 2D) so
+/// deserialized untrusted configs cannot trigger multi-gigabyte OOM aborts or `nx * ny` overflow.
+const MAX_PDE_GRID_NODES: usize = 1_048_576;
+
 /// Spatial boundary condition at a domain endpoint ($x_{\min}$, $x_{\max}$, $y_{\min}$, or $y_{\max}$).
 ///
 /// Fluxes use the **outward unit normal** $\mathbf{n}$ ($\partial u / \partial n = -\partial_x u$ at
@@ -671,9 +675,11 @@ fn eval_pde_1d_scalar<S: Scalar, Sys: Pde1DSystem>(
     }
     let nan = S::constant(f64::NAN);
     let (x_min, x_max) = sys.x_domain();
+    let t0 = sys.t0();
     let nx = config.nx;
-    if nx < 3
-        || !(x_min.is_finite() && x_max.is_finite() && x_max > x_min)
+    if !(3..=MAX_PDE_GRID_NODES).contains(&nx)
+        || !t0.is_finite()
+        || !(x_min.is_finite() && x_max.is_finite() && x_max > x_min && (x_max - x_min).is_finite())
         || !(config.dt_max.is_finite() && config.dt_max > 0.0)
         || params.iter().any(|p| !p.value().is_finite())
     {
@@ -688,7 +694,6 @@ fn eval_pde_1d_scalar<S: Scalar, Sys: Pde1DSystem>(
         return;
     }
 
-    let t0 = sys.t0();
     let (bc0_lo, bc0_hi) = sys.boundaries(S::constant(t0), params);
     let periodic =
         matches!(bc0_lo, PdeBoundary::Periodic) && matches!(bc0_hi, PdeBoundary::Periodic);
@@ -705,7 +710,7 @@ fn eval_pde_1d_scalar<S: Scalar, Sys: Pde1DSystem>(
     let x_grid: Vec<f64> = (0..nx).map(|j| (j as f64).mul_add(dx, x_min)).collect();
 
     // Validate & sort valid queries by ascending time t
-    let t_tol = 1e-12 * config.dt_max.max(1.0);
+    let t_tol = 1e-12 * t0.abs().max(1.0);
     let mut order: Vec<usize> = Vec::with_capacity(m);
     let mut t_max = t0;
     for (i, &[xq, tq]) in queries.iter().enumerate() {
@@ -769,7 +774,12 @@ fn eval_pde_1d_scalar<S: Scalar, Sys: Pde1DSystem>(
     // two backward-Euler (omega = 1.0) half-steps of size 0.5 * dt_macro (Rannacher 1984),
     // followed by Crank-Nicolson (omega = 0.5) steps of size dt_macro.
     let n_ran = config.rannacher_steps.min(n_steps);
-    let total_substeps = 2 * n_ran + (n_steps - n_ran);
+    let Some(total_substeps) = n_steps.checked_add(n_ran) else {
+        for &qi in &order[q_cursor..] {
+            out[qi] = nan;
+        }
+        return;
+    };
 
     let z = S::constant(0.0);
     let mut u_prev = vec![z; nx];
@@ -978,6 +988,9 @@ impl<Sys: Pde1DSystem> Pde1DComponent<Sys> {
     /// Evaluate the full spatial profile `(x_grid, u_profile)` at `t_end`.
     #[must_use]
     pub fn eval_grid(&self, t_end: f64, local_params: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        if self.config.nx > MAX_PDE_GRID_NODES {
+            return (Vec::new(), Vec::new());
+        }
         let (x_min, x_max) = self.system.x_domain();
         let nx = self.config.nx.max(3);
         let (bc_lo, bc_hi) = self.system.boundaries(t_end, local_params);
@@ -1079,12 +1092,19 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
     }
     let nan = S::constant(f64::NAN);
     let ((x_min, x_max), (y_min, y_max)) = sys.domain();
+    let t0 = sys.t0();
     let nx = config.nx;
     let ny = config.ny;
+    let Some(n_tot) = ny.checked_mul(nx) else {
+        out.fill(nan);
+        return;
+    };
     if nx < 3
         || ny < 3
-        || !(x_min.is_finite() && x_max.is_finite() && x_max > x_min)
-        || !(y_min.is_finite() && y_max.is_finite() && y_max > y_min)
+        || n_tot > MAX_PDE_GRID_NODES
+        || !t0.is_finite()
+        || !(x_min.is_finite() && x_max.is_finite() && x_max > x_min && (x_max - x_min).is_finite())
+        || !(y_min.is_finite() && y_max.is_finite() && y_max > y_min && (y_max - y_min).is_finite())
         || !(config.dt_max.is_finite() && config.dt_max > 0.0)
         || params.iter().any(|p| !p.value().is_finite())
     {
@@ -1105,7 +1125,6 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
         return;
     }
 
-    let t0 = sys.t0();
     let t0_s = S::constant(t0);
     let (xbc0_lo, xbc0_hi) = sys.x_boundaries(y_min, t0_s, params);
     let (ybc0_lo, ybc0_hi) = sys.y_boundaries(x_min, t0_s, params);
@@ -1133,7 +1152,7 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
     let x_grid: Vec<f64> = (0..nx).map(|ix| (ix as f64).mul_add(dx, x_min)).collect();
     let y_grid: Vec<f64> = (0..ny).map(|iy| (iy as f64).mul_add(dy, y_min)).collect();
 
-    let t_tol = 1e-12 * config.dt_max.max(1.0);
+    let t_tol = 1e-12 * t0.abs().max(1.0);
     let mut order: Vec<usize> = Vec::with_capacity(m);
     let mut t_max = t0;
     for (i, &[xq, yq, tq]) in queries.iter().enumerate() {
@@ -1157,7 +1176,6 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
     }
     order.sort_by(|&a, &b| queries[a][2].total_cmp(&queries[b][2]));
 
-    let n_tot = ny * nx;
     let z = S::constant(0.0);
     let half = S::constant(0.5);
     let two = S::constant(2.0);
@@ -1581,9 +1599,15 @@ impl<Sys: Pde2DSystem> Pde2DComponent<Sys> {
     /// Evaluate the full 2D spatial grid `(x_grid, y_grid, u_row_major)` at `t_end`.
     #[must_use]
     pub fn eval_grid(&self, t_end: f64, local_params: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        if self.config.nx > MAX_PDE_GRID_NODES || self.config.ny > MAX_PDE_GRID_NODES {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
         let ((x_min, x_max), (y_min, y_max)) = self.system.domain();
         let nx = self.config.nx.max(3);
         let ny = self.config.ny.max(3);
+        let Some(n_tot) = ny.checked_mul(nx).filter(|&n| n <= MAX_PDE_GRID_NODES) else {
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
         let (xlo, xhi) = self.system.x_boundaries(y_min, t_end, local_params);
         let (ylo, yhi) = self.system.y_boundaries(x_min, t_end, local_params);
         let per_x = matches!(xlo, PdeBoundary::Periodic) && matches!(xhi, PdeBoundary::Periodic);
@@ -1600,13 +1624,13 @@ impl<Sys: Pde2DSystem> Pde2DComponent<Sys> {
         };
         let x_grid: Vec<f64> = (0..nx).map(|ix| (ix as f64).mul_add(dx, x_min)).collect();
         let y_grid: Vec<f64> = (0..ny).map(|iy| (iy as f64).mul_add(dy, y_min)).collect();
-        let mut queries = Vec::with_capacity(ny * nx);
+        let mut queries = Vec::with_capacity(n_tot);
         for &yv in &y_grid {
             for &xv in &x_grid {
                 queries.push([xv, yv, t_end]);
             }
         }
-        let mut u_out = vec![0.0_f64; ny * nx];
+        let mut u_out = vec![0.0_f64; n_tot];
         eval_pde_2d_scalar(&*self.system, local_params, &queries, &self.config, &mut u_out);
         (x_grid, y_grid, u_out)
     }
@@ -1695,7 +1719,7 @@ macro_rules! pde_1d_component {
         boundaries: |$t_bc:ident, $p_bc:ident| $bc_body:expr,
         reaction: |$x_rxn:ident, $t_rxn:ident, $u_rxn:ident, $p_rxn:ident| $rxn_body:expr $(,)?
     ) => {{
-        #[derive(Debug)]
+        #[derive(Debug, Clone, Copy)]
         struct InlinePde1DSys {
             x_dom_val: (f64, f64),
             t0_val: f64,
@@ -1780,7 +1804,7 @@ macro_rules! pde_2d_component {
         y_boundaries: |$x_ybc:ident, $t_ybc:ident, $p_ybc:ident| $ybc_body:expr,
         reaction: |$x_rxn:ident, $y_rxn:ident, $t_rxn:ident, $u_rxn:ident, $p_rxn:ident| $rxn_body:expr $(,)?
     ) => {{
-        #[derive(Debug)]
+        #[derive(Debug, Clone, Copy)]
         struct InlinePde2DSys {
             dom_val: ((f64, f64), (f64, f64)),
             t0_val: f64,
@@ -1862,4 +1886,52 @@ macro_rules! pde_2d_component {
             },
         )
     }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::component::ParamLinearity;
+
+    #[test]
+    fn pde_components_handle_overflowing_and_invalid_configs() {
+        let comp2d = crate::pde_2d_component!(
+            prefix: "p2_",
+            name: "Heat2D",
+            domain: ((0.0, 1.0), (0.0, 1.0)),
+            t0: 0.0,
+            params: [ParamSpec::new("d", 0.1, ParamLinearity::Nonlinear)],
+            init: |x, y, _p| S::constant((std::f64::consts::PI * x).sin() * (std::f64::consts::PI * y).sin()),
+            diffusivity: |p| (p[0], p[0]),
+            advection: |_p| (S::constant(0.0), S::constant(0.0)),
+            x_boundaries: |_y, _t, _p| (PdeBoundary::Dirichlet(S::constant(0.0)), PdeBoundary::Dirichlet(S::constant(0.0))),
+            y_boundaries: |_x, _t, _p| (PdeBoundary::Dirichlet(S::constant(0.0)), PdeBoundary::Dirichlet(S::constant(0.0))),
+            reaction: |_x, _y, _t, _u, _p| S::constant(0.0),
+        );
+
+        // (65537 * 281_470_681_808_897) wraps to 1 mod 2^64 without checked_mul
+        let ovf_cfg = Pde2DConfig {
+            nx: 65_537,
+            ny: 281_470_681_808_897,
+            dt_max: 0.01,
+            max_steps: 10,
+        };
+        let bad = comp2d.clone().with_config(ovf_cfg);
+        let mut out = [0.0_f64; 1];
+        bad.eval_into(&[[0.5, 0.5, 0.1]], &[0.1], &mut out);
+        assert!(out[0].is_nan());
+        let (xg, yg, ug) = bad.eval_grid(0.1, &[0.1]);
+        assert!(xg.is_empty() && yg.is_empty() && ug.is_empty());
+
+        // Huge dt_max = 1e308 must not treat t = -10.0 < t0 = 0.0 as valid
+        let huge_dt = comp2d.with_config(Pde2DConfig {
+            nx: 5,
+            ny: 5,
+            dt_max: 1e308,
+            max_steps: 10,
+        });
+        let mut out_neg_t = [0.0_f64; 1];
+        huge_dt.eval_into(&[[0.5, 0.5, -10.0]], &[0.1], &mut out_neg_t);
+        assert!(out_neg_t[0].is_nan());
+    }
 }

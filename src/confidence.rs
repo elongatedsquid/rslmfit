@@ -242,9 +242,9 @@ fn resolve_profile_threshold(
     options: &ProfileOptions,
     min_joint_params: usize,
 ) -> Result<(f64, f64, f64, f64)> {
-    if options.joint_params == 0 {
+    if options.joint_params == 0 || options.joint_params > 10_000 {
         return Err(FitError::InvalidConfig(
-            "ProfileOptions::joint_params must be >= 1",
+            "ProfileOptions::joint_params must be in 1..=10_000",
         ));
     }
     let k = options.joint_params.max(min_joint_params);
@@ -263,6 +263,11 @@ fn resolve_profile_threshold(
         let c = crate::special::erf(options.sigma_level * std::f64::consts::FRAC_1_SQRT_2);
         (c, options.sigma_level)
     };
+    if !eq_sigma.is_finite() {
+        return Err(FitError::InvalidConfig(
+            "ProfileOptions threshold overflowed to non-finite",
+        ));
+    }
 
     let p_clamped = confidence.clamp(1e-15, 1.0 - 1e-15);
     let use_f = matches!(eff_objective, Objective::LeastSquares) && scale_covar;
@@ -275,6 +280,11 @@ fn resolve_profile_threshold(
                 .map_err(|_| FitError::InvalidConfig("invalid chi-square degrees of freedom"))?;
             chi2.inverse_cdf(p_clamped)
         };
+        if !crit.is_finite() {
+            return Err(FitError::InvalidConfig(
+                "ProfileOptions threshold overflowed to non-finite",
+            ));
+        }
         Ok((confidence, eq_sigma, crit, crit.sqrt()))
     } else {
         if dof == 0 {
@@ -295,7 +305,13 @@ fn resolve_profile_threshold(
                 .map_err(|_| FitError::InvalidConfig("invalid chi-square degrees of freedom"))?;
             chi2.inverse_cdf(p_clamped)
         };
-        Ok((confidence, eq_sigma, unscaled * s2, unscaled.sqrt()))
+        let scaled = unscaled * s2;
+        if !unscaled.is_finite() || !scaled.is_finite() {
+            return Err(FitError::InvalidConfig(
+                "ProfileOptions threshold overflowed to non-finite",
+            ));
+        }
+        Ok((confidence, eq_sigma, scaled, unscaled.sqrt()))
     }
 }
 
@@ -1316,5 +1332,25 @@ fn build_scaled_tie_eq_constraint(expr: &Tie, target_val: f64, inv_scale: f64) -
                 inv_scale,
             },
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_options_rejects_extreme_overflowing_thresholds() {
+        let huge_sigma = ProfileOptions::default().with_sigma_level(1e200);
+        assert!(matches!(
+            resolve_profile_threshold(4, Some(1.0), true, &Objective::LeastSquares, &huge_sigma, 1),
+            Err(FitError::InvalidConfig(_))
+        ));
+
+        let huge_joint = ProfileOptions::default().with_joint_params(usize::MAX);
+        assert!(matches!(
+            resolve_profile_threshold(4, Some(1.0), true, &Objective::LeastSquares, &huge_joint, 1),
+            Err(FitError::InvalidConfig(_))
+        ));
     }
 }

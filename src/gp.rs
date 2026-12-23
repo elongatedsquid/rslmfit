@@ -2490,6 +2490,9 @@ fn eval_exact_nlml_and_grad<const D: usize>(
         }
     }
 
+    if ky.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
     let chol = Cholesky::new(ky)?;
     let l_ky = chol.unpack();
     let mut log_det_ky = 0.0_f64;
@@ -2591,6 +2594,9 @@ fn eval_fitc_nlml<const D: usize>(
     for i in 0..m {
         kuu[(i, i)] += u_jit;
     }
+    if kuu.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
     let l_u = Cholesky::new(kuu)?.unpack();
 
     let mut kuf = DMatrix::zeros(m, n);
@@ -2598,6 +2604,9 @@ fn eval_fitc_nlml<const D: usize>(
         for i in 0..m {
             kuf[(i, j)] = kernel.eval(&inducing[i], &coords[j]);
         }
+    }
+    if kuf.iter().any(|v| !v.is_finite()) {
+        return None;
     }
     let v_mat = l_u.solve_lower_triangular(&kuf)?;
 
@@ -2621,6 +2630,9 @@ fn eval_fitc_nlml<const D: usize>(
     let mut b_mat = &v_tilde * v_tilde.transpose();
     for r in 0..m {
         b_mat[(r, r)] += 1.0;
+    }
+    if b_mat.iter().any(|v| !v.is_finite()) {
+        return None;
     }
     let l_b = Cholesky::new(b_mat)?.unpack();
     let mut log_det_b = 0.0_f64;
@@ -2730,9 +2742,15 @@ fn build_fitted_exact<X: GpPoint<D>, const D: usize>(
             ky[(j, i)] = kij;
         }
     }
+    if ky.iter().any(|v| !v.is_finite()) {
+        return Err(FitError::NonFiniteEvaluation);
+    }
     let l_ky = Cholesky::new(ky)
         .ok_or(FitError::SingularCovariance)?
         .unpack();
+    if l_ky.iter().any(|v| !v.is_finite()) {
+        return Err(FitError::NonFiniteEvaluation);
+    }
 
     let mut log_det_ky = 0.0_f64;
     for i in 0..n {
@@ -2776,6 +2794,12 @@ fn build_fitted_exact<X: GpPoint<D>, const D: usize>(
 
     let quad = y_vec.dot(&alpha);
     let lml = -0.5 * (n_eff as f64).mul_add(TAU.ln(), quad + log_det_ky + log_det_reml);
+    if !lml.is_finite()
+        || alpha.iter().any(|v| !v.is_finite())
+        || mean_coeffs.iter().any(|v| !v.is_finite())
+    {
+        return Err(FitError::NonFiniteEvaluation);
+    }
 
     Ok(FittedGp {
         kernel,
@@ -2829,15 +2853,24 @@ fn build_fitted_fitc<X: GpPoint<D>, const D: usize>(
     for i in 0..m {
         kuu[(i, i)] += u_jit;
     }
+    if kuu.iter().any(|v| !v.is_finite()) {
+        return Err(FitError::NonFiniteEvaluation);
+    }
     let l_u = Cholesky::new(kuu)
         .ok_or(FitError::SingularCovariance)?
         .unpack();
+    if l_u.iter().any(|v| !v.is_finite()) {
+        return Err(FitError::NonFiniteEvaluation);
+    }
 
     let mut kuf = DMatrix::zeros(m, n);
     for j in 0..n {
         for i in 0..m {
             kuf[(i, j)] = kernel.eval(&inducing[i], &x_train[j]);
         }
+    }
+    if kuf.iter().any(|v| !v.is_finite()) {
+        return Err(FitError::NonFiniteEvaluation);
     }
     let v_mat = l_u
         .solve_lower_triangular(&kuf)
@@ -2864,9 +2897,15 @@ fn build_fitted_fitc<X: GpPoint<D>, const D: usize>(
     for r in 0..m {
         b_mat[(r, r)] += 1.0;
     }
+    if b_mat.iter().any(|v| !v.is_finite()) {
+        return Err(FitError::NonFiniteEvaluation);
+    }
     let l_b = Cholesky::new(b_mat)
         .ok_or(FitError::SingularCovariance)?
         .unpack();
+    if l_b.iter().any(|v| !v.is_finite()) {
+        return Err(FitError::NonFiniteEvaluation);
+    }
 
     let mut log_det_b = 0.0_f64;
     for r in 0..m {
@@ -2919,6 +2958,12 @@ fn build_fitted_fitc<X: GpPoint<D>, const D: usize>(
     let quad = y_vec.dot(&alpha);
     let lml =
         -0.5 * (n_eff as f64).mul_add(TAU.ln(), quad + log_det_lam + log_det_b + log_det_reml);
+    if !lml.is_finite()
+        || gamma_u.iter().any(|v| !v.is_finite())
+        || mean_coeffs.iter().any(|v| !v.is_finite())
+    {
+        return Err(FitError::NonFiniteEvaluation);
+    }
 
     Ok(FittedGp {
         kernel,
@@ -3280,7 +3325,9 @@ impl SplitMix64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{GpKernel, GpMean, build_drift_matrix, eval_exact_nlml_and_grad};
+    use super::{
+        GaussianProcess, GpKernel, GpMean, build_drift_matrix, eval_exact_nlml_and_grad,
+    };
 
     #[test]
     fn exact_nlml_analytical_gradients_match_finite_differences_for_all_kernels_and_means() {
@@ -3409,5 +3456,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gp_fit_with_extreme_unoptimized_variance_returns_error_not_nan() {
+        let gp = GaussianProcess::<1>::new(GpKernel::linear(1e308, 1e308, [0.0]))
+            .with_optimize_hyperparams(false)
+            .with_noise(1e308, false);
+        let res = gp.fit(&[1.0_f64, 2.0, 3.0], &[1.0, 2.0, 3.0]);
+        assert!(res.is_err());
     }
 }

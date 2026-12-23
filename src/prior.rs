@@ -891,8 +891,11 @@ pub(crate) fn add_priors_cost_and_grad(
     if priors.is_empty() {
         return Ok(0.0);
     }
-    let n_total = mapping.n_total();
     let p = grad_out.len();
+    if p == 0 {
+        return eval_priors_cost(priors, mapping, scratch);
+    }
+    let n_total = mapping.n_total();
     let theta = &scratch.theta;
     let m_jac = &scratch.m_jac;
     let mut total = 0.0_f64;
@@ -903,12 +906,14 @@ pub(crate) fn add_priors_cost_and_grad(
                 let idx = mapping
                     .index_of(param)
                     .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
-                let inv_s = 1.0 / sigma;
-                let z = (theta[idx] - mean) * inv_s;
+                let z = (theta[idx] - mean) / sigma;
                 total = 0.5f64.mul_add(z * z, total);
-                let du_dtheta = z * inv_s;
+                let du_dtheta = z / sigma;
                 for (f, g) in grad_out.iter_mut().enumerate() {
-                    *g = du_dtheta.mul_add(m_jac[f * n_total + idx], *g);
+                    let mj = m_jac[f * n_total + idx];
+                    if mj != 0.0 {
+                        *g = du_dtheta.mul_add(mj, *g);
+                    }
                 }
             }
             Prior::HalfNormal { param, sigma } => {
@@ -919,12 +924,14 @@ pub(crate) fn add_priors_cost_and_grad(
                 if x < 0.0 {
                     return Err(FitError::NonFiniteEvaluation);
                 }
-                let inv_s = 1.0 / sigma;
-                let z = x * inv_s;
+                let z = x / sigma;
                 total = 0.5f64.mul_add(z * z, total);
-                let du_dtheta = z * inv_s;
+                let du_dtheta = z / sigma;
                 for (f, g) in grad_out.iter_mut().enumerate() {
-                    *g = du_dtheta.mul_add(m_jac[f * n_total + idx], *g);
+                    let mj = m_jac[f * n_total + idx];
+                    if mj != 0.0 {
+                        *g = du_dtheta.mul_add(mj, *g);
+                    }
                 }
             }
             Prior::LogNormal { param, mu, sigma } => {
@@ -936,12 +943,14 @@ pub(crate) fn add_priors_cost_and_grad(
                     return Err(FitError::NonFiniteEvaluation);
                 }
                 let lx = x.ln();
-                let inv_s = 1.0 / sigma;
-                let z = (lx - mu) * inv_s;
+                let z = (lx - mu) / sigma;
                 total += (0.5 * z).mul_add(z, lx);
-                let du_dtheta = z.mul_add(inv_s, 1.0) / x;
+                let du_dtheta = (1.0 + z / sigma) / x;
                 for (f, g) in grad_out.iter_mut().enumerate() {
-                    *g = du_dtheta.mul_add(m_jac[f * n_total + idx], *g);
+                    let mj = m_jac[f * n_total + idx];
+                    if mj != 0.0 {
+                        *g = du_dtheta.mul_add(mj, *g);
+                    }
                 }
             }
             Prior::StudentT {
@@ -953,14 +962,16 @@ pub(crate) fn add_priors_cost_and_grad(
                 let idx = mapping
                     .index_of(param)
                     .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
-                let inv_s = 1.0 / scale;
                 let d = theta[idx] - mean;
-                let z = d * inv_s;
+                let z = d / scale;
                 let z2_nu = (z * z) / nu;
                 total = (0.5 * (nu + 1.0)).mul_add(z2_nu.ln_1p(), total);
-                let du_dtheta = ((nu + 1.0) * z * inv_s) / (nu * (1.0 + z2_nu));
+                let du_dtheta = ((nu + 1.0) * (z / scale)) / (nu * (1.0 + z2_nu));
                 for (f, g) in grad_out.iter_mut().enumerate() {
-                    *g = du_dtheta.mul_add(m_jac[f * n_total + idx], *g);
+                    let mj = m_jac[f * n_total + idx];
+                    if mj != 0.0 {
+                        *g = du_dtheta.mul_add(mj, *g);
+                    }
                 }
             }
             Prior::Laplace { param, loc, scale } => {
@@ -971,9 +982,12 @@ pub(crate) fn add_priors_cost_and_grad(
                 let d = theta[idx] - loc;
                 let r = d.hypot(eps);
                 total += r / scale;
-                let du_dtheta = d / (scale * r);
+                let du_dtheta = if r > 0.0 { (d / r) / scale } else { 0.0 };
                 for (f, g) in grad_out.iter_mut().enumerate() {
-                    *g = du_dtheta.mul_add(m_jac[f * n_total + idx], *g);
+                    let mj = m_jac[f * n_total + idx];
+                    if mj != 0.0 {
+                        *g = du_dtheta.mul_add(mj, *g);
+                    }
                 }
             }
             Prior::Uniform { param, min, max } => {
@@ -1115,6 +1129,9 @@ pub(crate) fn add_priors_cost_and_grad(
             }
         }
     }
+    if !total.is_finite() || grad_out.iter().any(|g| !g.is_finite()) {
+        return Err(FitError::NonFiniteEvaluation);
+    }
     Ok(total)
 }
 
@@ -1154,8 +1171,11 @@ fn add_priors_normal_equations_inner(
     if priors.is_empty() {
         return Ok(0.0);
     }
-    let n_total = mapping.n_total();
     let p = rhs.len();
+    if p == 0 {
+        return eval_priors_cost(priors, mapping, scratch);
+    }
+    let n_total = mapping.n_total();
     let theta = &scratch.theta;
     let m_jac = &scratch.m_jac;
     let mut total = 0.0_f64;
@@ -1166,14 +1186,21 @@ fn add_priors_normal_equations_inner(
                 let idx = mapping
                     .index_of(param)
                     .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
-                let inv_s = 1.0 / sigma;
-                let r = (mean - theta[idx]) * inv_s; // pseudo-residual (target - model)/sigma
+                let r = (mean - theta[idx]) / sigma; // pseudo-residual (target - model)/sigma
                 total = 0.5f64.mul_add(r * r, total);
                 for c in 0..p {
-                    let jc = inv_s * m_jac[c * n_total + idx];
+                    let mc = m_jac[c * n_total + idx];
+                    if mc == 0.0 {
+                        continue;
+                    }
+                    let jc = mc / sigma;
                     rhs[c] = jc.mul_add(r, rhs[c]);
                     for k in c..p {
-                        let jk = inv_s * m_jac[k * n_total + idx];
+                        let mk = m_jac[k * n_total + idx];
+                        if mk == 0.0 {
+                            continue;
+                        }
+                        let jk = mk / sigma;
                         let v = jc.mul_add(jk, h_mat[(c, k)]);
                         h_mat[(c, k)] = v;
                         h_mat[(k, c)] = v;
@@ -1188,14 +1215,21 @@ fn add_priors_normal_equations_inner(
                 if x < 0.0 {
                     return Err(FitError::NonFiniteEvaluation);
                 }
-                let inv_s = 1.0 / sigma;
-                let r = -x * inv_s;
+                let r = -x / sigma;
                 total = 0.5f64.mul_add(r * r, total);
                 for c in 0..p {
-                    let jc = inv_s * m_jac[c * n_total + idx];
+                    let mc = m_jac[c * n_total + idx];
+                    if mc == 0.0 {
+                        continue;
+                    }
+                    let jc = mc / sigma;
                     rhs[c] = jc.mul_add(r, rhs[c]);
                     for k in c..p {
-                        let jk = inv_s * m_jac[k * n_total + idx];
+                        let mk = m_jac[k * n_total + idx];
+                        if mk == 0.0 {
+                            continue;
+                        }
+                        let jk = mk / sigma;
                         let v = jc.mul_add(jk, h_mat[(c, k)]);
                         h_mat[(c, k)] = v;
                         h_mat[(k, c)] = v;
@@ -1213,17 +1247,23 @@ fn add_priors_normal_equations_inner(
                 let lx = x.ln();
                 let inv_s = 1.0 / sigma;
                 let inv_s2 = inv_s * inv_s;
-                let z = (lx - mu) * inv_s;
+                let z = (lx - mu) / sigma;
                 total += (0.5 * z).mul_add(z, lx);
-                let du = z.mul_add(inv_s, 1.0) / x;
+                let du = (1.0 + z / sigma) / x;
                 // Exact PSD-clamped physical curvature d^2 U / d theta^2 = (1/sigma^2 - 1 - (ln x - mu)/sigma^2) / x^2
                 let x2 = x * x;
-                let d2u = (z.mul_add(-inv_s, inv_s2 - 1.0) / x2).max((inv_s2 / x2) * 1e-6);
+                let d2u = ((inv_s2 - 1.0 - z / sigma) / x2).max((inv_s2 / x2) * 1e-6);
                 for c in 0..p {
                     let mc = m_jac[c * n_total + idx];
+                    if mc == 0.0 {
+                        continue;
+                    }
                     rhs[c] = (-du).mul_add(mc, rhs[c]);
                     for k in c..p {
                         let mk = m_jac[k * n_total + idx];
+                        if mk == 0.0 {
+                            continue;
+                        }
                         let v = (d2u * mc).mul_add(mk, h_mat[(c, k)]);
                         h_mat[(c, k)] = v;
                         h_mat[(k, c)] = v;
@@ -1240,18 +1280,24 @@ fn add_priors_normal_equations_inner(
                     .index_of(param)
                     .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
                 let inv_s = 1.0 / scale;
-                let z = (theta[idx] - mean) * inv_s;
+                let z = (theta[idx] - mean) / scale;
                 let z2_nu = (z * z) / nu;
                 let denom = 1.0 + z2_nu;
                 total = (0.5 * (nu + 1.0)).mul_add(z2_nu.ln_1p(), total);
-                let du = ((nu + 1.0) * z * inv_s) / (nu * denom);
+                let du = ((nu + 1.0) * (z / scale)) / (nu * denom);
                 // IRLS majorizer weight (nu + 1) / (nu * s^2 * (1 + z^2 / nu)) is strictly > 0 everywhere
                 let w_irls = ((nu + 1.0) * inv_s * inv_s) / (nu * denom);
                 for c in 0..p {
                     let mc = m_jac[c * n_total + idx];
+                    if mc == 0.0 {
+                        continue;
+                    }
                     rhs[c] = (-du).mul_add(mc, rhs[c]);
                     for k in c..p {
                         let mk = m_jac[k * n_total + idx];
+                        if mk == 0.0 {
+                            continue;
+                        }
                         let v = (w_irls * mc).mul_add(mk, h_mat[(c, k)]);
                         h_mat[(c, k)] = v;
                         h_mat[(k, c)] = v;
@@ -1266,21 +1312,35 @@ fn add_priors_normal_equations_inner(
                 let inv_b = 1.0 / scale;
                 let d = theta[idx] - loc;
                 let r = d.hypot(eps);
-                total = r.mul_add(inv_b, total);
-                let du = (d * inv_b) / r;
+                total += r / scale;
+                let du = if r > 0.0 { (d / r) / scale } else { 0.0 };
                 // During optimization, use the exact IRLS quadratic majorizer 1 / (b * r) so
                 // steps contract monotonically to `loc` without zig-zagging across the L1 kink;
                 // during covariance estimation, cap at global Laplace precision 1 / b^2.
                 let d2u = if for_covariance {
-                    ((eps * eps * inv_b) / (r * r * r)).min(inv_b * inv_b)
+                    let cap = inv_b * inv_b;
+                    if r > 0.0 {
+                        let ratio = eps / r;
+                        ((ratio * ratio) * (1.0 / scale) / r).min(cap)
+                    } else {
+                        cap
+                    }
+                } else if r > 0.0 {
+                    (1.0 / scale) / r
                 } else {
-                    inv_b / r
+                    f64::INFINITY
                 };
                 for c in 0..p {
                     let mc = m_jac[c * n_total + idx];
+                    if mc == 0.0 {
+                        continue;
+                    }
                     rhs[c] = (-du).mul_add(mc, rhs[c]);
                     for k in c..p {
                         let mk = m_jac[k * n_total + idx];
+                        if mk == 0.0 {
+                            continue;
+                        }
                         let v = (d2u * mc).mul_add(mk, h_mat[(c, k)]);
                         h_mat[(c, k)] = v;
                         h_mat[(k, c)] = v;
@@ -1478,8 +1538,10 @@ fn add_priors_normal_equations_inner(
                         let res = nl.kernel.eval_jet2(&j_in);
                         if res.d2.is_finite() {
                             let h_ck = 0.5 * (res.d2 - diag_d2[c] - diag_d2[k]);
-                            h_prior[(c, k)] = h_ck;
-                            h_prior[(k, c)] = h_ck;
+                            if h_ck.is_finite() {
+                                h_prior[(c, k)] = h_ck;
+                                h_prior[(k, c)] = h_ck;
+                            }
                         }
                     }
                 }
@@ -1496,6 +1558,12 @@ fn add_priors_normal_equations_inner(
                 total += u_val;
             }
         }
+    }
+    if !total.is_finite()
+        || h_mat.iter().any(|v| !v.is_finite())
+        || rhs.iter().any(|v| !v.is_finite())
+    {
+        return Err(FitError::NonFiniteEvaluation);
     }
     Ok(total)
 }
@@ -1730,4 +1798,45 @@ pub(crate) fn append_quadratic_prior_rows(
         }
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::Model;
+    use crate::models::Constant;
+
+    #[test]
+    fn laplace_prior_handles_subnormal_and_extreme_scales_without_nan() {
+        let cst = Constant::new("c_");
+        let p_name = cst.c0();
+        let model = Model::leaf(cst);
+        let mut params = model.make_params().unwrap();
+        params.set(&p_name, 0.0).unwrap();
+        let compiled = model.compile(&params).unwrap();
+        let mapping = compiled.mapping();
+
+        for (scale, phi) in [(1e-320, 0.0), (1e-200, 1e-190), (1e200, 0.0)] {
+            let priors = [Prior::laplace(&p_name, 0.0, scale)];
+            priors[0].validate(mapping).unwrap();
+            let mut scratch = EvalScratch::new(&compiled, 0);
+            mapping.decode_values_and_jacobian(
+                &[phi],
+                &mut scratch.theta,
+                &mut scratch.m_jac,
+                &mut scratch.tie_dual,
+            );
+            let mut grad = [0.0_f64; 1];
+            let cost = add_priors_cost_and_grad(&priors, mapping, &scratch, &mut grad).unwrap();
+            assert!(cost.is_finite() && grad[0].is_finite());
+
+            let mut h_cov = DMatrix::<f64>::zeros(1, 1);
+            let mut rhs = DVector::<f64>::zeros(1);
+            if let Ok(c_cov) =
+                add_priors_covariance_hessian(&priors, mapping, &scratch, &mut h_cov, &mut rhs)
+            {
+                assert!(c_cov.is_finite() && h_cov[(0, 0)].is_finite() && rhs[0].is_finite());
+            }
+        }
+    }
 }

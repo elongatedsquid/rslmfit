@@ -540,6 +540,9 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
             }
             let s_a = &final_rep.cov_phi * a_mat.transpose();
             let asa = &a_mat * &s_a;
+            if a_mat.iter().any(|v| !v.is_finite()) || asa.iter().any(|v| !v.is_finite()) {
+                return Err(FitError::NonFiniteEvaluation);
+            }
             let eig = asa.symmetric_eigen();
             let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
             let tol = max_ev * 1e-13;
@@ -612,7 +615,7 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
                 );
             }
 
-            // Symmetrize
+            // Symmetrize and project onto PSD cone so nullspace cancellation never leaves negative variances
             for r in 0..p {
                 for c_idx in 0..r {
                     let avg = 0.5 * (cov_con[(r, c_idx)] + cov_con[(c_idx, r)]);
@@ -620,7 +623,26 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
                     cov_con[(c_idx, r)] = avg;
                 }
             }
-            final_rep.cov_phi = cov_con;
+            if cov_con.iter().any(|v| !v.is_finite()) {
+                return Err(FitError::NonFiniteEvaluation);
+            }
+            let eig_con = cov_con.symmetric_eigen();
+            let pos_ev_con = DVector::from_iterator(
+                p,
+                eig_con.eigenvalues.iter().map(|&ev| ev.max(0.0)),
+            );
+            let mut cov_psd = &eig_con.eigenvectors
+                * DMatrix::from_diagonal(&pos_ev_con)
+                * eig_con.eigenvectors.transpose();
+            for r in 0..p {
+                cov_psd[(r, r)] = cov_psd[(r, r)].max(0.0);
+                for c_idx in 0..r {
+                    let avg = 0.5 * (cov_psd[(r, c_idx)] + cov_psd[(c_idx, r)]);
+                    cov_psd[(r, c_idx)] = avg;
+                    cov_psd[(c_idx, r)] = avg;
+                }
+            }
+            final_rep.cov_phi = cov_psd;
 
             let mut m_mat = DMatrix::<f64>::zeros(n_total, p);
             for c_idx in 0..p {
@@ -628,7 +650,16 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
                     m_mat[(r, c_idx)] = scratch.m_jac[c_idx * n_total + r];
                 }
             }
-            final_rep.covariance = &m_mat * &final_rep.cov_phi * m_mat.transpose();
+            let mut phys_cov = &m_mat * &final_rep.cov_phi * m_mat.transpose();
+            for r in 0..n_total {
+                phys_cov[(r, r)] = phys_cov[(r, r)].max(0.0);
+                for c_idx in 0..r {
+                    let avg = 0.5 * (phys_cov[(r, c_idx)] + phys_cov[(c_idx, r)]);
+                    phys_cov[(r, c_idx)] = avg;
+                    phys_cov[(c_idx, r)] = avg;
+                }
+            }
+            final_rep.covariance = phys_cov;
             for i in 0..n_total {
                 let si = final_rep.covariance[(i, i)].max(0.0).sqrt();
                 final_rep
@@ -647,8 +678,76 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
             }
             // Recompute leaf & nested composite derived standard errors against constrained covariance
             final_rep.derived = compiled.compute_derived_values(&scratch.theta, &final_rep.covariance);
+            if !final_rep.var_scale.is_finite()
+                || final_rep.reduced_chisq.is_some_and(|v| !v.is_finite())
+                || final_rep.p_value.is_some_and(|v| !v.is_finite())
+                || final_rep.cov_phi.iter().any(|v| !v.is_finite())
+                || final_rep.covariance.iter().any(|v| !v.is_finite())
+                || final_rep.correlation.iter().any(|v| !v.is_finite())
+                || final_rep
+                    .derived
+                    .values()
+                    .any(|dv| !dv.value.is_finite() || !dv.stderr.is_finite())
+            {
+                return Err(FitError::NonFiniteEvaluation);
+            }
         }
 
         Ok(final_rep)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::Model;
+    use crate::models::Constant;
+    use crate::params::Tie;
+    use crate::solvers::TrustRegionLm;
+
+    #[test]
+    fn overflowing_tied_covariance_returns_error_instead_of_non_finite_report() {
+        let c0 = Constant::new("p0_");
+        let c1 = Constant::new("p1_");
+        let n0 = c0.c0();
+        let n1 = c1.c0();
+        let model = Model::leaf(c0) + c1;
+        let mut params = model.make_params().unwrap();
+        params.set(&n0, 0.0).unwrap();
+        params.tie(&n1, Tie::scale(&n0, 1e154)).unwrap();
+
+        let x = [0.0_f64, 1.0, 2.0, 3.0];
+        let y = [1e154_f64, -1e154, 1e154, -1e154];
+        let res = model
+            .fit(&params, &x, &y)
+            .solver(TrustRegionLm::default().with_max_iter(1))
+            .run();
+        if let Ok(rep) = res {
+            assert!(rep.covariance.iter().all(|v| v.is_finite()));
+            assert!(rep.correlation.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn active_equality_constraint_on_collinear_sum_keeps_projected_covariance_psd() {
+        let c0 = Constant::new("p0_");
+        let c1 = Constant::new("p1_");
+        let c2 = Constant::new("p2_");
+        let n0 = c0.c0();
+        let n1 = c1.c0();
+        let model = Model::leaf(c0) + c1 + c2;
+        let mut params = model.make_params().unwrap();
+        params.set(&n0, 2.0).unwrap();
+        params.tie(&n1, Tie::scale(&n0, -3.5)).unwrap();
+
+        let con = Constraint::linear_eq([(&n0, 1.0)], -2.0);
+        let mut al = AugmentedLagrangian::new(TrustRegionLm::default().with_max_iter(10), vec![con]);
+        al.max_outer_iter = 4;
+        let x = [0.0_f64, 1.0, 2.0, 3.0];
+        let y = [100.0_f64, 105.0, 95.0, 100.0];
+        let rep = model.fit(&params, &x, &y).solver(al).run().unwrap();
+        for i in 0..rep.param_names.len() {
+            assert!(rep.covariance[(i, i)] >= 0.0);
+        }
     }
 }

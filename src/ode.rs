@@ -359,7 +359,7 @@ fn integrate_direction<S: Scalar, const D: usize, Sys: OdeSystem<D>>(
         }
         if y_next.iter().any(|v| !v.value().is_finite()) {
             h_mag *= 0.25;
-            if h_mag < 1e-15 {
+            if !h_mag.is_finite() || h_mag < 1e-15 {
                 return false;
             }
             continue;
@@ -367,7 +367,7 @@ fn integrate_direction<S: Scalar, const D: usize, Sys: OdeSystem<D>>(
         let k7 = sys.rhs(S::constant(t_next), &y_next, params);
         if k7.iter().any(|v| !v.value().is_finite()) {
             h_mag *= 0.25;
-            if h_mag < 1e-15 {
+            if !h_mag.is_finite() || h_mag < 1e-15 {
                 return false;
             }
             continue;
@@ -448,7 +448,7 @@ fn integrate_direction<S: Scalar, const D: usize, Sys: OdeSystem<D>>(
         } else {
             let fac = (0.9 * err.powf(-0.25)).clamp(0.1, 0.5);
             h_mag *= fac;
-            if h_mag < 1e-15 {
+            if !h_mag.is_finite() || h_mag < 1e-15 {
                 return false;
             }
         }
@@ -785,7 +785,7 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
             &mut stage_lu,
         ) else {
             h_mag *= 0.25;
-            if h_mag < 1e-15 {
+            if !h_mag.is_finite() || h_mag < 1e-15 {
                 return false;
             }
             continue;
@@ -793,7 +793,7 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
         let f_gamma = sys.rhs(S::constant(t_gamma), &y_gamma, params);
         if f_gamma.iter().any(|v| !v.value().is_finite()) {
             h_mag *= 0.25;
-            if h_mag < 1e-15 {
+            if !h_mag.is_finite() || h_mag < 1e-15 {
                 return false;
             }
             continue;
@@ -823,7 +823,7 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
             &mut stage_lu,
         ) else {
             h_mag *= 0.25;
-            if h_mag < 1e-15 {
+            if !h_mag.is_finite() || h_mag < 1e-15 {
                 return false;
             }
             continue;
@@ -831,7 +831,7 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
         let f_next = sys.rhs(S::constant(t_next), &y_next, params);
         if f_next.iter().any(|v| !v.value().is_finite()) {
             h_mag *= 0.25;
-            if h_mag < 1e-15 {
+            if !h_mag.is_finite() || h_mag < 1e-15 {
                 return false;
             }
             continue;
@@ -862,7 +862,7 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
         let err = (err_sq / (D as f64)).sqrt();
         if !err.is_finite() {
             h_mag *= 0.25;
-            if h_mag < 1e-15 {
+            if !h_mag.is_finite() || h_mag < 1e-15 {
                 return false;
             }
             continue;
@@ -907,7 +907,7 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
         } else {
             let fac = (0.9 * err.powf(-1.0 / 3.0)).clamp(0.1, 0.5);
             h_mag *= fac;
-            if h_mag < 1e-15 {
+            if !h_mag.is_finite() || h_mag < 1e-15 {
                 return false;
             }
         }
@@ -931,6 +931,16 @@ fn eval_requests_scalar<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
         return;
     }
     let t0 = sys.t0();
+    if !t0.is_finite()
+        || !cfg.rtol.is_finite()
+        || cfg.rtol <= 0.0
+        || !cfg.atol.is_finite()
+        || cfg.atol <= 0.0
+        || cfg.initial_step.is_some_and(|h0| !h0.is_finite() || h0 <= 0.0)
+    {
+        out.fill(S::constant(f64::NAN));
+        return;
+    }
     let mut fwd: Vec<(f64, usize, usize)> = Vec::with_capacity(requests.len());
     let mut bwd: Vec<(f64, usize, usize)> = Vec::new();
     let mut fwd_sorted = true;
@@ -1233,4 +1243,57 @@ macro_rules! ode_component {
             InlineOdeSys { t0_val: $t0 },
         )
     }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::component::ParamLinearity;
+
+    #[test]
+    fn ode_component_rejects_bypassed_invalid_config_immediately() {
+        let base = crate::ode_component!(
+            prefix: "ode_",
+            name: "Decay",
+            states: 1,
+            t0: 0.0,
+            params: [ParamSpec::new("k", 0.5, ParamLinearity::Nonlinear)],
+            init: |_p| [S::constant(1.0)],
+            rhs: |_t, y, p| [-p[0] * y[0]],
+        );
+
+        for bad_cfg in [
+            OdeConfig {
+                method: OdeMethod::Dopri5,
+                rtol: 1e-6,
+                atol: 1e-8,
+                max_steps: usize::MAX,
+                initial_step: Some(f64::NAN),
+            },
+            OdeConfig {
+                method: OdeMethod::StiffTrBdf2,
+                rtol: -1.0,
+                atol: 0.0,
+                max_steps: usize::MAX,
+                initial_step: None,
+            },
+            OdeConfig {
+                method: OdeMethod::Dopri5,
+                rtol: f64::INFINITY,
+                atol: 1e-8,
+                max_steps: usize::MAX,
+                initial_step: Some(0.0),
+            },
+        ] {
+            let comp = base.clone().with_config(bad_cfg);
+            let mut out = [0.0_f64; 3];
+            <OdeComponent<1, _> as Component<f64>>::eval_into(
+                &comp,
+                &[0.0, 0.5, 1.0],
+                &[0.5],
+                &mut out,
+            );
+            assert!(out.iter().all(|v| v.is_nan()));
+        }
+    }
 }

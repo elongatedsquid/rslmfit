@@ -198,7 +198,23 @@ impl McmcChain {
             .iter()
             .position(|n| n == name)
             .ok_or_else(|| FitError::UnknownParameter(name.to_owned()))?;
-        let mut col: Vec<f64> = self.samples.iter().map(|s| s[col_idx]).collect();
+        if self.samples.is_empty() {
+            return Err(FitError::InvalidConfig("McmcChain has no retained samples"));
+        }
+        let mut col = Vec::with_capacity(self.samples.len());
+        for s in &self.samples {
+            let Some(&v) = s.get(col_idx) else {
+                return Err(FitError::LengthMismatch {
+                    field: "McmcChain::samples",
+                    expected: self.param_names.len(),
+                    got: s.len(),
+                });
+            };
+            if !v.is_finite() {
+                return Err(FitError::NonFiniteInput("McmcChain::samples"));
+            }
+            col.push(v);
+        }
         col.sort_by(f64::total_cmp);
         Ok(sorted_quantile(&col, q))
     }
@@ -207,24 +223,39 @@ impl McmcChain {
     /// samples and return its exact posterior summary (median, mean, std, credible
     /// intervals, split-$\hat{R}$, and ESS).
     pub fn eval_derived(&self, expr: &Tie) -> Result<McmcParamSummary> {
+        let n_cols = self.param_names.len();
         let idx_of = |name: &str| -> Result<usize> {
             self.param_names
                 .iter()
                 .position(|n| n == name)
                 .ok_or_else(|| FitError::UnknownParameter(name.to_owned()))
         };
+        let get_col = |row: &[f64], idx: usize| -> Result<f64> {
+            row.get(idx).copied().ok_or(FitError::LengthMismatch {
+                field: "McmcChain::samples",
+                expected: n_cols,
+                got: row.len(),
+            })
+        };
+        let push_checked = |vals: &mut Vec<f64>, v: f64| -> Result<()> {
+            if !v.is_finite() {
+                return Err(FitError::NonFiniteEvaluation);
+            }
+            vals.push(v);
+            Ok(())
+        };
         let mut vals = Vec::with_capacity(self.samples.len());
         match expr {
             Tie::Alias(target) => {
                 let idx = idx_of(target)?;
                 for s in &self.samples {
-                    vals.push(s[idx]);
+                    push_checked(&mut vals, get_col(s, idx)?)?;
                 }
             }
             Tie::Scale { target, factor } => {
                 let idx = idx_of(target)?;
                 for s in &self.samples {
-                    vals.push(factor * s[idx]);
+                    push_checked(&mut vals, factor * get_col(s, idx)?)?;
                 }
             }
             Tie::Affine {
@@ -234,7 +265,7 @@ impl McmcChain {
             } => {
                 let idx = idx_of(target)?;
                 for s in &self.samples {
-                    vals.push(scale.mul_add(s[idx], *offset));
+                    push_checked(&mut vals, scale.mul_add(get_col(s, idx)?, *offset))?;
                 }
             }
             Tie::LinearComb { terms, offset } => {
@@ -245,9 +276,9 @@ impl McmcChain {
                 for s in &self.samples {
                     let mut v = *offset;
                     for &(idx, c) in &pairs {
-                        v = c.mul_add(s[idx], v);
+                        v = c.mul_add(get_col(s, idx)?, v);
                     }
-                    vals.push(v);
+                    push_checked(&mut vals, v)?;
                 }
             }
             Tie::Expr(nl) => {
@@ -258,13 +289,9 @@ impl McmcChain {
                 let mut buf = vec![0.0_f64; indices.len()];
                 for s in &self.samples {
                     for (slot, &idx) in indices.iter().enumerate() {
-                        buf[slot] = s[idx];
+                        buf[slot] = get_col(s, idx)?;
                     }
-                    let v = nl.kernel.eval_f64(&buf);
-                    if !v.is_finite() {
-                        return Err(FitError::NonFiniteEvaluation);
-                    }
-                    vals.push(v);
+                    push_checked(&mut vals, nl.kernel.eval_f64(&buf))?;
                 }
             }
         }
@@ -315,7 +342,7 @@ impl McmcChain {
         let n_params = self.param_names.len();
         let n_draws = self.samples.len();
         let mut cov = DMatrix::<f64>::zeros(n_params, n_params);
-        if n_draws < 2 {
+        if n_draws < 2 || self.samples.iter().any(|s| s.len() < n_params) {
             return cov;
         }
         let nf = n_draws as f64;
@@ -963,5 +990,44 @@ impl McmcRng {
         let theta = TAU * u2;
         self.spare_normal = Some(r * theta.sin());
         r * theta.cos()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserialized_malformed_mcmc_chain_never_panics_or_returns_ok_nan() {
+        let empty = McmcChain {
+            param_names: vec!["a".to_owned(), "b".to_owned()],
+            samples: Vec::new(),
+            log_prob: Vec::new(),
+            acceptance_fraction: 0.0,
+            n_walkers: 2,
+            n_steps: 10,
+            burn_in: 5,
+            thin: 1,
+            summaries: BTreeMap::new(),
+            stopped_early: false,
+        };
+        assert!(empty.quantile("a", 0.5).is_err());
+        assert!(empty.eval_derived(&Tie::alias("a")).is_err());
+        assert_eq!(empty.covariance().nrows(), 2);
+
+        let ragged = McmcChain {
+            samples: vec![vec![1.0], vec![2.0]],
+            ..empty
+        };
+        assert!(matches!(
+            ragged.quantile("b", 0.5),
+            Err(FitError::LengthMismatch { .. })
+        ));
+        assert!(matches!(
+            ragged.eval_derived(&Tie::alias("b")),
+            Err(FitError::LengthMismatch { .. })
+        ));
+        let cov = ragged.covariance();
+        assert_eq!((cov.nrows(), cov.ncols()), (2, 2));
     }
 }

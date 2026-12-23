@@ -302,12 +302,20 @@ impl Weights {
                         }
                     }
                 }
-                // Symmetrize floating-point rounding asymmetry before Cholesky
-                let sym = (cov + cov.transpose()) * 0.5;
+                // Symmetrize floating-point rounding asymmetry without `cov + cov^T` overflow
+                let sym = DMatrix::from_fn(m, m, |i, j| {
+                    0.5_f64.mul_add(cov[(j, i)], 0.5 * cov[(i, j)])
+                });
                 let chol = sym.cholesky().ok_or(FitError::InvalidConfig(
                     "Weights::Covariance matrix must be symmetric positive definite",
                 ))?;
-                Ok(ResolvedWeights::Cholesky(chol.l()))
+                let l = chol.l();
+                if l.iter().any(|v| !v.is_finite()) {
+                    return Err(FitError::InvalidConfig(
+                        "Weights::Covariance matrix must be symmetric positive definite",
+                    ));
+                }
+                Ok(ResolvedWeights::Cholesky(l))
             }
             _ => Ok(self
                 .resolve_sqrt_weights(y)?
@@ -432,5 +440,25 @@ impl Loss {
     #[inline]
     pub const fn is_linear(self) -> bool {
         matches!(self, Self::Linear)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covariance_weights_reject_near_max_singular_matrix_without_nan() {
+        let singular_huge = DMatrix::from_row_slice(2, 2, &[1e308, 1e308, 1e308, 1e308]);
+        assert!(matches!(
+            Weights::Covariance(singular_huge).resolve_whitening(&[1.0, 2.0]),
+            Err(FitError::InvalidConfig(_))
+        ));
+
+        let pd_huge = DMatrix::from_row_slice(2, 2, &[1e308, 0.0, 0.0, 1e308]);
+        match Weights::Covariance(pd_huge).resolve_whitening(&[1.0, 2.0]) {
+            Ok(ResolvedWeights::Cholesky(l)) => assert!(l.iter().all(|v| v.is_finite())),
+            other => panic!("expected finite Cholesky factor, got {other:?}"),
+        }
     }
 }

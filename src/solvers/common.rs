@@ -1664,7 +1664,15 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
             m_mat[(r, c)] = scratch.m_jac[c * n_total + r];
         }
     }
-    let covariance = &m_mat * &cov_phi * m_mat.transpose();
+    let mut covariance = &m_mat * &cov_phi * m_mat.transpose();
+    for r in 0..n_total {
+        covariance[(r, r)] = covariance[(r, r)].max(0.0);
+        for c in 0..r {
+            let avg = 0.5 * (covariance[(r, c)] + covariance[(c, r)]);
+            covariance[(r, c)] = avg;
+            covariance[(c, r)] = avg;
+        }
+    }
 
     let mut correlation = DMatrix::<f64>::zeros(n_total, n_total);
     for i in 0..n_total {
@@ -1771,6 +1779,34 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
             .any(|&w| w <= 0.0)
             .then(|| sw.iter().map(|&w| w > 0.0).collect())
     });
+
+    if !total_cost.is_finite()
+        || !data_cost.is_finite()
+        || !objective_cost.is_finite()
+        || !rss.is_finite()
+        || !primary_stat.is_finite()
+        || !effective_dof.is_finite()
+        || !var_scale.is_finite()
+        || condition_number.is_nan()
+        || reduced_chisq.is_some_and(|v| !v.is_finite())
+        || p_value.is_some_and(|v| !v.is_finite())
+        || !r_squared.is_finite()
+        || adj_r_squared.is_some_and(|v| !v.is_finite())
+        || !aic.is_finite()
+        || !bic.is_finite()
+        || aicc.is_some_and(|v| !v.is_finite())
+        || phi.iter().any(|v| !v.is_finite())
+        || scratch.theta[..n_total].iter().any(|v| !v.is_finite())
+        || scratch.m_jac[..n_total * p].iter().any(|v| !v.is_finite())
+        || cov_phi.iter().any(|v| !v.is_finite())
+        || covariance.iter().any(|v| !v.is_finite())
+        || correlation.iter().any(|v| !v.is_finite())
+        || derived
+            .values()
+            .any(|dv| !dv.value.is_finite() || !dv.stderr.is_finite())
+    {
+        return Err(FitError::NonFiniteEvaluation);
+    }
 
     Ok(FitReport {
         compiled: compiled.clone(),
@@ -1918,7 +1954,15 @@ pub fn project_active_free_columns_covariance<X: Copy + Send + Sync + 'static>(
             m_mat[(r, c)] = scratch.m_jac[c * n_total + r];
         }
     }
-    let covariance = &m_mat * &report.cov_phi * m_mat.transpose();
+    let mut covariance = &m_mat * &report.cov_phi * m_mat.transpose();
+    for r in 0..n_total {
+        covariance[(r, r)] = covariance[(r, r)].max(0.0);
+        for c in 0..r {
+            let avg = 0.5 * (covariance[(r, c)] + covariance[(c, r)]);
+            covariance[(r, c)] = avg;
+            covariance[(c, r)] = avg;
+        }
+    }
     let mut correlation = DMatrix::<f64>::zeros(n_total, n_total);
     for i in 0..n_total {
         let si = covariance[(i, i)].max(0.0).sqrt();
