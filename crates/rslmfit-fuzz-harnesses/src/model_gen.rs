@@ -27,6 +27,46 @@ pub struct GeneratedDag1D {
     pub params: Parameters,
 }
 
+impl GeneratedDag1D {
+    /// Return `(x_kink, exclusion_margin)` pairs for every `SplitGaussian` center and
+    /// `CrystalBall` Gaussian/power-law join present in this DAG.
+    pub fn kink_x_coords(&self) -> Vec<(f64, f64)> {
+        model_kink_x_coords(&self.shared_dag, &self.params)
+    }
+}
+
+/// Collect `(x_kink, exclusion_margin)` pairs for `SplitGaussian` and `CrystalBall` leaves
+/// so finite-difference checks skip $C^1$ join discontinuities.
+pub(crate) fn model_kink_x_coords(model: &Model<f64>, params: &Parameters) -> Vec<(f64, f64)> {
+    let mut kinks = Vec::new();
+    for leaf in model.leaves() {
+        let pfx = leaf.prefix();
+        match leaf.kind_name() {
+            "SplitGaussian" => {
+                if let (Ok(mu), Ok(sl), Ok(sr)) = (
+                    params.value(format!("{pfx}center")),
+                    params.value(format!("{pfx}sigma_left")),
+                    params.value(format!("{pfx}sigma_right")),
+                ) {
+                    kinks.push((mu, 0.08 * sl.max(sr).max(1.0)));
+                }
+            }
+            "CrystalBall" => {
+                if let (Ok(mu), Ok(sig), Ok(alpha)) = (
+                    params.value(format!("{pfx}center")),
+                    params.value(format!("{pfx}sigma")),
+                    params.value(format!("{pfx}alpha")),
+                ) {
+                    let join_x = alpha.mul_add(-sig, mu);
+                    kinks.push((join_x, 0.08 * sig.max(1.0)));
+                }
+            }
+            _ => {}
+        }
+    }
+    kinks
+}
+
 #[derive(Debug, Clone)]
 enum LeafKind1D {
     Bortel,
@@ -166,14 +206,13 @@ fn draw_smooth_leaf_param(
     local_name: &str,
 ) -> arbitrary::Result<f64> {
     match (kind, local_name) {
-        (_, "sigma" | "sigma_left" | "sigma_right" | "gamma" | "hwhm" | "alpha" | "tau" | "width"
-            | "temperature" | "kt" | "k_half" | "k_m")
-            if !matches!(kind, LeafKind1D::SkewedGaussian | LeafKind1D::DoniachSunjic) =>
-        {
-            draw_smooth_f64(u, 0.35, 3.5)
-        }
         (LeafKind1D::SkewedGaussian, "gamma") => draw_smooth_f64(u, -2.5, 2.5),
         (LeafKind1D::DoniachSunjic, "alpha") => draw_smooth_f64(u, 0.1, 0.85),
+        (
+            _,
+            "sigma" | "sigma_left" | "sigma_right" | "gamma" | "hwhm" | "alpha" | "tau"
+            | "width" | "temperature" | "kt" | "k_half" | "k_m",
+        ) => draw_smooth_f64(u, 0.25, 4.0),
         (LeafKind1D::PseudoVoigt, "fraction")
         | (LeafKind1D::Hypermet, "tail_fraction") => draw_smooth_f64(u, 0.1, 0.9),
         (LeafKind1D::CrystalBall, "n") => draw_smooth_f64(u, 1.35, 5.0),

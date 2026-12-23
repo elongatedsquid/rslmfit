@@ -14,7 +14,7 @@ use rslmfit::{
     bin_intervals, bin_intervals_2d,
 };
 
-use crate::model_gen::{draw_builtin_leaf_1d, draw_dag_1d};
+use crate::model_gen::{draw_builtin_leaf_1d, draw_dag_1d, model_kink_x_coords};
 use crate::rng::{
     Regime, draw_adversarial_f64, draw_regime, draw_smooth_f64, draw_sorted_grid,
 };
@@ -58,18 +58,23 @@ fn verify_compiled_ad_vs_fd<X: Copy + Send + Sync + 'static>(
         return;
     }
     let mut sc = EvalScratch::new(compiled, m);
-    let Ok(vals_only) = compiled.eval(&mut sc, x, phi) else {
-        return;
-    };
-    let vals0 = vals_only.to_vec();
-    if vals0.iter().any(|v| !v.is_finite() || v.abs() > 1e100) {
-        return;
-    }
+    let vals0 = compiled
+        .eval(&mut sc, x, phi)
+        .unwrap_or_else(|e| panic!("{label}: smooth eval failed: {e}"))
+        .to_vec();
+    assert!(
+        vals0.iter().all(|v| v.is_finite()),
+        "{label}: non-finite smooth eval output: {vals0:?}"
+    );
 
-    let Ok((vals_j, jac_slice)) = compiled.eval_and_jacobian(&mut sc, x, phi) else {
-        return;
-    };
+    let (vals_j, jac_slice) = compiled
+        .eval_and_jacobian(&mut sc, x, phi)
+        .unwrap_or_else(|e| panic!("{label}: smooth eval_and_jacobian failed: {e}"));
     let jac = jac_slice.to_vec();
+    assert!(
+        vals_j.iter().all(|v| v.is_finite()) && jac.iter().all(|v| v.is_finite()),
+        "{label}: non-finite smooth eval_and_jacobian output"
+    );
     for i in 0..m {
         assert_close_tol(
             vals0[i],
@@ -81,11 +86,16 @@ fn verify_compiled_ad_vs_fd<X: Copy + Send + Sync + 'static>(
     }
 
     let mut phi_tmp = phi.to_vec();
-    let mut eval_col = |pv: &[f64]| -> Option<Vec<f64>> {
-        let res = compiled.eval(&mut sc, x, pv).ok()?.to_vec();
-        res.iter()
-            .all(|v| v.is_finite() && v.abs() <= 1e100)
-            .then_some(res)
+    let mut eval_col = |pv: &[f64]| -> Vec<f64> {
+        let res = compiled
+            .eval(&mut sc, x, pv)
+            .unwrap_or_else(|e| panic!("{label}: smooth FD eval failed: {e}"))
+            .to_vec();
+        assert!(
+            res.iter().all(|v| v.is_finite()),
+            "{label}: non-finite smooth FD eval output"
+        );
+        res
     };
     for j in 0..p {
         let p0 = phi[j];
@@ -100,45 +110,64 @@ fn verify_compiled_ad_vs_fd<X: Copy + Send + Sync + 'static>(
         let fm2 = eval_col(&phi_tmp);
         phi_tmp[j] = p0;
 
-        if let (Some(fp1), Some(fm1), Some(fp2), Some(fm2)) = (fp1, fm1, fp2, fm2) {
-            for i in 0..m {
-                let ad = jac[j * m + i];
-                if !ad.is_finite() || ad.abs() > 1e100 {
-                    continue;
-                }
-                let fd = 8.0_f64.mul_add(fp1[i] - fm1[i], fm2[i] - fp2[i]) / (12.0 * h);
-                if !fd.is_finite() || fd.abs() > 1e100 {
-                    continue;
-                }
-                let ulp = 64.0 * f64::EPSILON * vals0[i].abs() / h;
-                assert_close_tol(
-                    ad,
-                    fd,
-                    1e-6 + ulp,
-                    1e-5,
-                    &format!("{label} tape d/dphi[{j}][{i}]"),
-                );
+        for i in 0..m {
+            let ad = jac[j * m + i];
+            if [vals0[i], fp1[i], fm1[i], fp2[i], fm2[i], ad]
+                .into_iter()
+                .any(|v| v.abs() > 1e100)
+            {
+                continue;
             }
+            let fd = 8.0_f64.mul_add(fp1[i] - fm1[i], fm2[i] - fp2[i]) / (12.0 * h);
+            assert!(
+                fd.is_finite(),
+                "{label}: non-finite FD derivative d/dphi[{j}][{i}]: {fd:?}"
+            );
+            if fd.abs() > 1e100 {
+                continue;
+            }
+            let ulp = 64.0 * f64::EPSILON * vals0[i].abs() / h;
+            assert_close_tol(
+                ad,
+                fd,
+                1e-6 + ulp,
+                1e-5,
+                &format!("{label} tape d/dphi[{j}][{i}]"),
+            );
         }
     }
 
-    if let Ok(Some(d2_slice)) = compiled.eval_directional_d2(&mut sc, x, phi, vel) {
+    if let Some(d2_slice) = compiled
+        .eval_directional_d2(&mut sc, x, phi, vel)
+        .unwrap_or_else(|e| panic!("{label}: smooth eval_directional_d2 failed: {e}"))
+    {
         let d2 = d2_slice.to_vec();
-        let h = 1e-5_f64;
+        assert!(
+            d2.iter().all(|v| v.is_finite()),
+            "{label}: non-finite smooth eval_directional_d2 output"
+        );
+        let phi_scale = phi.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let h = 1e-5_f64 * (1.0 + phi_scale);
         let phi_p: Vec<f64> = phi.iter().zip(vel.iter()).map(|(&a, &v)| h.mul_add(v, a)).collect();
         let phi_m: Vec<f64> = phi
             .iter()
             .zip(vel.iter())
             .map(|(&a, &v)| (-h).mul_add(v, a))
             .collect();
-        let jp = match compiled.eval_and_jacobian(&mut sc, x, &phi_p) {
-            Ok((_, slice)) => slice.to_vec(),
-            Err(_) => return,
-        };
-        let jm = match compiled.eval_and_jacobian(&mut sc, x, &phi_m) {
-            Ok((_, slice)) => slice.to_vec(),
-            Err(_) => return,
-        };
+        let jp = compiled
+            .eval_and_jacobian(&mut sc, x, &phi_p)
+            .unwrap_or_else(|e| panic!("{label}: smooth perturbed +h jac failed: {e}"))
+            .1
+            .to_vec();
+        let jm = compiled
+            .eval_and_jacobian(&mut sc, x, &phi_m)
+            .unwrap_or_else(|e| panic!("{label}: smooth perturbed -h jac failed: {e}"))
+            .1
+            .to_vec();
+        assert!(
+            jp.iter().all(|v| v.is_finite()) && jm.iter().all(|v| v.is_finite()),
+            "{label}: non-finite smooth perturbed jac output"
+        );
         {
             for i in 0..m {
                 let mut d1_0 = 0.0_f64;
@@ -149,11 +178,19 @@ fn verify_compiled_ad_vs_fd<X: Copy + Send + Sync + 'static>(
                     d1_p = jp[j * m + i].mul_add(vj, d1_p);
                     d1_m = jm[j * m + i].mul_add(vj, d1_m);
                 }
+                assert!(
+                    d1_0.is_finite() && d1_p.is_finite() && d1_m.is_finite(),
+                    "{label}: non-finite directional derivatives at [{i}]"
+                );
                 if d2[i].abs() > 1e100 || d1_p.abs() > 1e100 || d1_m.abs() > 1e100 {
                     continue;
                 }
                 let fd2 = (d1_p - d1_m) / (2.0 * h);
-                if !fd2.is_finite() || fd2.abs() > 1e100 {
+                assert!(
+                    fd2.is_finite(),
+                    "{label}: non-finite jet2 fd2[{i}]: {fd2:?}"
+                );
+                if fd2.abs() > 1e100 {
                     continue;
                 }
                 let ulp2 = 64.0 * f64::EPSILON * d1_0.abs() / h;
@@ -443,8 +480,17 @@ fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
         vel.push(draw_smooth_f64(u, -0.5, 0.5)?);
     }
 
+    let kinks = dag_gen.kink_x_coords();
+    let xs_fd: Vec<f64> = xs
+        .iter()
+        .copied()
+        .filter(|&xi| kinks.iter().all(|&(kx, margin)| (xi - kx).abs() >= margin))
+        .collect();
+
     check_cse_equivalence(&cd, &ct, &xs, &phi, &vel);
-    verify_compiled_ad_vs_fd(&cd, &xs, &phi, &vel, "DAG1D");
+    if !xs_fd.is_empty() {
+        verify_compiled_ad_vs_fd(&cd, &xs_fd, &phi, &vel, "DAG1D");
+    }
     check_jointly_linear_invariance(u, &cd, &xs, &phi, "DAG1D")?;
 
     // 2. Scalar ops (+ - * /), Iterator::sum, and Tie-aware is_jointly_linear
@@ -459,13 +505,25 @@ fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
         sum_terms.push(leaf);
     }
     let summed: Model<f64> = sum_terms.into_iter().sum();
+    let sum_kinks = model_kink_x_coords(&summed, &sum_params);
+    let sum_xs_fd: Vec<f64> = xs
+        .iter()
+        .copied()
+        .filter(|&xi| {
+            sum_kinks
+                .iter()
+                .all(|&(kx, margin)| (xi - kx).abs() >= margin)
+        })
+        .collect();
     let c_scale = draw_smooth_f64(u, 0.5, 2.5)?;
     let c_shift = draw_smooth_f64(u, -2.0, 2.0)?;
     let scalar_expr = (c_shift + (c_scale * summed.clone())) - (summed / (c_scale + 1.0));
     let sc_compiled = scalar_expr.compile(&sum_params).expect("scalar expr compiles");
     let sphi = sc_compiled.initial_phi().to_vec();
     let svel = vec![0.15_f64; sc_compiled.n_free()];
-    verify_compiled_ad_vs_fd(&sc_compiled, &xs, &sphi, &svel, "ScalarSum");
+    if !sum_xs_fd.is_empty() {
+        verify_compiled_ad_vs_fd(&sc_compiled, &sum_xs_fd, &sphi, &svel, "ScalarSum");
+    }
     check_jointly_linear_invariance(u, &sc_compiled, &xs, &sphi, "ScalarSum")?;
 
     // Also check linear Tie preservation inside is_jointly_linear

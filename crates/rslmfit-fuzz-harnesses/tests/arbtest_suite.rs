@@ -303,7 +303,7 @@ fn arbtest_t02_serde_wire() {
 
 #[test]
 fn test_target04_empty_and_short_slices() {
-    for slice in [&[][..], &[0_u8][..], &[0xFF_u8; 3][..]] {
+    for slice in [&[][..], &[0_u8][..], &[0xFF_u8; 2][..], &[0xFF_u8; 3][..]] {
         let mut u = Unstructured::new(slice);
         let _ = fuzz_models_and_components(&mut u);
     }
@@ -311,7 +311,7 @@ fn test_target04_empty_and_short_slices() {
 
 #[test]
 fn test_target05_empty_and_short_slices() {
-    for slice in [&[][..], &[0_u8][..], &[0xFF_u8; 3][..]] {
+    for slice in [&[][..], &[0_u8][..], &[0xFF_u8; 2][..], &[0xFF_u8; 3][..]] {
         let mut u = Unstructured::new(slice);
         let _ = fuzz_dag_tape_and_operators(&mut u);
     }

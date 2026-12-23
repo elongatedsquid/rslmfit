@@ -115,29 +115,37 @@ fn verify_component_smooth<X: Copy + Send + Sync + 'static>(
 
     if has_jac {
         for i in 0..m {
-            if out[i].is_finite() && out_j[i].is_finite() {
-                assert_close_with_tol(
-                    out[i],
-                    out_j[i],
-                    1e-12,
-                    1e-12,
-                    &format!("{label} eval vs eval_and_jacobian[{i}]"),
-                );
-            }
+            assert!(
+                out[i].is_finite() && out_j[i].is_finite(),
+                "{label} non-finite eval/eval_and_jacobian[{i}]: eval={:?}, jac_val={:?}",
+                out[i],
+                out_j[i]
+            );
+            assert_close_with_tol(
+                out[i],
+                out_j[i],
+                1e-12,
+                1e-12,
+                &format!("{label} eval vs eval_and_jacobian[{i}]"),
+            );
         }
     }
 
     if has_jet {
         for i in 0..m {
-            if out[i].is_finite() && out_jet[i].val.is_finite() {
-                assert_close_with_tol(
-                    out[i],
-                    out_jet[i].val,
-                    1e-12,
-                    1e-12,
-                    &format!("{label} eval vs jet2.val[{i}]"),
-                );
-            }
+            assert!(
+                out[i].is_finite() && out_jet[i].val.is_finite(),
+                "{label} non-finite eval/jet2.val[{i}]: eval={:?}, jet_val={:?}",
+                out[i],
+                out_jet[i].val
+            );
+            assert_close_with_tol(
+                out[i],
+                out_jet[i].val,
+                1e-12,
+                1e-12,
+                &format!("{label} eval vs jet2.val[{i}]"),
+            );
         }
     }
 
@@ -170,15 +178,27 @@ fn verify_component_smooth<X: Copy + Send + Sync + 'static>(
 
             for i in 0..m {
                 let vals = [f_tmp[i], fp1[i], fm1[i], fp2[i], fm2[i]];
-                if vals.iter().any(|v| !v.is_finite() || v.abs() > 1e100) {
-                    continue;
-                }
+                assert!(
+                    vals.iter().all(|v| v.is_finite()),
+                    "{label} non-finite FD stencil for d/d({})[{i}]: {vals:?}",
+                    spec.name
+                );
                 let ad = jac[j * m + i];
-                if !ad.is_finite() || ad.abs() > 1e100 {
+                assert!(
+                    ad.is_finite(),
+                    "{label} non-finite analytic Jacobian d/d({})[{i}]: {ad:?}",
+                    spec.name
+                );
+                if vals.iter().any(|v| v.abs() > 1e100) || ad.abs() > 1e100 {
                     continue;
                 }
                 let fd = 8.0_f64.mul_add(fp1[i] - fm1[i], fm2[i] - fp2[i]) / (12.0 * h);
-                if !fd.is_finite() || fd.abs() > 1e100 {
+                assert!(
+                    fd.is_finite(),
+                    "{label} non-finite FD derivative d/d({})[{i}]: {fd:?}",
+                    spec.name
+                );
+                if fd.abs() > 1e100 {
                     continue;
                 }
                 let ulp_floor = 64.0 * f64::EPSILON * f_tmp[i].abs() / h;
@@ -202,19 +222,25 @@ fn verify_component_smooth<X: Copy + Send + Sync + 'static>(
                 acc = jac[j * m + i].mul_add(local_v[j], acc);
             }
             *d1_slot = acc;
-            if out_jet[i].d1.is_finite() && acc.is_finite() && acc.abs() <= 1e100 {
+            assert!(
+                out_jet[i].d1.is_finite() && acc.is_finite(),
+                "{label} non-finite jet2.d1/J*v[{i}]: jet.d1={:?}, acc={acc:?}",
+                out_jet[i].d1
+            );
+            if acc.abs() <= 1e100 && out_jet[i].d1.abs() <= 1e100 {
                 let ulp_d1 = 64.0 * f64::EPSILON * out[i].abs();
                 assert_close_with_tol(
                     out_jet[i].d1,
                     acc,
-                    1e-11 + ulp_d1,
-                    1e-11,
+                    1e-12 + ulp_d1,
+                    1e-12,
                     &format!("{label} jet2.d1 vs J*v[{i}]"),
                 );
             }
         }
 
-        let h = 1e-5;
+        let p_norm = local_p.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let h = 1e-5_f64 * (1.0 + p_norm);
         let can_perturb = (0..k).all(|j| {
             let spec = comp.param_specs()[j];
             let pp = (0.5 * local_a[j]).mul_add(h * h, local_v[j].mul_add(h, local_p[j]));
@@ -246,17 +272,16 @@ fn verify_component_smooth<X: Copy + Send + Sync + 'static>(
                         d1_m = jm[j * m + i].mul_add(vm, d1_m);
                     }
                     let jd2 = out_jet[i].d2;
-                    if !jd2.is_finite()
-                        || !d1_p.is_finite()
-                        || !d1_m.is_finite()
-                        || jd2.abs() > 1e100
-                        || d1_p.abs() > 1e100
-                        || d1_m.abs() > 1e100
-                    {
+                    assert!(
+                        jd2.is_finite() && d1_p.is_finite() && d1_m.is_finite(),
+                        "{label} non-finite jet2.d2 inputs[{i}]: jd2={jd2:?}, d1_p={d1_p:?}, d1_m={d1_m:?}"
+                    );
+                    if jd2.abs() > 1e100 || d1_p.abs() > 1e100 || d1_m.abs() > 1e100 {
                         continue;
                     }
                     let fd2 = (d1_p - d1_m) / (2.0 * h);
-                    if !fd2.is_finite() || fd2.abs() > 1e100 {
+                    assert!(fd2.is_finite(), "{label} non-finite jet2 fd2[{i}]: {fd2:?}");
+                    if fd2.abs() > 1e100 {
                         continue;
                     }
                     let ulp2 = 64.0 * f64::EPSILON * dir_d1[i].abs() / h;
@@ -277,9 +302,11 @@ fn verify_component_smooth<X: Copy + Send + Sync + 'static>(
         let val0 = (bspec.spec.eval)(local_p);
         let mut grad = vec![0.0_f64; k];
         (bspec.spec.grad)(local_p, &mut grad);
-        if !val0.is_finite() {
-            continue;
-        }
+        assert!(
+            val0.is_finite() && grad.iter().all(|g| g.is_finite()),
+            "{label}.{} non-finite derived value/grad: val={val0:?}, grad={grad:?}",
+            bspec.spec.name
+        );
         for j in 0..k {
             let p0 = local_p[j];
             let spec = comp.param_specs()[j];
@@ -334,15 +361,22 @@ fn verify_x_deriv_1d(comp: &dyn Component<f64>, x: &[f64], local_p: &[f64]) {
     let mut eval_out = vec![0.0_f64; m];
     comp.eval_into(x, local_p, &mut eval_out);
     for i in 0..m {
-        if eval_out[i].is_finite() && out_v[i].is_finite() {
-            assert_close_with_tol(
-                eval_out[i],
-                out_v[i],
-                1e-12,
-                1e-12,
-                &format!("{} eval_x_deriv val[{i}]", comp.kind_name()),
-            );
-        }
+        assert!(
+            eval_out[i].is_finite() && out_v[i].is_finite() && df_dx[i].is_finite(),
+            "{} non-finite eval_x_deriv[{i}] at x={}: eval={:?}, out_v={:?}, df_dx={:?}",
+            comp.kind_name(),
+            x[i],
+            eval_out[i],
+            out_v[i],
+            df_dx[i]
+        );
+        assert_close_with_tol(
+            eval_out[i],
+            out_v[i],
+            1e-12,
+            1e-12,
+            &format!("{} eval_x_deriv val[{i}]", comp.kind_name()),
+        );
         let xi = x[i];
         if let Some(fd) = central_fd_4pt(
             |t| {
@@ -351,8 +385,7 @@ fn verify_x_deriv_1d(comp: &dyn Component<f64>, x: &[f64], local_p: &[f64]) {
                 buf[0]
             },
             xi,
-        ) && df_dx[i].is_finite()
-            && df_dx[i].abs() <= 1e100
+        ) && df_dx[i].abs() <= 1e100
         {
             let h = 1e-6 * (1.0 + xi.abs());
             let ulp_floor = 64.0 * f64::EPSILON * eval_out[i].abs() / h;
@@ -395,9 +428,10 @@ fn smooth_1d_grid_for_leaf(
     };
 
     // Shift individual points away from piecewise C1/C2 kinks so 4-pt FD stays smooth.
-    if kind == "SplitGaussian" && local_p.len() >= 2 {
+    if kind == "SplitGaussian" && local_p.len() >= 4 {
         let mu = local_p[1];
-        xs.retain(|&xi| (xi - mu).abs() >= 0.08);
+        let margin = 0.08 * local_p[2].max(local_p[3]).max(1.0);
+        xs.retain(|&xi| (xi - mu).abs() >= margin);
     } else if kind == "CrystalBall" && local_p.len() >= 4 {
         let join_x = local_p[3].mul_add(-local_p[2], local_p[1]);
         xs.retain(|&xi| (xi - join_x).abs() >= 0.08 * local_p[2].max(1.0));
