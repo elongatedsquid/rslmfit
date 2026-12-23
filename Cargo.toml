@@ -9,11 +9,17 @@ repository = "https://github.com/elongatedsquid/rslmfit"
 documentation = "https://docs.rs/rslmfit"
 keywords = ["curve-fitting", "optimization", "levenberg-marquardt", "spectroscopy", "autodiff"]
 categories = ["mathematics", "science", "algorithms"]
+exclude = ["crates/", "fuzz/", "docs/"]
+
+[workspace]
+members = [".", "crates/rslmfit-fuzz-harnesses"]
+exclude = ["fuzz"]
 
 [features]
 default = ["parallel", "serde"]
 parallel = ["dep:rayon"]
 serde = ["dep:serde", "nalgebra/serde-serialize"]
+fuzz-internals = []
 
 [package.metadata.docs.rs]
 all-features = true

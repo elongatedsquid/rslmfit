@@ -1,0 +1,22 @@
+[package]
+name = "rslmfit-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+arbitrary = "1"
+libfuzzer-sys = "0.4"
+rslmfit-fuzz-harnesses = { path = "../crates/rslmfit-fuzz-harnesses" }
+
+[[bin]]
+name = "special_and_autodiff"
+path = "fuzz_targets/special_and_autodiff.rs"
+test = false
+doc = false
+bench = false

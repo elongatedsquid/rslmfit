@@ -137,6 +137,11 @@ pub mod solvers;
 pub mod special;
 pub mod tape;
 
+#[cfg(feature = "fuzz-internals")]
+#[doc(hidden)]
+#[path = "fuzz_internals.rs"]
+pub mod __fuzz_internals;
+
 pub use autodiff::{Dual, Jet2, Scalar};
 pub use batch::BatchConfig;
 pub use bootstrap::{BootstrapConfig, BootstrapMethod, BootstrapParamSummary, BootstrapResult};

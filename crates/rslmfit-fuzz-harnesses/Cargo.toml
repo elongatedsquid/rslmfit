@@ -1,0 +1,42 @@
+[package]
+name = "rslmfit-fuzz-harnesses"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Structure-aware differential and totality fuzz harnesses for rslmfit"
+license = "GPL-3.0-only"
+
+[features]
+default = ["parallel", "serde"]
+parallel = ["rslmfit/parallel"]
+serde = ["rslmfit/serde", "dep:serde", "dep:serde_json"]
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+nalgebra = "0.35.0"
+rslmfit = { path = "../..", default-features = false, features = ["fuzz-internals"] }
+serde = { version = "1.0.229", features = ["derive"], optional = true }
+serde_json = { version = "1.0.154", optional = true }
+
+[dev-dependencies]
+arbtest = "0.3"
+
+[lints.clippy]
+complexity = "deny"
+correctness = "deny"
+nursery = "deny"
+perf = "deny"
+style = "deny"
+suspicious = "deny"
+use_debug = { level = "allow", priority = 1 }
+single_call_fn = { level = "allow", priority = 1 }
+cognitive_complexity = { level = "allow", priority = 1 }
+multiple_crate_versions = { level = "allow", priority = 1 }
+
+[lints.rust]
+missing_debug_implementations = "deny"
+missing_docs = "deny"
+redundant_imports = "deny"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unnameable_types = "deny"
