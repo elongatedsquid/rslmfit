@@ -321,7 +321,7 @@ fn check_cse_equivalence(
 fn free_to_param_indices<X: Copy + Send + Sync + 'static>(
     compiled: &CompiledModel<X>,
     phi_base: &[f64],
-) -> Vec<usize> {
+) -> Vec<Option<usize>> {
     let map = compiled.mapping();
     let n_free = map.n_free();
     let n_total = map.n_total();
@@ -331,7 +331,7 @@ fn free_to_param_indices<X: Copy + Send + Sync + 'static>(
     map.decode_values_and_jacobian(phi_base, &mut theta, &mut m_jac, &mut tie_dual);
 
     let src = compiled.source_params();
-    let mut out = vec![0_usize; n_free];
+    let mut out = vec![None; n_free];
     for name in src.names() {
         let Some(p_entry) = src.get(name.as_str()) else {
             continue;
@@ -344,7 +344,7 @@ fn free_to_param_indices<X: Copy + Send + Sync + 'static>(
         {
             for free_i in 0..n_free {
                 if m_jac[free_i * n_total + pi] != 0.0 {
-                    out[free_i] = pi;
+                    out[free_i] = Some(pi);
                     break;
                 }
             }
@@ -369,7 +369,10 @@ fn check_jointly_linear_invariance<X: Copy + Send + Sync + 'static>(
     // Candidate linear subsets: each individual free param + maximal jointly linear set + a random pair.
     let mut candidates: Vec<Vec<usize>> = Vec::new();
     let mut indiv_linear_free = Vec::new();
-    for (free_i, &param_i) in free_to_param.iter().enumerate() {
+    for (free_i, param_opt) in free_to_param.iter().enumerate() {
+        let Some(param_i) = *param_opt else {
+            continue;
+        };
         if is_jointly_linear(compiled, &[param_i]) {
             indiv_linear_free.push(free_i);
             candidates.push(vec![free_i]);
@@ -378,9 +381,11 @@ fn check_jointly_linear_invariance<X: Copy + Send + Sync + 'static>(
     if indiv_linear_free.len() >= 2 {
         let param_indices: Vec<usize> = indiv_linear_free
             .iter()
-            .map(|&fi| free_to_param[fi])
+            .filter_map(|&fi| free_to_param[fi])
             .collect();
-        if is_jointly_linear(compiled, &param_indices) {
+        if param_indices.len() == indiv_linear_free.len()
+            && is_jointly_linear(compiled, &param_indices)
+        {
             candidates.push(indiv_linear_free.clone());
         }
         // Check a random 2-parameter subset too
@@ -388,8 +393,9 @@ fn check_jointly_linear_invariance<X: Copy + Send + Sync + 'static>(
         let i1 = u.int_in_range(0..=indiv_linear_free.len() - 1)?;
         if i0 != i1 {
             let pair_f = vec![indiv_linear_free[i0], indiv_linear_free[i1]];
-            let pair_p = vec![free_to_param[pair_f[0]], free_to_param[pair_f[1]]];
-            if is_jointly_linear(compiled, &pair_p) {
+            if let (Some(p0), Some(p1)) = (free_to_param[pair_f[0]], free_to_param[pair_f[1]])
+                && is_jointly_linear(compiled, &[p0, p1])
+            {
                 candidates.push(pair_f);
             }
         }

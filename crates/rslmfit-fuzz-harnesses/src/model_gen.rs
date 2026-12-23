@@ -3,11 +3,11 @@
 
 use arbitrary::Unstructured;
 use rslmfit::models::{
-    BSpline, BiExponential, Bortel, BoundaryMode, Chebyshev, Constant, CrystalBall, DampedSine,
-    DoniachSunjic, ErfcStep, Exponential, Fano, FermiDirac, Gaussian, Hill, Hypermet, Linear,
-    LogPolynomial, LogisticStep, Lorentzian, MichaelisMenten, Moffat, PearsonVII, Planck,
+    BSpline, BiExponential, Bortel, BoseEinstein, BoundaryMode, Chebyshev, Constant, CrystalBall,
+    DampedSine, DoniachSunjic, ErfcStep, Exponential, Fano, FermiDirac, Gaussian, Hill, Hypermet,
+    Linear, LogPolynomial, LogisticStep, Lorentzian, MichaelisMenten, Moffat, PearsonVII, Planck,
     Polynomial, PowerLaw, PseudoVoigt, Quadratic, ResolutionCurve, Sine, SkewedGaussian,
-    SplitGaussian, StretchedExponential, StudentsTPeak, Voigt, BoseEinstein,
+    SplitGaussian, StretchedExponential, StudentsTPeak, Voigt,
 };
 use rslmfit::{BinaryOp, Model, Parameter, Parameters};
 

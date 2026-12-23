@@ -9,8 +9,8 @@ use rslmfit::models::{
     BSpline, BoundaryMode, Gaussian, Gaussian2D, TensorBSpline2D,
 };
 use rslmfit::{
-    Component, Extrapolation, FdComponent, FdMode, FixedCurve, Jet2, MapDomain, Model,
-    ParamLinearity, ParamSpec, dual_component,
+    AnalyticKernel, Component, Dual, DualComponent, Extrapolation, FdComponent, FdMode,
+    FixedCurve, Jet2, MapDomain, Model, ParamLinearity, ParamSpec, Scalar, dual_component,
 };
 
 use crate::model_gen::draw_builtin_leaf_1d_by_tag;
@@ -653,8 +653,14 @@ fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     let dy = u.int_in_range(0_usize..=3)?;
     let nx = dx + 1 + u.int_in_range(0_usize..=2)?;
     let ny = dy + 1 + u.int_in_range(0_usize..=2)?;
+    let ts_mode = if u.arbitrary::<bool>()? {
+        BoundaryMode::Zero
+    } else {
+        BoundaryMode::Clamp
+    };
     let ts = TensorBSpline2D::uniform("ts_", -4.0, 4.0, nx, dx, -4.0, 4.0, ny, dy)
-        .expect("valid TensorBSpline2D");
+        .expect("valid TensorBSpline2D")
+        .with_boundary_mode(ts_mode);
     let ones_2d = vec![1.0_f64; ts.n_basis()];
     let mut pou_2d = vec![0.0_f64; pts_2d.len()];
     ts.eval_into(&pts_2d, &ones_2d, &mut pou_2d);
@@ -664,10 +670,36 @@ fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
             "TensorBSpline2D partition of unity violated at {pt:?}: sum={sum_b:?}"
         );
     }
+    let oob_2d = [[-5.5_f64, 0.0], [0.0, 5.5], [-5.5, 5.5]];
+    let mut oob_2d_out = [0.0_f64; 3];
+    ts.eval_into(&oob_2d, &ones_2d, &mut oob_2d_out);
+    match ts_mode {
+        BoundaryMode::Zero => assert!(oob_2d_out.iter().all(|&v| v == 0.0)),
+        BoundaryMode::Clamp => {
+            assert!(oob_2d_out.iter().all(|&v| (v - 1.0).abs() <= 1e-12));
+        }
+    }
     let tp = draw_smooth_vec(u, ts.n_basis(), -2.0, 2.0)?;
     let tv = draw_smooth_vec(u, ts.n_basis(), -1.0, 1.0)?;
     let ta = draw_smooth_vec(u, ts.n_basis(), -1.0, 1.0)?;
+    // Keep FD checks strictly on interior points `pts_2d` in [-3.8, 3.8]^2 where Clamp is smooth.
     verify_component_smooth(&ts, &pts_2d, &tp, &tv, &ta, 1e-6, 1e-5);
+    // Also exercise out-of-domain evaluation paths without FD assertions.
+    let mut oob_j_val = [0.0_f64; 3];
+    let mut oob_jac = vec![0.0_f64; ts.n_basis() * 3];
+    let mut oob_jet = [Jet2::constant(0.0); 3];
+    let tp_jets: Vec<Jet2> = (0..ts.n_basis())
+        .map(|i| Jet2::new(tp[i], tv[i], ta[i]))
+        .collect();
+    assert!(ts.eval_and_jacobian_into(&oob_2d, &tp, &mut oob_j_val, &mut oob_jac));
+    assert!(ts.eval_jet2_into(&oob_2d, &tp_jets, &mut oob_jet));
+    assert!(
+        oob_j_val.iter().all(|v| v.is_finite())
+            && oob_jac.iter().all(|v| v.is_finite())
+            && oob_jet
+                .iter()
+                .all(|j| j.val.is_finite() && j.d1.is_finite() && j.d2.is_finite())
+    );
 
     // 4. Component adapters: DualComponent, FdComponent (Forward/Central/Ridders), MapDomain, FixedCurve
     let dc = dual_component!(
@@ -689,6 +721,88 @@ fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     let da = draw_smooth_vec(u, 3, -1.0, 1.0)?;
     let x_adapt = draw_sorted_grid(u, m.min(12), -3.0, 3.0, 0.05)?;
     verify_component_smooth(&dc, &x_adapt, &dp, &dv, &da, 1e-6, 1e-5);
+
+    // Explicit custom AnalyticKernel implementation wrapped in DualComponent.
+    #[derive(Debug)]
+    struct CustomAnalyticExp;
+
+    impl CustomAnalyticExp {
+        fn eval_generic<S: Scalar>(x: f64, p: &[S]) -> S {
+            let z = p[1].mul_add(S::constant(x), p[2]);
+            p[0] * (-(z * z)).exp()
+        }
+    }
+
+    impl AnalyticKernel<f64> for CustomAnalyticExp {
+        fn eval_f64(&self, x: f64, params: &[f64]) -> f64 {
+            Self::eval_generic(x, params)
+        }
+
+        fn eval_dual(&self, x: f64, params: &[Dual]) -> Dual {
+            Self::eval_generic(x, params)
+        }
+
+        fn eval_jet2(&self, x: f64, params: &[Jet2]) -> Jet2 {
+            Self::eval_generic(x, params)
+        }
+    }
+
+    let ak_comp = DualComponent::new(
+        "ak_",
+        "CustomAnalyticExp",
+        vec![
+            ParamSpec::new("a", 1.0, ParamLinearity::Linear),
+            ParamSpec::new("b", 0.5, ParamLinearity::Nonlinear),
+            ParamSpec::new("c", 0.2, ParamLinearity::Nonlinear),
+        ],
+        CustomAnalyticExp,
+    );
+    verify_component_smooth(&ak_comp, &x_adapt, &dp, &dv, &da, 1e-6, 1e-5);
+
+    // Cross-check a built-in component's analytic Jacobian against FdComponent(FdMode::Ridders).
+    let g_ref = Gaussian::new("gr_");
+    let g_p = vec![
+        draw_smooth_f64(u, 0.5, 5.0)?,
+        draw_smooth_f64(u, -2.0, 2.0)?,
+        draw_smooth_f64(u, 0.4, 3.0)?,
+    ];
+    let g_ridders = FdComponent::new(
+        "gr_rid_",
+        "GaussianRidders",
+        g_ref.param_specs().to_vec(),
+        move |xs_in: &[f64], p: &[f64], out: &mut [f64]| {
+            g_ref.eval_into(xs_in, p, out);
+        },
+    )
+    .with_fd_mode(FdMode::Ridders);
+    let g_analytic = Gaussian::new("gr_");
+    let mn = x_adapt.len();
+    let mut g_val_a = vec![0.0_f64; mn];
+    let mut g_jac_a = vec![0.0_f64; 3 * mn];
+    let mut g_val_r = vec![0.0_f64; mn];
+    let mut g_jac_r = vec![0.0_f64; 3 * mn];
+    assert!(g_analytic.eval_and_jacobian_into(&x_adapt, &g_p, &mut g_val_a, &mut g_jac_a));
+    assert!(g_ridders.eval_and_jacobian_into(&x_adapt, &g_p, &mut g_val_r, &mut g_jac_r));
+    for i in 0..mn {
+        assert_close_with_tol(
+            g_val_a[i],
+            g_val_r[i],
+            1e-12,
+            1e-12,
+            &format!("Gaussian analytic vs Ridders val[{i}]"),
+        );
+        for j in 0..3 {
+            let ad = g_jac_a[j * mn + i];
+            let rd = g_jac_r[j * mn + i];
+            assert_close_with_tol(
+                ad,
+                rd,
+                1e-6,
+                1e-5,
+                &format!("Gaussian analytic vs Ridders jac[{j}][{i}]"),
+            );
+        }
+    }
 
     for (mode, abs_t, rel_t) in [
         (FdMode::Forward, 1e-4, 1e-4),
@@ -765,7 +879,12 @@ fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     // Also touch FixedCurve::new closure path
     let fc_c = FixedCurve::new("fcc_", |x: f64| x.cos());
     verify_component_smooth(&fc_c, &x_adapt, &[], &[], &[], 1e-6, 1e-5);
-    assert!(Model::leaf(Gaussian::new("dg_")).leaves()[0].bound_derived_specs().len() == 2);
+    assert_eq!(
+        Model::leaf(Gaussian::new("dg_")).leaves()[0]
+            .bound_derived_specs()
+            .len(),
+        2
+    );
 
     Ok(())
 }

@@ -8,7 +8,7 @@ use arbitrary::Unstructured;
 use rslmfit::{EvalScratch, Model, Tie, tie_expr};
 
 use crate::model_gen::draw_dag_1d;
-use crate::rng::{Regime, draw_regime, draw_smooth_f64, draw_sorted_grid};
+use crate::rng::{Regime, draw_adversarial_f64, draw_regime, draw_smooth_f64, draw_sorted_grid};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParamDomain {
@@ -214,7 +214,7 @@ pub fn fuzz_tape_zero_alloc(
         Regime::Adversarial => {
             let mut v = Vec::with_capacity(m);
             for _ in 0..m {
-                v.push(draw_smooth_f64(u, -8.0, 8.0)?);
+                v.push(draw_adversarial_f64(u)?);
             }
             v
         }
