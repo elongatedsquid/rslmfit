@@ -303,7 +303,9 @@ impl ScalarExpr {
                 let c = e3.eval_adversarial(x);
                 match *op {
                     TernaryOp::Clamp { .. } => a.clamp(b, c),
-                    TernaryOp::MulAdd => a.mul_add(b, c),
+                    TernaryOp::MulAdd => {
+                        smooth_moderate(a, e1.is_leaf()).mul_add(smooth_moderate(b, e2.is_leaf()), c)
+                    }
                 }
             }
         }
@@ -372,8 +374,12 @@ impl ScalarExpr {
                 match *op {
                     BinOp::Add => a + b,
                     BinOp::Sub => a - b,
-                    BinOp::Mul => a * b,
-                    BinOp::Div { neg } => a / smooth_signed_nonzero(b, neg),
+                    BinOp::Mul => {
+                        smooth_moderate(a, lhs.is_leaf()) * smooth_moderate(b, rhs.is_leaf())
+                    }
+                    BinOp::Div { neg } => {
+                        smooth_moderate(a, lhs.is_leaf()) / smooth_signed_nonzero(b, neg)
+                    }
                     BinOp::AddAssign => {
                         let mut out = a;
                         out += b;
@@ -385,12 +391,12 @@ impl ScalarExpr {
                         out
                     }
                     BinOp::MulAssign => {
-                        let mut out = a;
-                        out *= b;
+                        let mut out = smooth_moderate(a, lhs.is_leaf());
+                        out *= smooth_moderate(b, rhs.is_leaf());
                         out
                     }
                     BinOp::DivAssign { neg } => {
-                        let mut out = a;
+                        let mut out = smooth_moderate(a, lhs.is_leaf());
                         out /= smooth_signed_nonzero(b, neg);
                         out
                     }
@@ -445,7 +451,9 @@ impl ScalarExpr {
                         };
                         val.clamp(lo, hi)
                     }
-                    TernaryOp::MulAdd => a.mul_add(b, c),
+                    TernaryOp::MulAdd => {
+                        smooth_moderate(a, e1.is_leaf()).mul_add(smooth_moderate(b, e2.is_leaf()), c)
+                    }
                 }
             }
         }
@@ -842,17 +850,28 @@ fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     }
 
     let h2 = 1e-5 * (1.0 + x0.abs());
-    let dp = expr.eval_smooth::<Dual>(Dual::variable(x0 + h2));
-    let dm = expr.eval_smooth::<Dual>(Dual::variable(x0 - h2));
+    let dp1 = expr.eval_smooth::<Dual>(Dual::variable(x0 + h2));
+    let dm1 = expr.eval_smooth::<Dual>(Dual::variable(x0 - h2));
+    let dp2 = expr.eval_smooth::<Dual>(Dual::variable(2.0_f64.mul_add(h2, x0)));
+    let dm2 = expr.eval_smooth::<Dual>(Dual::variable((-2.0_f64).mul_add(h2, x0)));
     assert!(
-        dp.re.is_finite() && dp.eps.is_finite() && dm.re.is_finite() && dm.eps.is_finite(),
-        "non-finite perturbed Dual at x0={x0}±{h2}: dp={dp:?}, dm={dm:?}, expr={expr:?}"
+        dp1.re.is_finite()
+            && dp1.eps.is_finite()
+            && dm1.re.is_finite()
+            && dm1.eps.is_finite()
+            && dp2.re.is_finite()
+            && dp2.eps.is_finite()
+            && dm2.re.is_finite()
+            && dm2.eps.is_finite(),
+        "non-finite perturbed Dual at x0={x0}±2*{h2}: dp1={dp1:?}, dm1={dm1:?}, expr={expr:?}"
     );
-    if [j_val.val, j_val.d1, j_val.d2, dp.re, dp.eps, dm.re, dm.eps]
-        .into_iter()
-        .all(|v| v.abs() <= 1e100)
+    if [
+        j_val.val, j_val.d1, j_val.d2, dp1.eps, dm1.eps, dp2.eps, dm2.eps,
+    ]
+    .into_iter()
+    .all(|v| v.abs() <= 1e100)
     {
-        let fd2 = (dp.eps - dm.eps) / (2.0 * h2);
+        let fd2 = 8.0_f64.mul_add(dp1.eps - dm1.eps, dm2.eps - dp2.eps) / (12.0 * h2);
         if fd2.is_finite() {
             let s2 = j_val.d2.abs().max(fd2.abs());
             let ulp_floor2 = 64.0 * f64::EPSILON * d_val.eps.abs() / h2;
@@ -885,22 +904,32 @@ fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
         j_curved.d1
     );
     let hc = 1e-5;
-    let x_plus = Dual::new((0.5 * v2).mul_add(hc * hc, v1.mul_add(hc, x0)), v2.mul_add(hc, v1));
-    let x_minus = Dual::new(
-        (0.5 * v2).mul_add(hc * hc, (-v1).mul_add(hc, x0)),
-        (-v2).mul_add(hc, v1),
-    );
-    let dcp = expr.eval_smooth::<Dual>(x_plus);
-    let dcm = expr.eval_smooth::<Dual>(x_minus);
+    let curved_at = |t: f64| {
+        expr.eval_smooth::<Dual>(Dual::new(
+            (0.5 * v2).mul_add(t * t, v1.mul_add(t, x0)),
+            v2.mul_add(t, v1),
+        ))
+    };
+    let dcp1 = curved_at(hc);
+    let dcm1 = curved_at(-hc);
+    let dcp2 = curved_at(2.0 * hc);
+    let dcm2 = curved_at(-2.0 * hc);
     assert!(
-        dcp.re.is_finite() && dcp.eps.is_finite() && dcm.re.is_finite() && dcm.eps.is_finite(),
-        "non-finite perturbed curved Dual: dcp={dcp:?}, dcm={dcm:?}, expr={expr:?}"
+        dcp1.re.is_finite()
+            && dcp1.eps.is_finite()
+            && dcm1.re.is_finite()
+            && dcm1.eps.is_finite()
+            && dcp2.re.is_finite()
+            && dcp2.eps.is_finite()
+            && dcm2.re.is_finite()
+            && dcm2.eps.is_finite(),
+        "non-finite perturbed curved Dual: dcp1={dcp1:?}, dcm1={dcm1:?}, expr={expr:?}"
     );
-    if [j_curved.d2, dcp.eps, dcm.eps]
+    if [j_curved.d2, dcp1.eps, dcm1.eps, dcp2.eps, dcm2.eps]
         .into_iter()
         .all(|v| v.abs() <= 1e100)
     {
-        let fd2_curved = (dcp.eps - dcm.eps) / (2.0 * hc);
+        let fd2_curved = 8.0_f64.mul_add(dcp1.eps - dcm1.eps, dcm2.eps - dcp2.eps) / (12.0 * hc);
         let s2c = j_curved.d2.abs().max(fd2_curved.abs());
         let ulp_floor2c = 64.0 * f64::EPSILON * d_curved.eps.abs() / hc;
         let tol2c = 1e-4_f64.mul_add(s2c, 1e-4) + ulp_floor2c;

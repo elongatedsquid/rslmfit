@@ -75,6 +75,23 @@ fn test_target01_smooth_nested_powf_fd_cancellation_regression() {
 }
 
 #[test]
+fn test_target01_smooth_nested_mul_sharp_corner_regression() {
+    // Promoted from cargo-fuzz: unmoderated MulAssign^16 * asinh(x - 2.5) created a 1e-9 corner in smooth_pos
+    const CRASH_INPUT: &[u8] = &[
+        254, 222, 93, 255, 56, 105, 56, 56, 56, 56, 56, 56, 157, 157, 157, 157, 65, 1, 0, 0, 0, 0,
+        0, 0, 27, 157, 101, 157, 157, 192, 157, 157, 157, 48, 48, 13, 13, 255, 255, 255, 255, 255,
+        255, 255, 42, 4, 8, 32, 0, 43, 165, 49, 49, 49, 49, 49, 49, 49, 49, 49, 49, 49, 96, 49, 49,
+        49, 195, 195, 195, 195, 195, 195, 195, 195, 136, 136, 136, 136, 136, 136, 136, 136, 136,
+        136, 136, 136, 136, 136, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136,
+        136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 255, 255,
+        255, 255, 255, 255, 255, 255, 56, 56, 56, 56,
+    ];
+    let mut u = Unstructured::new(CRASH_INPUT);
+    let _ = fuzz_special_and_autodiff(&mut u);
+}
+
+#[test]
 #[cfg(feature = "serde")]
 fn test_deserialized_adversarial_parameter_invariants() {
     let lin = Linear::new("l_");
