@@ -222,7 +222,7 @@ git commit -m "feat(fuzz): add Layer 2 serde wire and parameter/tie/prior graph 
     pub fn fuzz_tape_zero_alloc(u: &mut Unstructured<'_>, alloc_counter: &dyn Fn() -> usize) -> arbitrary::Result<()>;
     ```
 
-- [ ] **Step 1: Write failing tests in `tests/arbtest_suite.rs` and `tests/zero_alloc_fuzz.rs`**
+- [x] **Step 1: Write failing tests in `tests/arbtest_suite.rs` and `tests/zero_alloc_fuzz.rs`**
 
 In `tests/zero_alloc_fuzz.rs`, install `#[global_allocator] static GLOBAL: CountingAlloc` using a `thread_local!` or single-threaded `--test-threads=1` / per-thread `Cell<usize>` counter so parallel threads never pollute each other's allocation deltas:
 ```rust
@@ -233,23 +233,23 @@ thread_local! {
 Add `test_zero_alloc_across_shrinking_and_equal_slice_lengths` (evaluating a CSE DAG with nonlinear `tie_expr!` at `m = 64`, then checking `0` allocations across `m = 64, 17, 1, 64`) and `arbtest_t06_tape_zero_alloc`.
 In `tests/arbtest_suite.rs`, add `arbtest_t04_models_and_components` and `arbtest_t05_dag_tape_and_operators`.
 
-- [ ] **Step 2: Run `cargo test -p rslmfit-fuzz-harnesses` to verify failure**
+- [x] **Step 2: Run `cargo test -p rslmfit-fuzz-harnesses` to verify failure**
 
 Run: `cargo test -p rslmfit-fuzz-harnesses`
 Expected: FAIL (`model_gen` and Targets 04–06 not yet defined).
 
-- [ ] **Step 3: Implement `model_gen.rs`, Targets 04–06, and `fuzz` wrappers**
+- [x] **Step 3: Implement `model_gen.rs`, Targets 04–06, and `fuzz` wrappers**
 
 - `t04_models_components.rs`: Covers every struct across all 11 modules in `src/models/*` (including `Gaussian2D` and `TensorBSpline2D` on `(f64, f64)` coordinates) plus `DualComponent`, `FdComponent` (`Forward`, `Central`, `Ridders`), `MapDomain`, and PCHIP `FixedCurve` (`Extrapolation` variants). Checks Regime A no-panic across `eval_into`, `eval_and_jacobian_into`, `eval_jet2_into`, `eval_x_deriv_into`, `bound_derived_specs`; checks Regime B analytic derivatives and derived gradients vs 4-point central FD (respecting positive domains `T > 0.25, x > 0.25` for `Planck`/`FermiDirac`/`BoseEinstein`/`PowerLaw`/`LogPolynomial`) and `BSpline` partition-of-unity (`sum == 1.0` within `1e-12`).
 - `t05_dag_tape_operators.rs`: Generates `GeneratedDag1D` (`depth <= 4`, `leaves <= 6`, `n <= 32`) plus 2D operator trees (`convolve_2d`, `convolve_grid_2d`, `integrate_bins_2d`). Checks: (1) CSE `shared_dag` vs `unshared_tree` `eval`, `eval_and_jacobian`, and `eval_directional_d2` match within `1e-12 * (1.0 + scale)`; (2) tape AD vs central FD over `phi`; (3) for every parameter subset marked linear by `is_jointly_linear`, evaluating `eval_and_jacobian` at two distinct settings of those linear parameters yields identical Jacobian columns within `1e-11`; (4) uniform-grid interior agreement between `convolve_grid` and `convolve` (and 2D counterparts).
 - `t06_tape_zero_alloc.rs` & `fuzz/fuzz_targets/tape_zero_alloc.rs`: Compiles arbitrary CSE DAGs + `Tie` graphs, warms up `EvalScratch`, and asserts `alloc_counter()` delta is `0` across `eval`, `eval_and_jacobian`, and `eval_directional_d2`. Fix any accidental heap allocation in `rslmfit` hot paths if discovered!
 
-- [ ] **Step 4: Run full workspace tests, clippy, and nightly `fuzz` check**
+- [x] **Step 4: Run full workspace tests, clippy, and nightly `fuzz` check**
 
 Run: `cargo test --workspace && cargo clippy --workspace --all-targets && cargo +nightly check --manifest-path fuzz/Cargo.toml --bins`
 Expected: PASS (`0` heap allocations in `zero_alloc_fuzz`, `0` warnings).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src crates/rslmfit-fuzz-harnesses fuzz tests
