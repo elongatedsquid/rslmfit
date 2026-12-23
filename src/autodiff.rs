@@ -556,7 +556,7 @@ impl Scalar for Dual {
     #[inline]
     fn abs(self) -> Self {
         if self.re.is_nan() {
-            return Self::new(f64::NAN, f64::NAN);
+            return Self::new(self.re.abs(), f64::NAN);
         }
         let sign = if self.re < 0.0 {
             -1.0
@@ -581,6 +581,14 @@ impl Scalar for Dual {
     #[inline]
     fn powf(self, p: f64) -> Self {
         if p == 0.0 {
+            if self.re.is_nan() {
+                let val = self.re.powf(p);
+                return if val.is_nan() {
+                    self.chain(val, f64::NAN)
+                } else {
+                    Self::constant(val)
+                };
+            }
             return Self::constant(1.0);
         }
         self.chain(self.re.powf(p), p * self.re.powf(p - 1.0))
@@ -1040,7 +1048,7 @@ impl Scalar for Jet2 {
     #[inline]
     fn abs(self) -> Self {
         if self.val.is_nan() {
-            return Self::new(f64::NAN, f64::NAN, f64::NAN);
+            return Self::new(self.val.abs(), f64::NAN, f64::NAN);
         }
         let sign = if self.val < 0.0 {
             -1.0
@@ -1074,6 +1082,14 @@ impl Scalar for Jet2 {
     #[inline]
     fn powf(self, p: f64) -> Self {
         if p == 0.0 {
+            if self.val.is_nan() {
+                let val = self.val.powf(p);
+                return if val.is_nan() {
+                    self.chain(val, f64::NAN, f64::NAN)
+                } else {
+                    Self::constant(val)
+                };
+            }
             return Self::constant(1.0);
         }
         let g1 = p * self.val.powf(p - 1.0);
@@ -1488,5 +1504,40 @@ mod tests {
         assert!(fma_f.is_finite());
         assert_eq!(fma_f.to_bits(), fma_d.re.to_bits());
         assert_eq!(fma_f.to_bits(), fma_j.val.to_bits());
+    }
+
+    #[test]
+    fn signaling_nan_pow_zero_and_abs_primal_parity() {
+        let snan = f64::from_bits(0x7ff0_0000_0000_0001);
+        let neg_snan = f64::from_bits(0xfff0_0000_0000_0001);
+        let qnan = f64::NAN;
+
+        for base in [snan, neg_snan, qnan] {
+            for exp in [0.0_f64, -0.0_f64] {
+                let pf = Scalar::powf(base, exp);
+                let pd = Dual::constant(base).powf(exp);
+                let pj = Jet2::constant(base).powf(exp);
+                assert_eq!(pf.is_nan(), pd.re.is_nan());
+                assert_eq!(pf.is_nan(), pj.val.is_nan());
+                if !pf.is_nan() {
+                    assert_eq!(pf.to_bits(), pd.re.to_bits());
+                    assert_eq!(pf.to_bits(), pj.val.to_bits());
+                }
+
+                // Variable-exponent pow with zero-derivative exponent (delegates to powf)
+                let p_var_f = Scalar::pow(base, exp);
+                let p_var_d = Dual::constant(base).pow(Dual::constant(exp));
+                let p_var_j = Jet2::constant(base).pow(Jet2::constant(exp));
+                assert_eq!(p_var_f.is_nan(), p_var_d.re.is_nan());
+                assert_eq!(p_var_f.is_nan(), p_var_j.val.is_nan());
+
+                // abs() must preserve signaling vs quiet NaN parity into downstream powf(0.0)
+                let af = Scalar::abs(base).powf(exp);
+                let ad = Dual::variable(base).abs().powf(exp);
+                let aj = Jet2::variable(base).abs().powf(exp);
+                assert_eq!(af.is_nan(), ad.re.is_nan());
+                assert_eq!(af.is_nan(), aj.val.is_nan());
+            }
+        }
     }
 }
