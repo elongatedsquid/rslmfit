@@ -332,8 +332,13 @@ impl TrustRegionLm {
                     let col_norm = jw_mat.column(j).norm();
                     if iter == 0 {
                         diag_scale[j] = if col_norm > 1e-30 { col_norm } else { 1.0 };
-                    } else {
-                        diag_scale[j] = diag_scale[j].max(col_norm);
+                    } else if col_norm > 1e-30 {
+                        // Adaptive Moré monotone scaling with a bounded lag cap (1e6):
+                        // preserves damping stability on moderate column shrinkage while
+                        // preventing permanent over-damping after extreme transient spikes
+                        // (e.g., NIST MGH10/Start1) where stale `diag_scale` would otherwise
+                        // swamp `sqrt(lambda)` even at the `1e-15` damping floor.
+                        diag_scale[j] = diag_scale[j].max(col_norm).min(col_norm * 1e6);
                     }
                     if c > 1e-300 && col_norm > 1e-300 {
                         max_cos = max_cos.max(grad[j].abs() / (col_norm * r_norm));
@@ -435,8 +440,13 @@ impl TrustRegionLm {
                     let col_norm = h_mat[(j, j)].max(0.0).sqrt();
                     if iter == 0 {
                         diag_scale[j] = if col_norm > 1e-30 { col_norm } else { 1.0 };
-                    } else {
-                        diag_scale[j] = diag_scale[j].max(col_norm);
+                    } else if col_norm > 1e-30 {
+                        // Adaptive Moré monotone scaling with a bounded lag cap (1e6):
+                        // preserves damping stability on moderate column shrinkage while
+                        // preventing permanent over-damping after extreme transient spikes
+                        // (e.g., NIST MGH10/Start1) where stale `diag_scale` would otherwise
+                        // swamp `sqrt(lambda)` even at the `1e-15` damping floor.
+                        diag_scale[j] = diag_scale[j].max(col_norm).min(col_norm * 1e6);
                     }
                 }
                 let gc = scaled_gradient_cos_norm(grad.as_slice(), &h_mat, c);
@@ -776,7 +786,7 @@ impl TrustRegionLm {
                     phi.copy_from_slice(&phi_try);
 
                     let factor = (1.0 - 2.0f64.mul_add(rho, -1.0).powi(3)).max(1.0 / 3.0);
-                    lambda = (lambda * factor).max(1e-15);
+                    lambda = (lambda * factor).max(1e-30);
                     nu = 2.0;
                     accepted = true;
 

@@ -6,7 +6,8 @@
 
 use rslmfit::models::{Gaussian, Linear, Polynomial, Sine};
 use rslmfit::{
-    BasinHopping, Model, MultiStart, Objective, SamplingStrategy, Trf, TrustRegionLm,
+    BasinHopping, Model, MultiStart, Objective, ParamLinearity, ParamSpec, SamplingStrategy, Trf,
+    TrustRegionLm, dual_component,
 };
 
 #[test]
@@ -176,4 +177,58 @@ fn multistart_and_basin_hopping_escape_multimodal_local_minima() {
     assert!(rep_bh.converged());
     assert!(rep_bh.rss < 1e-8, "BasinHopping rss={}", rep_bh.rss);
     assert!((rep_bh.value(s.frequency()).unwrap() - 2.5).abs() < 1e-5);
+}
+
+#[test]
+fn trust_region_lm_converges_nist_mgh10_start1() {
+    // NIST StRD MGH10 (Meyer 1970) from hard Start1: [2, 400000, 25000].
+    // Transiently drives b1 -> ~1e-53 and ||J_0|| -> ~1e57 before recovering along
+    // the exponential ridge; unbounded monotone diag_scale would permanently lock up.
+    let x = [
+        50.0, 55.0, 60.0, 65.0, 70.0, 75.0, 80.0, 85.0, 90.0, 95.0, 100.0, 105.0, 110.0, 115.0,
+        120.0, 125.0,
+    ];
+    let y = [
+        34780.0, 28610.0, 23650.0, 19630.0, 16370.0, 13720.0, 11540.0, 9744.0, 8261.0, 7030.0,
+        6005.0, 5147.0, 4427.0, 3820.0, 3307.0, 2872.0,
+    ];
+
+    let comp = dual_component!(
+        "mgh10_",
+        "MGH10",
+        [
+            ParamSpec::new("b1", 2.0, ParamLinearity::Nonlinear),
+            ParamSpec::new("b2", 400_000.0, ParamLinearity::Nonlinear),
+            ParamSpec::new("b3", 25_000.0, ParamLinearity::Nonlinear),
+        ],
+        |x: f64, p| p[0] * (p[1] / (S::constant(x) + p[2])).exp()
+    );
+    let model = Model::leaf(comp.clone());
+    let params = model.make_params().unwrap();
+
+    let rep = model
+        .fit(&params, &x, &y)
+        .solver(TrustRegionLm::default().with_max_iter(2500))
+        .run()
+        .unwrap();
+
+    assert!(
+        rep.converged(),
+        "MGH10/Start1 did not converge: reason={:?} niter={} rss={:.6e}",
+        rep.termination,
+        rep.niter,
+        rep.rss
+    );
+    assert!(
+        (rep.rss - 87.945_855_171).abs() / 87.945_855_171 < 1e-7,
+        "unexpected rss={} (niter={})",
+        rep.rss,
+        rep.niter
+    );
+    let b1 = rep.value(comp.param("b1")).unwrap();
+    let b2 = rep.value(comp.param("b2")).unwrap();
+    let b3 = rep.value(comp.param("b3")).unwrap();
+    assert!((b1 - 5.609_636_471e-3).abs() / 5.609_636_471e-3 < 1e-5);
+    assert!((b2 - 6.181_346_346_3e3).abs() / 6.181_346_346_3e3 < 1e-5);
+    assert!((b3 - 3.452_236_346_2e2).abs() / 3.452_236_346_2e2 < 1e-5);
 }
