@@ -9,8 +9,8 @@ use rslmfit::__fuzz_internals::{
     eval_priors_cost_and_grad_at_phi, is_jointly_linear, log_jacobian_det_and_grad,
 };
 use rslmfit_fuzz_harnesses::{
-    arbtest_budget, fuzz_params_ties_priors_constraints, fuzz_serde_wire,
-    fuzz_special_and_autodiff,
+    arbtest_budget, fuzz_dag_tape_and_operators, fuzz_models_and_components,
+    fuzz_params_ties_priors_constraints, fuzz_serde_wire, fuzz_special_and_autodiff,
 };
 
 #[test]
@@ -302,6 +302,32 @@ fn arbtest_t02_serde_wire() {
 }
 
 #[test]
+fn test_target04_empty_and_short_slices() {
+    for slice in [&[][..], &[0_u8][..], &[0xFF_u8; 3][..]] {
+        let mut u = Unstructured::new(slice);
+        let _ = fuzz_models_and_components(&mut u);
+    }
+}
+
+#[test]
+fn test_target05_empty_and_short_slices() {
+    for slice in [&[][..], &[0_u8][..], &[0xFF_u8; 3][..]] {
+        let mut u = Unstructured::new(slice);
+        let _ = fuzz_dag_tape_and_operators(&mut u);
+    }
+}
+
+#[test]
 fn arbtest_t03_params_ties_priors_constraints() {
     arbtest::arbtest(fuzz_params_ties_priors_constraints).budget(arbtest_budget());
+}
+
+#[test]
+fn arbtest_t04_models_and_components() {
+    arbtest::arbtest(fuzz_models_and_components).budget(arbtest_budget());
+}
+
+#[test]
+fn arbtest_t05_dag_tape_operators() {
+    arbtest::arbtest(fuzz_dag_tape_and_operators).budget(arbtest_budget());
 }

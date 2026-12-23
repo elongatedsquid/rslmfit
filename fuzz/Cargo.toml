@@ -34,3 +34,24 @@ path = "fuzz_targets/params_ties_priors_constraints.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "models_and_components"
+path = "fuzz_targets/models_and_components.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dag_tape_and_operators"
+path = "fuzz_targets/dag_tape_and_operators.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tape_zero_alloc"
+path = "fuzz_targets/tape_zero_alloc.rs"
+test = false
+doc = false
+bench = false

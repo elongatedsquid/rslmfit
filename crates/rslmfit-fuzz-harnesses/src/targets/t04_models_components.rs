@@ -1,0 +1,722 @@
+//! Target 04 (`models_and_components`): Layer 3 built-in model and component fuzzing.
+//!
+//! Covers all 11 built-in model families in `rslmfit::models` (37 structs, 1D and 2D) plus
+//! `DualComponent`, `FdComponent` (`Forward`, `Central`, `Ridders`), `MapDomain`, and
+//! `FixedCurve` (closure and PCHIP).
+
+use arbitrary::Unstructured;
+use rslmfit::models::{
+    BSpline, BoundaryMode, Gaussian, Gaussian2D, TensorBSpline2D,
+};
+use rslmfit::{
+    Component, Extrapolation, FdComponent, FdMode, FixedCurve, Jet2, MapDomain, Model,
+    ParamLinearity, ParamSpec, dual_component,
+};
+
+use crate::model_gen::draw_builtin_leaf_1d_by_tag;
+use crate::rng::{
+    Regime, central_fd_4pt, draw_adversarial_f64, draw_regime, draw_smooth_f64, draw_sorted_grid,
+};
+
+fn assert_close_with_tol(lhs: f64, rhs: f64, abs_tol: f64, rel_tol: f64, ctx: &str) {
+    let scale = lhs.abs().max(rhs.abs());
+    let tol = rel_tol.mul_add(scale, abs_tol);
+    let diff = (lhs - rhs).abs();
+    assert!(
+        lhs.is_finite() && rhs.is_finite() && diff <= tol,
+        "{ctx}: lhs={lhs:?} vs rhs={rhs:?} (diff={diff:?}, tol={tol:?})"
+    );
+}
+
+fn exercise_component_adversarial<X: Copy + Send + Sync + 'static>(
+    comp: &dyn Component<X>,
+    x: &[X],
+    local_p: &[f64],
+    local_v: &[f64],
+    local_a: &[f64],
+) {
+    let m = x.len();
+    let k = comp.param_specs().len();
+    assert_eq!(local_p.len(), k);
+
+    let mut out = vec![0.0_f64; m];
+    comp.eval_into(x, local_p, &mut out);
+
+    let mut out_j = vec![0.0_f64; m];
+    let mut jac = vec![0.0_f64; k * m];
+    let _ = comp.eval_and_jacobian_into(x, local_p, &mut out_j, &mut jac);
+
+    let jets: Vec<Jet2> = (0..k)
+        .map(|i| Jet2::new(local_p[i], local_v[i], local_a[i]))
+        .collect();
+    let mut out_jet = vec![Jet2::constant(0.0); m];
+    let _ = comp.eval_jet2_into(x, &jets, &mut out_jet);
+
+    let mut out_x = vec![0.0_f64; m];
+    let mut df_dx = vec![0.0_f64; m];
+    let _ = comp.eval_x_deriv_into(x, local_p, &mut out_x, &mut df_dx);
+
+    for bspec in comp.bound_derived_specs() {
+        let mut g = vec![0.0_f64; k];
+        let _ = (bspec.spec.eval)(local_p);
+        (bspec.spec.grad)(local_p, &mut g);
+    }
+}
+
+fn draw_adv_vec(u: &mut Unstructured<'_>, n: usize) -> arbitrary::Result<Vec<f64>> {
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(draw_adversarial_f64(u)?);
+    }
+    Ok(out)
+}
+
+fn draw_smooth_vec(
+    u: &mut Unstructured<'_>,
+    n: usize,
+    lo: f64,
+    hi: f64,
+) -> arbitrary::Result<Vec<f64>> {
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(draw_smooth_f64(u, lo, hi)?);
+    }
+    Ok(out)
+}
+
+/// Exercise `eval_into`, `eval_and_jacobian_into`, `eval_jet2_into`, `eval_x_deriv_into`,
+/// and `bound_derived_specs` against central FD for a smooth `Component<X>`.
+fn verify_component_smooth<X: Copy + Send + Sync + 'static>(
+    comp: &dyn Component<X>,
+    x: &[X],
+    local_p: &[f64],
+    local_v: &[f64],
+    local_a: &[f64],
+    jac_abs_tol: f64,
+    jac_rel_tol: f64,
+) {
+    let m = x.len();
+    let k = comp.param_specs().len();
+    assert_eq!(local_p.len(), k);
+    let label = comp.kind_name();
+
+    let mut out = vec![0.0_f64; m];
+    comp.eval_into(x, local_p, &mut out);
+
+    let mut out_j = vec![0.0_f64; m];
+    let mut jac = vec![0.0_f64; k * m];
+    let has_jac = comp.eval_and_jacobian_into(x, local_p, &mut out_j, &mut jac);
+
+    let jets: Vec<Jet2> = (0..k)
+        .map(|i| Jet2::new(local_p[i], local_v[i], local_a[i]))
+        .collect();
+    let mut out_jet = vec![Jet2::constant(0.0); m];
+    let has_jet = comp.eval_jet2_into(x, &jets, &mut out_jet);
+
+    if has_jac {
+        for i in 0..m {
+            if out[i].is_finite() && out_j[i].is_finite() {
+                assert_close_with_tol(
+                    out[i],
+                    out_j[i],
+                    1e-12,
+                    1e-12,
+                    &format!("{label} eval vs eval_and_jacobian[{i}]"),
+                );
+            }
+        }
+    }
+
+    if has_jet {
+        for i in 0..m {
+            if out[i].is_finite() && out_jet[i].val.is_finite() {
+                assert_close_with_tol(
+                    out[i],
+                    out_jet[i].val,
+                    1e-12,
+                    1e-12,
+                    &format!("{label} eval vs jet2.val[{i}]"),
+                );
+            }
+        }
+    }
+
+    // 1st-order Jacobian columns vs 4-point central FD
+    if has_jac && k > 0 && m > 0 {
+        let mut p_tmp = local_p.to_vec();
+        let mut f_tmp = vec![0.0_f64; m];
+        for j in 0..k {
+            let p0 = local_p[j];
+            let h = 1e-6 * (1.0 + p0.abs());
+            let spec = comp.param_specs()[j];
+            if (spec.min.is_finite() && 2.0_f64.mul_add(-h, p0) < spec.min)
+                || (spec.max.is_finite() && 2.0_f64.mul_add(h, p0) > spec.max)
+            {
+                continue;
+            }
+            let mut eval_at = |pv: f64, buf: &mut [f64]| {
+                p_tmp[j] = pv;
+                comp.eval_into(x, &p_tmp, buf);
+            };
+            let mut fp1 = vec![0.0_f64; m];
+            let mut fm1 = vec![0.0_f64; m];
+            let mut fp2 = vec![0.0_f64; m];
+            let mut fm2 = vec![0.0_f64; m];
+            eval_at(p0 + h, &mut fp1);
+            eval_at(p0 - h, &mut fm1);
+            eval_at(2.0_f64.mul_add(h, p0), &mut fp2);
+            eval_at((-2.0_f64).mul_add(h, p0), &mut fm2);
+            eval_at(p0, &mut f_tmp);
+
+            for i in 0..m {
+                let vals = [f_tmp[i], fp1[i], fm1[i], fp2[i], fm2[i]];
+                if vals.iter().any(|v| !v.is_finite() || v.abs() > 1e100) {
+                    continue;
+                }
+                let ad = jac[j * m + i];
+                if !ad.is_finite() || ad.abs() > 1e100 {
+                    continue;
+                }
+                let fd = 8.0_f64.mul_add(fp1[i] - fm1[i], fm2[i] - fp2[i]) / (12.0 * h);
+                if !fd.is_finite() || fd.abs() > 1e100 {
+                    continue;
+                }
+                let ulp_floor = 64.0 * f64::EPSILON * f_tmp[i].abs() / h;
+                assert_close_with_tol(
+                    ad,
+                    fd,
+                    jac_abs_tol + ulp_floor,
+                    jac_rel_tol,
+                    &format!("{label} d/d({})[{i}]", spec.name),
+                );
+            }
+        }
+    }
+
+    // 2nd-order Jet2 directional checks vs eval_and_jacobian directional FD
+    if has_jet && has_jac && k > 0 && m > 0 {
+        let mut dir_d1 = vec![0.0_f64; m];
+        for (i, d1_slot) in dir_d1.iter_mut().enumerate() {
+            let mut acc = 0.0_f64;
+            for j in 0..k {
+                acc = jac[j * m + i].mul_add(local_v[j], acc);
+            }
+            *d1_slot = acc;
+            if out_jet[i].d1.is_finite() && acc.is_finite() && acc.abs() <= 1e100 {
+                let ulp_d1 = 64.0 * f64::EPSILON * out[i].abs();
+                assert_close_with_tol(
+                    out_jet[i].d1,
+                    acc,
+                    1e-11 + ulp_d1,
+                    1e-11,
+                    &format!("{label} jet2.d1 vs J*v[{i}]"),
+                );
+            }
+        }
+
+        let h = 1e-5;
+        let can_perturb = (0..k).all(|j| {
+            let spec = comp.param_specs()[j];
+            let pp = (0.5 * local_a[j]).mul_add(h * h, local_v[j].mul_add(h, local_p[j]));
+            let pm = (0.5 * local_a[j]).mul_add(h * h, (-local_v[j]).mul_add(h, local_p[j]));
+            (!spec.min.is_finite() || (pp >= spec.min && pm >= spec.min))
+                && (!spec.max.is_finite() || (pp <= spec.max && pm <= spec.max))
+        });
+        if can_perturb {
+            let p_plus: Vec<f64> = (0..k)
+                .map(|j| (0.5 * local_a[j]).mul_add(h * h, local_v[j].mul_add(h, local_p[j])))
+                .collect();
+            let p_minus: Vec<f64> = (0..k)
+                .map(|j| (0.5 * local_a[j]).mul_add(h * h, (-local_v[j]).mul_add(h, local_p[j])))
+                .collect();
+            let mut op = vec![0.0_f64; m];
+            let mut om = vec![0.0_f64; m];
+            let mut jp = vec![0.0_f64; k * m];
+            let mut jm = vec![0.0_f64; k * m];
+            if comp.eval_and_jacobian_into(x, &p_plus, &mut op, &mut jp)
+                && comp.eval_and_jacobian_into(x, &p_minus, &mut om, &mut jm)
+            {
+                for i in 0..m {
+                    let mut d1_p = 0.0_f64;
+                    let mut d1_m = 0.0_f64;
+                    for j in 0..k {
+                        let vp = local_a[j].mul_add(h, local_v[j]);
+                        let vm = (-local_a[j]).mul_add(h, local_v[j]);
+                        d1_p = jp[j * m + i].mul_add(vp, d1_p);
+                        d1_m = jm[j * m + i].mul_add(vm, d1_m);
+                    }
+                    let jd2 = out_jet[i].d2;
+                    if !jd2.is_finite()
+                        || !d1_p.is_finite()
+                        || !d1_m.is_finite()
+                        || jd2.abs() > 1e100
+                        || d1_p.abs() > 1e100
+                        || d1_m.abs() > 1e100
+                    {
+                        continue;
+                    }
+                    let fd2 = (d1_p - d1_m) / (2.0 * h);
+                    if !fd2.is_finite() || fd2.abs() > 1e100 {
+                        continue;
+                    }
+                    let ulp2 = 64.0 * f64::EPSILON * dir_d1[i].abs() / h;
+                    assert_close_with_tol(
+                        jd2,
+                        fd2,
+                        1e-4 + ulp2,
+                        1e-4,
+                        &format!("{label} jet2.d2[{i}]"),
+                    );
+                }
+            }
+        }
+    }
+
+    // Derived quantity gradients vs 4-point central FD
+    for bspec in comp.bound_derived_specs() {
+        let val0 = (bspec.spec.eval)(local_p);
+        let mut grad = vec![0.0_f64; k];
+        (bspec.spec.grad)(local_p, &mut grad);
+        if !val0.is_finite() {
+            continue;
+        }
+        for j in 0..k {
+            let p0 = local_p[j];
+            let spec = comp.param_specs()[j];
+            let h = 1e-6 * (1.0 + p0.abs());
+            if (spec.min.is_finite() && 2.0_f64.mul_add(-h, p0) < spec.min)
+                || (spec.max.is_finite() && 2.0_f64.mul_add(h, p0) > spec.max)
+            {
+                continue;
+            }
+            let p_ref = std::cell::RefCell::new(local_p.to_vec());
+            if let Some(fd) = central_fd_4pt(
+                |pv| {
+                    let mut p_mut = p_ref.borrow_mut();
+                    p_mut[j] = pv;
+                    let v = (bspec.spec.eval)(&p_mut);
+                    p_mut[j] = p0;
+                    v
+                },
+                p0,
+            ) {
+                // Bortel and Hypermet FWHM/mode/height gradients use internal 1e-5..1e-6 FD.
+                let is_internal_fd = (label == "Bortel"
+                    && matches!(bspec.spec.name, "mode" | "height" | "fwhm"))
+                    || (label == "SkewedGaussian"
+                        && matches!(bspec.spec.name, "mode" | "height" | "fwhm"))
+                    || (label == "Hypermet" && bspec.spec.name == "fwhm");
+                let (abs_t, rel_t) = if is_internal_fd {
+                    (1e-4, 1e-4)
+                } else {
+                    (1e-6, 1e-5)
+                };
+                let ulp_floor = 64.0 * f64::EPSILON * val0.abs() / h;
+                assert_close_with_tol(
+                    grad[j],
+                    fd,
+                    abs_t + ulp_floor,
+                    rel_t,
+                    &format!("{label}.{} d/d({})", bspec.spec.name, spec.name),
+                );
+            }
+        }
+    }
+}
+
+fn verify_x_deriv_1d(comp: &dyn Component<f64>, x: &[f64], local_p: &[f64]) {
+    let m = x.len();
+    let mut out_v = vec![0.0_f64; m];
+    let mut df_dx = vec![0.0_f64; m];
+    if !comp.eval_x_deriv_into(x, local_p, &mut out_v, &mut df_dx) {
+        return;
+    }
+    let mut eval_out = vec![0.0_f64; m];
+    comp.eval_into(x, local_p, &mut eval_out);
+    for i in 0..m {
+        if eval_out[i].is_finite() && out_v[i].is_finite() {
+            assert_close_with_tol(
+                eval_out[i],
+                out_v[i],
+                1e-12,
+                1e-12,
+                &format!("{} eval_x_deriv val[{i}]", comp.kind_name()),
+            );
+        }
+        let xi = x[i];
+        if let Some(fd) = central_fd_4pt(
+            |t| {
+                let mut buf = [0.0_f64; 1];
+                comp.eval_into(&[t], local_p, &mut buf);
+                buf[0]
+            },
+            xi,
+        ) && df_dx[i].is_finite()
+            && df_dx[i].abs() <= 1e100
+        {
+            let h = 1e-6 * (1.0 + xi.abs());
+            let ulp_floor = 64.0 * f64::EPSILON * eval_out[i].abs() / h;
+            assert_close_with_tol(
+                df_dx[i],
+                fd,
+                1e-6 + ulp_floor,
+                1e-5,
+                &format!("{} eval_x_deriv[{i}] at x={xi}", comp.kind_name()),
+            );
+        }
+    }
+}
+
+fn smooth_1d_grid_for_leaf(
+    u: &mut Unstructured<'_>,
+    comp: &dyn Component<f64>,
+    local_p: &[f64],
+    m: usize,
+) -> arbitrary::Result<Vec<f64>> {
+    let kind = comp.kind_name();
+    let needs_positive_x = matches!(
+        kind,
+        "Planck"
+            | "FermiDirac"
+            | "BoseEinstein"
+            | "PowerLaw"
+            | "LogPolynomial"
+            | "Hill"
+            | "MichaelisMenten"
+            | "StretchedExponential"
+            | "ResolutionCurve"
+    );
+    let mut xs = if needs_positive_x {
+        draw_sorted_grid(u, m, 0.35, 7.5, 0.05)?
+    } else if kind == "BSpline" {
+        draw_sorted_grid(u, m, -7.8, 7.8, 0.05)?
+    } else {
+        draw_sorted_grid(u, m, -6.0, 6.0, 0.05)?
+    };
+
+    // Shift individual points away from piecewise C1/C2 kinks so 4-pt FD stays smooth.
+    if kind == "SplitGaussian" && local_p.len() >= 2 {
+        let mu = local_p[1];
+        xs.retain(|&xi| (xi - mu).abs() >= 0.08);
+    } else if kind == "CrystalBall" && local_p.len() >= 4 {
+        let join_x = local_p[3].mul_add(-local_p[2], local_p[1]);
+        xs.retain(|&xi| (xi - join_x).abs() >= 0.08 * local_p[2].max(1.0));
+    }
+    Ok(xs)
+}
+
+fn run_adversarial(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
+    let m = u.int_in_range(0_usize..=32)?;
+    let x1 = draw_adv_vec(u, m)?;
+    let mut x2 = Vec::with_capacity(m);
+    for _ in 0..m {
+        x2.push([draw_adversarial_f64(u)?, draw_adversarial_f64(u)?]);
+    }
+
+    // 1. Random 1D built-in component (covering all 35 1D structs across the 11 families)
+    let tag = u.int_in_range(0_u8..=34)?;
+    let (model, vals) = draw_builtin_leaf_1d_by_tag(u, "c_", Regime::Adversarial, tag)?;
+    let leaves = model.leaves();
+    let comp = leaves[0].as_ref();
+    let k = comp.param_specs().len();
+    let local_p: Vec<f64> = vals.iter().map(|(_, v)| *v).collect();
+    let local_v = draw_adv_vec(u, k)?;
+    let local_a = draw_adv_vec(u, k)?;
+    exercise_component_adversarial(comp, &x1, &local_p, &local_v, &local_a);
+
+    // 2. 2D models: Gaussian2D & TensorBSpline2D on [f64; 2]
+    let g2 = Gaussian2D::new("g2_");
+    let gp = draw_adv_vec(u, g2.param_specs().len())?;
+    let gv = draw_adv_vec(u, g2.param_specs().len())?;
+    let ga = draw_adv_vec(u, g2.param_specs().len())?;
+    exercise_component_adversarial(&g2, &x2, &gp, &gv, &ga);
+
+    let dx = u.int_in_range(0_usize..=3)?;
+    let dy = u.int_in_range(0_usize..=3)?;
+    let nx = dx + 1 + u.int_in_range(0_usize..=2)?;
+    let ny = dy + 1 + u.int_in_range(0_usize..=2)?;
+    let mode = if u.arbitrary::<bool>()? {
+        BoundaryMode::Zero
+    } else {
+        BoundaryMode::Clamp
+    };
+    let ts = TensorBSpline2D::uniform("ts_", -4.0, 4.0, nx, dx, -4.0, 4.0, ny, dy)
+        .expect("valid TensorBSpline2D")
+        .with_boundary_mode(mode);
+    let tp = draw_adv_vec(u, ts.param_specs().len())?;
+    let tv = draw_adv_vec(u, ts.param_specs().len())?;
+    let ta = draw_adv_vec(u, ts.param_specs().len())?;
+    exercise_component_adversarial(&ts, &x2, &tp, &tv, &ta);
+
+    // 3. Component adapters: DualComponent, FdComponent (all 3 FdMode), MapDomain, FixedCurve
+    let dc = dual_component!(
+        "dc_",
+        "DualTest",
+        [
+            ParamSpec::new("a", 1.0, ParamLinearity::Linear),
+            ParamSpec::new("b", 0.5, ParamLinearity::Nonlinear),
+        ],
+        |x: f64, p| p[0] * (p[1] * S::constant(x)).sin()
+    );
+    let dp = draw_adv_vec(u, 2)?;
+    let dv = draw_adv_vec(u, 2)?;
+    let da = draw_adv_vec(u, 2)?;
+    exercise_component_adversarial(&dc, &x1, &dp, &dv, &da);
+
+    let fd_mode = match u.int_in_range(0_u8..=2)? {
+        0 => FdMode::Forward,
+        1 => FdMode::Central,
+        _ => FdMode::Ridders,
+    };
+    let fd_comp = FdComponent::new(
+        "fd_",
+        "FdTest",
+        vec![
+            ParamSpec::new("a", 1.0, ParamLinearity::Linear).with_bounds(-10.0, 10.0),
+            ParamSpec::new("b", 0.5, ParamLinearity::Nonlinear),
+        ],
+        |xs: &[f64], p: &[f64], out: &mut [f64]| {
+            for (&xi, oi) in xs.iter().zip(out.iter_mut()) {
+                *oi = p[0] * (-p[1] * xi * xi).exp();
+            }
+        },
+    )
+    .with_fd_mode(fd_mode)
+    .with_step(draw_adversarial_f64(u)?);
+    exercise_component_adversarial(&fd_comp, &x1, &dp, &dv, &da);
+
+    let mapped = MapDomain::new(Gaussian::new("mg_"), |pt: [f64; 2]| pt[0] + pt[1]);
+    let mp = draw_adv_vec(u, mapped.param_specs().len())?;
+    let mv = draw_adv_vec(u, mapped.param_specs().len())?;
+    let ma = draw_adv_vec(u, mapped.param_specs().len())?;
+    exercise_component_adversarial(&mapped, &x2, &mp, &mv, &ma);
+
+    let extrap = match u.int_in_range(0_u8..=2)? {
+        0 => Extrapolation::Clamp,
+        1 => Extrapolation::Zero,
+        _ => Extrapolation::Linear,
+    };
+    let fc_closure = FixedCurve::new("fcc_", |x: f64| x.sin());
+    exercise_component_adversarial(&fc_closure, &x1, &[], &[], &[]);
+    let fc_pchip = FixedCurve::from_xy("fcp_", &[-2.0, -0.5, 1.0, 3.0], &[0.5, 1.8, -0.2, 1.1], extrap)
+        .expect("valid PCHIP curve");
+    exercise_component_adversarial(&fc_pchip, &x1, &[], &[], &[]);
+    for &xi in &x1 {
+        let _ = fc_pchip.eval_pchip_derivatives(xi);
+    }
+
+    Ok(())
+}
+
+fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
+    let m = u.int_in_range(2_usize..=16)?;
+
+    // 1. Verify a 1D built-in component (Regime B smoothly covers all 35 structs across fuzz iterations)
+    let tag = u.int_in_range(0_u8..=34)?;
+    let (model, vals) = draw_builtin_leaf_1d_by_tag(u, "c_", Regime::Smooth, tag)?;
+    let leaves = model.leaves();
+    let comp = leaves[0].as_ref();
+    let k = comp.param_specs().len();
+    let local_p: Vec<f64> = vals.iter().map(|(_, v)| *v).collect();
+    let local_v = draw_smooth_vec(u, k, -1.5, 1.5)?;
+    let local_a = draw_smooth_vec(u, k, -1.5, 1.5)?;
+    let xs = smooth_1d_grid_for_leaf(u, comp, &local_p, m)?;
+
+    if !xs.is_empty() {
+        verify_component_smooth(comp, &xs, &local_p, &local_v, &local_a, 1e-6, 1e-5);
+        if comp.kind_name() != "BSpline" {
+            verify_x_deriv_1d(comp, &xs, &local_p);
+        }
+    }
+
+    // 2. BSpline & TensorBSpline2D partition-of-unity + BSpline eval_x_deriv_into across deg 0..=3
+    let bs_deg = u.int_in_range(0_usize..=3)?;
+    let bs_n = bs_deg + 1 + u.int_in_range(0_usize..=4)?;
+    let bs_mode = if u.arbitrary::<bool>()? {
+        BoundaryMode::Zero
+    } else {
+        BoundaryMode::Clamp
+    };
+    let bs = BSpline::uniform("bs_", -4.0, 4.0, bs_n, bs_deg)
+        .expect("valid uniform BSpline")
+        .with_boundary_mode(bs_mode);
+    let bs_coeffs = draw_smooth_vec(u, bs.n_basis(), -2.5, 2.5)?;
+    let bs_knots = bs.knots();
+    let bs_x_cand = draw_sorted_grid(u, 10, -5.2, 5.2, 0.1)?;
+    let bs_x_safe: Vec<f64> = bs_x_cand
+        .into_iter()
+        .filter(|&xi| bs_knots.iter().all(|&xk| (xi - xk).abs() >= 0.05))
+        .collect();
+    if !bs_x_safe.is_empty() {
+        verify_x_deriv_1d(&bs, &bs_x_safe, &bs_coeffs);
+    }
+    let ones_1d = vec![1.0_f64; bs.n_basis()];
+    let x_pou = draw_sorted_grid(u, 8, -4.0, 4.0, 0.05)?;
+    let mut pou_out = vec![0.0_f64; x_pou.len()];
+    bs.eval_into(&x_pou, &ones_1d, &mut pou_out);
+    for (&xi, &sum_b) in x_pou.iter().zip(pou_out.iter()) {
+        assert!(
+            (sum_b - 1.0).abs() <= 1e-12,
+            "BSpline(deg={bs_deg}, n={bs_n}) partition of unity violated at x={xi}: sum={sum_b:?}"
+        );
+    }
+    // Out-of-domain boundary mode check
+    let mut oob = [0.0_f64; 2];
+    bs.eval_into(&[-5.5, 5.5], &ones_1d, &mut oob);
+    match bs_mode {
+        BoundaryMode::Zero => assert!(oob[0] == 0.0 && oob[1] == 0.0),
+        BoundaryMode::Clamp => {
+            assert!((oob[0] - 1.0).abs() <= 1e-12 && (oob[1] - 1.0).abs() <= 1e-12);
+        }
+    }
+
+    // 3. 2D components: Gaussian2D & TensorBSpline2D
+    let mut pts_2d = Vec::with_capacity(m.min(12));
+    for _ in 0..m.min(12) {
+        pts_2d.push([
+            draw_smooth_f64(u, -3.8, 3.8)?,
+            draw_smooth_f64(u, -3.8, 3.8)?,
+        ]);
+    }
+    let g2 = Gaussian2D::new("g2_");
+    let g2p = vec![
+        draw_smooth_f64(u, 0.5, 6.0)?,
+        draw_smooth_f64(u, -2.0, 2.0)?,
+        draw_smooth_f64(u, -2.0, 2.0)?,
+        draw_smooth_f64(u, 0.4, 3.0)?,
+        draw_smooth_f64(u, 0.4, 3.0)?,
+        draw_smooth_f64(u, -3.0, 3.0)?,
+    ];
+    let g2v = draw_smooth_vec(u, 6, -1.0, 1.0)?;
+    let g2a = draw_smooth_vec(u, 6, -1.0, 1.0)?;
+    verify_component_smooth(&g2, &pts_2d, &g2p, &g2v, &g2a, 1e-6, 1e-5);
+
+    let dx = u.int_in_range(0_usize..=3)?;
+    let dy = u.int_in_range(0_usize..=3)?;
+    let nx = dx + 1 + u.int_in_range(0_usize..=2)?;
+    let ny = dy + 1 + u.int_in_range(0_usize..=2)?;
+    let ts = TensorBSpline2D::uniform("ts_", -4.0, 4.0, nx, dx, -4.0, 4.0, ny, dy)
+        .expect("valid TensorBSpline2D");
+    let ones_2d = vec![1.0_f64; ts.n_basis()];
+    let mut pou_2d = vec![0.0_f64; pts_2d.len()];
+    ts.eval_into(&pts_2d, &ones_2d, &mut pou_2d);
+    for (pt, &sum_b) in pts_2d.iter().zip(pou_2d.iter()) {
+        assert!(
+            (sum_b - 1.0).abs() <= 1e-12,
+            "TensorBSpline2D partition of unity violated at {pt:?}: sum={sum_b:?}"
+        );
+    }
+    let tp = draw_smooth_vec(u, ts.n_basis(), -2.0, 2.0)?;
+    let tv = draw_smooth_vec(u, ts.n_basis(), -1.0, 1.0)?;
+    let ta = draw_smooth_vec(u, ts.n_basis(), -1.0, 1.0)?;
+    verify_component_smooth(&ts, &pts_2d, &tp, &tv, &ta, 1e-6, 1e-5);
+
+    // 4. Component adapters: DualComponent, FdComponent (Forward/Central/Ridders), MapDomain, FixedCurve
+    let dc = dual_component!(
+        "dc_",
+        "DualSmooth",
+        [
+            ParamSpec::new("a", 1.0, ParamLinearity::Linear),
+            ParamSpec::new("b", 0.5, ParamLinearity::Nonlinear),
+            ParamSpec::new("c", 0.2, ParamLinearity::Nonlinear),
+        ],
+        |x: f64, p| p[0] * p[1].mul_add(S::constant(x), p[2]).sin()
+    );
+    let dp = vec![
+        draw_smooth_f64(u, -4.0, 4.0)?,
+        draw_smooth_f64(u, -1.5, 1.5)?,
+        draw_smooth_f64(u, -2.0, 2.0)?,
+    ];
+    let dv = draw_smooth_vec(u, 3, -1.0, 1.0)?;
+    let da = draw_smooth_vec(u, 3, -1.0, 1.0)?;
+    let x_adapt = draw_sorted_grid(u, m.min(12), -3.0, 3.0, 0.05)?;
+    verify_component_smooth(&dc, &x_adapt, &dp, &dv, &da, 1e-6, 1e-5);
+
+    for (mode, abs_t, rel_t) in [
+        (FdMode::Forward, 1e-4, 1e-4),
+        (FdMode::Central, 1e-6, 1e-5),
+        (FdMode::Ridders, 1e-6, 1e-5),
+    ] {
+        let fd_comp = FdComponent::new(
+            "fd_",
+            "FdSmooth",
+            vec![
+                ParamSpec::new("a", 1.0, ParamLinearity::Linear).with_bounds(-10.0, 10.0),
+                ParamSpec::new("b", 0.5, ParamLinearity::Nonlinear).with_bounds(-5.0, 5.0),
+                ParamSpec::new("c", 0.2, ParamLinearity::Nonlinear).with_bounds(-5.0, 5.0),
+            ],
+            |xs_in: &[f64], p: &[f64], out: &mut [f64]| {
+                for (&xi, oi) in xs_in.iter().zip(out.iter_mut()) {
+                    *oi = p[0] * p[1].mul_add(xi, p[2]).sin();
+                }
+            },
+        )
+        .with_fd_mode(mode);
+        verify_component_smooth(&fd_comp, &x_adapt, &dp, &dv, &da, abs_t, rel_t);
+    }
+
+    let mapped = MapDomain::new(Gaussian::new("mg_"), |pt: [f64; 2]| 0.5 * (pt[0] + pt[1]));
+    let mp = vec![
+        draw_smooth_f64(u, 0.5, 5.0)?,
+        draw_smooth_f64(u, -2.0, 2.0)?,
+        draw_smooth_f64(u, 0.4, 3.0)?,
+    ];
+    let mv = draw_smooth_vec(u, 3, -1.0, 1.0)?;
+    let ma = draw_smooth_vec(u, 3, -1.0, 1.0)?;
+    verify_component_smooth(&mapped, &pts_2d, &mp, &mv, &ma, 1e-6, 1e-5);
+
+    // PCHIP FixedCurve across all 3 Extrapolation variants
+    let knots_x = draw_sorted_grid(u, 5, -3.0, 3.0, 0.5)?;
+    let knots_y = draw_smooth_vec(u, 5, -3.0, 3.0)?;
+    let extrap = match u.int_in_range(0_u8..=2)? {
+        0 => Extrapolation::Clamp,
+        1 => Extrapolation::Zero,
+        _ => Extrapolation::Linear,
+    };
+    let pchip = FixedCurve::from_xy("fcp_", &knots_x, &knots_y, extrap)
+        .expect("strictly increasing PCHIP knots");
+    let query_raw = draw_sorted_grid(u, 10, knots_x[0] - 1.5, knots_x[4] + 1.5, 0.1)?;
+    let query_safe: Vec<f64> = query_raw
+        .into_iter()
+        .filter(|&xi| knots_x.iter().all(|&xk| (xi - xk).abs() >= 0.05))
+        .collect();
+    if !query_safe.is_empty() {
+        verify_x_deriv_1d(&pchip, &query_safe, &[]);
+        for &xi in &query_safe {
+            let (v, d1, d2) = pchip
+                .eval_pchip_derivatives(xi)
+                .expect("PCHIP derivatives present");
+            assert!(v.is_finite() && d1.is_finite() && d2.is_finite());
+            if let Some(fd2) = central_fd_4pt(
+                |t| pchip.eval_pchip_derivatives(t).expect("present").1,
+                xi,
+            ) {
+                let h = 1e-6 * (1.0 + xi.abs());
+                let ulp_floor = 64.0 * f64::EPSILON * d1.abs() / h;
+                assert_close_with_tol(
+                    d2,
+                    fd2,
+                    1e-5 + ulp_floor,
+                    1e-4,
+                    "PCHIP eval_pchip_derivatives d2",
+                );
+            }
+        }
+    }
+
+    // Also touch FixedCurve::new closure path
+    let fc_c = FixedCurve::new("fcc_", |x: f64| x.cos());
+    verify_component_smooth(&fc_c, &x_adapt, &[], &[], &[], 1e-6, 1e-5);
+    assert!(Model::leaf(Gaussian::new("dg_")).leaves()[0].bound_derived_specs().len() == 2);
+
+    Ok(())
+}
+
+/// Fuzz harness entrypoint for Target 04 (`models_and_components`), shared between
+/// stable `arbtest` and nightly `cargo-fuzz`.
+pub fn fuzz_models_and_components(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
+    match draw_regime(u)? {
+        Regime::Adversarial => run_adversarial(u),
+        Regime::Smooth => run_smooth(u),
+    }
+}
