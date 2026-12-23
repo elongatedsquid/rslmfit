@@ -216,7 +216,11 @@ impl McmcChain {
             col.push(v);
         }
         col.sort_by(f64::total_cmp);
-        Ok(sorted_quantile(&col, q))
+        let out = sorted_quantile(&col, q);
+        if !out.is_finite() {
+            return Err(FitError::NonFiniteEvaluation);
+        }
+        Ok(out)
     }
 
     /// Evaluate an arbitrary derived expression (`Tie`) across all retained posterior
@@ -324,7 +328,7 @@ impl McmcChain {
         };
 
         vals.sort_by(f64::total_cmp);
-        Ok(McmcParamSummary {
+        let summary = McmcParamSummary {
             median: sorted_quantile(&vals, 0.5),
             mean,
             std,
@@ -334,7 +338,20 @@ impl McmcChain {
             q975: sorted_quantile(&vals, 0.975),
             r_hat,
             ess,
-        })
+        };
+        if !summary.median.is_finite()
+            || !summary.mean.is_finite()
+            || !summary.std.is_finite()
+            || !summary.q16.is_finite()
+            || !summary.q84.is_finite()
+            || !summary.q025.is_finite()
+            || !summary.q975.is_finite()
+            || !summary.ess.is_finite()
+            || summary.r_hat.is_nan()
+        {
+            return Err(FitError::NonFiniteEvaluation);
+        }
+        Ok(summary)
     }
 
     /// Empirical posterior covariance matrix across all retained draws.
@@ -1029,5 +1046,54 @@ mod tests {
         ));
         let cov = ragged.covariance();
         assert_eq!((cov.nrows(), cov.ncols()), (2, 2));
+    }
+
+    #[test]
+    fn extreme_finite_mcmc_samples_never_return_non_finite_quantile_or_summary() {
+        let base = McmcChain {
+            param_names: vec!["a".to_owned()],
+            samples: vec![vec![-1e308], vec![1e308]],
+            log_prob: vec![0.0, 0.0],
+            acceptance_fraction: 0.5,
+            n_walkers: 2,
+            n_steps: 2,
+            burn_in: 1,
+            thin: 1,
+            summaries: BTreeMap::new(),
+            stopped_early: false,
+        };
+        let q50 = base
+            .quantile("a", 0.5)
+            .expect("opposite-sign extreme finite quantile should not overflow");
+        assert!(q50.is_finite(), "expected finite median, got {q50}");
+        assert!(q50.abs() <= 1e293, "unexpected median {q50}");
+
+        let q25 = base
+            .quantile("a", 0.25)
+            .expect("interpolated extreme finite quantile should not overflow");
+        assert!(q25.is_finite(), "expected finite q25, got {q25}");
+
+        assert!(matches!(
+            base.eval_derived(&Tie::alias("a")),
+            Err(FitError::NonFiniteEvaluation)
+        ));
+
+        let sum_overflow = McmcChain {
+            samples: vec![vec![1e308], vec![1e308]],
+            ..base.clone()
+        };
+        assert!(matches!(
+            sum_overflow.eval_derived(&Tie::alias("a")),
+            Err(FitError::NonFiniteEvaluation)
+        ));
+
+        let var_overflow = McmcChain {
+            samples: vec![vec![1e200], vec![1.1]],
+            ..base
+        };
+        assert!(matches!(
+            var_overflow.eval_derived(&Tie::alias("a")),
+            Err(FitError::NonFiniteEvaluation)
+        ));
     }
 }

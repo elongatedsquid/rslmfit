@@ -836,7 +836,12 @@ pub(crate) fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
     let lo = (pos.floor() as usize).min(n - 1);
     let hi = (pos.ceil() as usize).min(n - 1);
     let frac = pos - (lo as f64);
-    frac.mul_add(sorted[hi] - sorted[lo], sorted[lo])
+    let diff = sorted[hi] - sorted[lo];
+    if diff.is_finite() {
+        frac.mul_add(diff, sorted[lo])
+    } else {
+        (1.0 - frac).mul_add(sorted[lo], frac * sorted[hi])
+    }
 }
 
 /// Lightweight deterministic SplitMix64 PRNG with Normal and Poisson samplers.

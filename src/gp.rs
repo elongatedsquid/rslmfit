@@ -2061,11 +2061,21 @@ impl<X: GpPoint<D>, const D: usize> FittedGp<X, D> {
             loo_residuals.push(res_i);
         }
 
+        let rmse = (sse / (n as f64)).sqrt();
+        if !rmse.is_finite()
+            || !lpl.is_finite()
+            || loo_mean.iter().any(|v| !v.is_finite())
+            || loo_variance.iter().any(|&v| !v.is_finite() || v < 0.0)
+            || loo_residuals.iter().any(|v| !v.is_finite())
+        {
+            return Err(FitError::NonFiniteEvaluation);
+        }
+
         Ok(GpLooReport {
             loo_mean,
             loo_variance,
             loo_residuals,
-            rmse: (sse / (n as f64)).sqrt(),
+            rmse,
             log_pseudo_likelihood: lpl,
         })
     }
@@ -3326,7 +3336,8 @@ impl SplitMix64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        GaussianProcess, GpKernel, GpMean, build_drift_matrix, eval_exact_nlml_and_grad,
+        GaussianProcess, GpApproximation, GpKernel, GpMean, build_drift_matrix,
+        eval_exact_nlml_and_grad,
     };
 
     #[test]
@@ -3465,5 +3476,28 @@ mod tests {
             .with_noise(1e308, false);
         let res = gp.fit(&[1.0_f64, 2.0, 3.0], &[1.0, 2.0, 3.0]);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn gp_analytic_loo_cv_rejects_overflowing_residuals_instead_of_returning_non_finite_report() {
+        let fitted_exact = GaussianProcess::<1>::new(GpKernel::rbf(1000.0, 1.0))
+            .with_mean(GpMean::Zero)
+            .with_optimize_hyperparams(false)
+            .with_noise(1000.0, false)
+            .fit(&[0.0_f64, 1.0, 2.0], &[1e155, -1e155, 1e155])
+            .expect("Exact GP fit succeeds with finite NLML when variance scales down alpha");
+        let fitted_fitc = GaussianProcess::<1>::new(GpKernel::rbf(1000.0, 1.0))
+            .with_mean(GpMean::Zero)
+            .with_approximation(GpApproximation::Fitc { n_inducing: 2 })
+            .with_optimize_hyperparams(false)
+            .with_noise(1000.0, false)
+            .fit(&[0.0_f64, 1.0, 2.0], &[1e155, -1e155, 1e155])
+            .expect("FITC GP fit succeeds with finite NLML when variance scales down alpha");
+        for gp in [&fitted_exact, &fitted_fitc] {
+            assert!(matches!(
+                gp.analytic_loo_cv(),
+                Err(crate::FitError::NonFiniteEvaluation)
+            ));
+        }
     }
 }
