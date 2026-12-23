@@ -814,7 +814,12 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         let delta_stat = (restricted.chisq - self.chisq).max(0.0);
         let dist = ChiSquared::new(df as f64)
             .map_err(|_| FitError::InvalidConfig("invalid chi-square degrees of freedom"))?;
-        let p_value = dist.sf(delta_stat).clamp(0.0, 1.0);
+        let p_value = if delta_stat < f64::MIN_POSITIVE {
+            // Subnormal statistics underflow to `0` inside statrs' `gamma_ur` (panics).
+            1.0
+        } else {
+            dist.sf(delta_stat).clamp(0.0, 1.0)
+        };
         Ok(LrtResult {
             delta_stat,
             p_value,
@@ -1767,7 +1772,12 @@ pub(crate) fn compute_gof_p_value(
         return None;
     }
     let dist = ChiSquared::new(dof as f64).ok()?;
-    Some(dist.sf(chisq.max(0.0)).clamp(0.0, 1.0))
+    // statrs evaluates `gamma_ur(k/2, x * 0.5)`, which panics when a subnormal `x` underflows to
+    // `0`; the survival function is exactly `1` to double precision for such tiny statistics.
+    if chisq < f64::MIN_POSITIVE {
+        return Some(1.0);
+    }
+    Some(dist.sf(chisq).clamp(0.0, 1.0))
 }
 
 /// Exact expectation $C_e(\mu)$ and variance $C_v(\mu)$ of a single-bin Poisson
@@ -1885,6 +1895,23 @@ fn anderson_darling_normal(res: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::kaastra_bin_moments;
+
+    /// Regression (fuzz Target 07): a subnormal `chisq` (e.g. `5e-324`) underflowed to `0` inside
+    /// statrs' `ChiSquared::sf` (`x * 0.5`), whose `gamma_ur` then panicked with `XInvalid`.
+    #[test]
+    fn gof_p_value_subnormal_chisq_never_panics() {
+        use crate::objective::{Loss, Objective};
+        for chisq in [5e-324, -5e-324, f64::MIN_POSITIVE, 1e-310, 0.0, f64::MAX] {
+            for dof in [1_usize, 3, 1000] {
+                let p = super::compute_gof_p_value(chisq, dof, false, &Objective::PoissonCash, Loss::Linear)
+                    .expect("p-value defined");
+                assert!((0.0..=1.0).contains(&p), "chisq={chisq:e} dof={dof}: p={p}");
+                if chisq < 1e-300 {
+                    assert!((p - 1.0).abs() < 1e-12, "chisq={chisq:e} dof={dof}: p={p}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn kaastra_bin_moments_continuous_at_asymptotic_crossover() {
