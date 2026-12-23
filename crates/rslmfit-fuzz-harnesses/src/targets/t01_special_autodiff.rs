@@ -818,6 +818,11 @@ fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
         j_val.d1
     );
 
+    assert!(
+        j_val.d2.is_finite(),
+        "non-finite smooth Jet2.d2 at x0={x0}: j={j_val:?}, expr={expr:?}"
+    );
+
     if d_val.eps.abs() <= 1e100
         && let Some(fd1) = central_fd_4pt(|t| expr.eval_smooth::<f64>(t), x0)
     {
@@ -827,9 +832,13 @@ fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     let h2 = 1e-5 * (1.0 + x0.abs());
     let dp = expr.eval_smooth::<Dual>(Dual::variable(x0 + h2));
     let dm = expr.eval_smooth::<Dual>(Dual::variable(x0 - h2));
+    assert!(
+        dp.re.is_finite() && dp.eps.is_finite() && dm.re.is_finite() && dm.eps.is_finite(),
+        "non-finite perturbed Dual at x0={x0}±{h2}: dp={dp:?}, dm={dm:?}, expr={expr:?}"
+    );
     if [j_val.val, j_val.d1, j_val.d2, dp.re, dp.eps, dm.re, dm.eps]
         .into_iter()
-        .all(|v| v.is_finite() && v.abs() <= 1e100)
+        .all(|v| v.abs() <= 1e100)
     {
         let fd2 = (dp.eps - dm.eps) / (2.0 * h2);
         if fd2.is_finite() {
@@ -846,6 +855,14 @@ fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     // 4b. Curved input Taylor jet x(t) = x0 + v1 * t + 0.5 * v2 * t^2 (exercises nonzero incoming Jet2.d2)
     let j_curved = expr.eval_smooth::<Jet2>(Jet2::new(x0, v1, v2));
     let d_curved = expr.eval_smooth::<Dual>(Dual::new(x0, v1));
+    assert!(
+        d_curved.re.is_finite()
+            && d_curved.eps.is_finite()
+            && j_curved.val.is_finite()
+            && j_curved.d1.is_finite()
+            && j_curved.d2.is_finite(),
+        "non-finite curved smooth evaluation at x0={x0}, v1={v1}, v2={v2}: d={d_curved:?}, j={j_curved:?}, expr={expr:?}"
+    );
     let c_scale = d_curved.eps.abs().max(j_curved.d1.abs()).max(d_curved.re.abs());
     let c_tol = 1e-12 * (1.0 + c_scale);
     assert!(
@@ -862,9 +879,13 @@ fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     );
     let dcp = expr.eval_smooth::<Dual>(x_plus);
     let dcm = expr.eval_smooth::<Dual>(x_minus);
+    assert!(
+        dcp.re.is_finite() && dcp.eps.is_finite() && dcm.re.is_finite() && dcm.eps.is_finite(),
+        "non-finite perturbed curved Dual: dcp={dcp:?}, dcm={dcm:?}, expr={expr:?}"
+    );
     if [j_curved.d2, dcp.eps, dcm.eps]
         .into_iter()
-        .all(|v| v.is_finite() && v.abs() <= 1e100)
+        .all(|v| v.abs() <= 1e100)
     {
         let fd2_curved = (dcp.eps - dcm.eps) / (2.0 * hc);
         let s2c = j_curved.d2.abs().max(fd2_curved.abs());
