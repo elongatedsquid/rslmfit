@@ -1,7 +1,7 @@
 # Whole-Project Dual-Runner Fuzzing Design (`arbtest` + `cargo-fuzz`)
 
 - **Date**: 2026-12-23
-- **Status**: Draft (awaiting user approval)
+- **Status**: Approved
 - **Scope**: End-to-end structure-aware, differential, metamorphic, zero-allocation, and wire-deserialization fuzzing across all 6 subsystem layers (all 51 `.rs` files in [`src/`](../../../src/lib.rs)) of `rslmfit`.
 
 ---
