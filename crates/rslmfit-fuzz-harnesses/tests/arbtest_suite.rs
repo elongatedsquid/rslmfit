@@ -209,6 +209,45 @@ fn test_serde_wire_extreme_mcmc_chain_and_adversarial_gp_extrapolation() {
 }
 
 #[test]
+#[cfg(feature = "serde")]
+fn test_serde_wire_roundtrip_extremes_and_fast_adversarial_branch2() {
+    // 1. Extreme finite float round-trip (`f64::MAX`, `f64::MIN`, `f64::MIN_POSITIVE`, subnormal `5e-324`, `-0.0`)
+    for val_lit in [
+        "1.7976931348623157e308",
+        "-1.7976931348623157e308",
+        "2.2250738585072014e-308",
+        "5e-324",
+        "-0.0",
+    ] {
+        let json = format!(
+            r#"{{"name":"l_slope","value":{val_lit},"min":null,"max":null,"vary":true,"tie":null}}"#
+        );
+        let mut buf = json.into_bytes();
+        // `Unstructured` reads control flags from the tail:
+        // branch1 = true (1), raw-bytes arm = true (1), tag = 3 (Parameter).
+        buf.extend_from_slice(&[3, 1, 1]);
+        let _ = fuzz_serde_wire(&mut Unstructured::new(&buf));
+    }
+
+    // 2. Sweep Branch 2 across deterministic buffers covering Adversarial & Smooth regimes
+    // (including NUTS adversarial max_tree_depth bounds) and verify bounded latency.
+    let start = std::time::Instant::now();
+    for seed_byte in 0_u8..64 {
+        let mut buf = [seed_byte; 128];
+        // Force Branch 2 (`run` first bool = false -> last byte = 0)
+        buf[127] = 0;
+        buf[126] = seed_byte % 10; // regime bucket (0..4 Adversarial, 4..10 Smooth)
+        buf[125] = seed_byte & 1; // fit_and_inference vs ode_pde_gp
+        let _ = fuzz_serde_wire(&mut Unstructured::new(&buf));
+    }
+    assert!(
+        start.elapsed().as_millis() < 2_000,
+        "64 Branch 2 iterations took unexpectedly long: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
 fn test_target03_deep_smooth_multihop_extremal_slices() {
     // High-byte slices drive Regime::Smooth (`>= 40`), `n_params = 10`, and max-gain multi-hop ties.
     for fill in [0xFF_u8, 0xFE_u8, 0xFD_u8, 0xFC_u8, 0xC0_u8, 0x80_u8] {

@@ -27,7 +27,8 @@ mod imp {
     use serde::de::DeserializeOwned;
 
     use crate::rng::{
-        Regime, assert_fit_report_invariants, draw_adversarial_f64, draw_regime, draw_smooth_f64,
+        Regime, assert_fit_report_invariants, assert_mcmc_chain_invariants, draw_adversarial_f64,
+        draw_regime, draw_smooth_f64,
     };
 
     const SEED_TEMPLATES: &[&str] = &[
@@ -94,10 +95,115 @@ mod imp {
         r#"{"leverage":[0.5,0.5],"studentized_residuals":[0.1,-0.1],"cooks_distance":[0.01,0.01],"durbin_watson":2.0,"runs_z":0.0,"runs_p_value":1.0,"anderson_darling":0.2}"#,
     ];
 
+    fn json_values_approx_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+        use serde_json::Value;
+        match (a, b) {
+            (Value::Null, Value::Null) => true,
+            (Value::Bool(x), Value::Bool(y)) => x == y,
+            (Value::String(x), Value::String(y)) => x == y,
+            (Value::Number(nx), Value::Number(ny)) => {
+                if nx == ny {
+                    return true;
+                }
+                if let (Some(ix), Some(iy)) = (nx.as_i64(), ny.as_i64()) {
+                    return ix == iy;
+                }
+                if let (Some(ux), Some(uy)) = (nx.as_u64(), ny.as_u64()) {
+                    return ux == uy;
+                }
+                match (nx.as_f64(), ny.as_f64()) {
+                    (Some(fx), Some(fy)) if fx.is_finite() && fy.is_finite() => {
+                        let tol = 1e-12 * (1.0 + fx.abs().max(fy.abs()));
+                        (fx - fy).abs() <= tol
+                    }
+                    _ => false,
+                }
+            }
+            (Value::Array(ax), Value::Array(ay)) => {
+                ax.len() == ay.len()
+                    && ax
+                        .iter()
+                        .zip(ay.iter())
+                        .all(|(vx, vy)| json_values_approx_eq(vx, vy))
+            }
+            (Value::Object(mx), Value::Object(my)) => {
+                mx.len() == my.len()
+                    && mx
+                        .iter()
+                        .all(|(k, vx)| my.get(k).is_some_and(|vy| json_values_approx_eq(vx, vy)))
+            }
+            _ => false,
+        }
+            }
+
     fn try_roundtrip<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Option<T> {
         let val = serde_json::from_slice::<T>(bytes).ok()?;
-        let _ = serde_json::to_vec(&val);
-        Some(val)
+        let Ok(re_bytes) = serde_json::to_vec(&val) else {
+            return Some(val);
+        };
+        let val2: T = serde_json::from_slice(&re_bytes).expect("re-deserialize");
+        let re_bytes2 =
+            serde_json::to_vec(&val2).expect("re-serialize round-tripped wire value");
+        let v1: serde_json::Value =
+            serde_json::from_slice(&re_bytes).expect("parse first serialized JSON Value");
+        let v2: serde_json::Value =
+            serde_json::from_slice(&re_bytes2).expect("parse second serialized JSON Value");
+        assert!(
+            json_values_approx_eq(&v1, &v2),
+            "wire Serialize -> Deserialize round-trip mismatch:\n  v1 = {v1}\n  v2 = {v2}"
+        );
+        Some(val2)
+    }
+
+    fn roundtrip_config<T: DeserializeOwned + Serialize>(val: T, regime: Regime) -> T {
+        match regime {
+            Regime::Smooth => {
+                let json = serde_json::to_string(&val).expect("Smooth config must serialize");
+                let rt: T = serde_json::from_str(&json).expect("Smooth config must deserialize");
+                let json2 =
+                    serde_json::to_string(&rt).expect("re-deserialized Smooth config serialize");
+                let v1: serde_json::Value =
+                    serde_json::from_str(&json).expect("parse Smooth v1 Value");
+                let v2: serde_json::Value =
+                    serde_json::from_str(&json2).expect("parse Smooth v2 Value");
+                assert!(
+                    json_values_approx_eq(&v1, &v2),
+                    "Smooth config round-trip mismatch:\n  v1 = {v1}\n  v2 = {v2}"
+                );
+                rt
+            }
+            Regime::Adversarial => {
+                // `serde_json::to_string` serializes non-finite `f64` (`NaN` / `±Inf`) as JSON
+                // `null`, which `from_str` then rejects for non-optional `f64` fields; fall back
+                // to the raw in-memory struct when non-finite fields cannot round-trip via JSON.
+                let Ok(json) = serde_json::to_string(&val) else {
+                    return val;
+                };
+                let Ok(rt) = serde_json::from_str::<T>(&json) else {
+                    return val;
+                };
+                let json2 = serde_json::to_string(&rt)
+                    .expect("re-deserialized Adversarial config must serialize");
+                let v1: serde_json::Value =
+                    serde_json::from_str(&json).expect("parse Adversarial v1 Value");
+                let v2: serde_json::Value =
+                    serde_json::from_str(&json2).expect("parse Adversarial v2 Value");
+                assert!(
+                    json_values_approx_eq(&v1, &v2),
+                    "Adversarial config round-trip mismatch:\n  v1 = {v1}\n  v2 = {v2}"
+                );
+                rt
+            }
+        }
+    }
+
+    fn roundtrip_config_eq<T>(val: T, regime: Regime) -> T
+    where
+        T: DeserializeOwned + Serialize + PartialEq + Eq + Clone + std::fmt::Debug,
+    {
+        let rt = roundtrip_config(val.clone(), regime);
+        assert_eq!(val, rt, "exact Eq config round-trip mismatch");
+        rt
     }
 
     fn mutate_template_bytes(u: &mut Unstructured<'_>) -> arbitrary::Result<Vec<u8>> {
@@ -453,10 +559,14 @@ mod imp {
             p_int.value = draw_smooth_f64(u, -3.0, 3.0)?;
         }
 
+        p_slope = roundtrip_config(p_slope, regime);
+        p_int = roundtrip_config(p_int, regime);
+
         let mut params: Parameters =
             serde_json::from_str(r#"{"entries":{}}"#).expect("seed Parameters JSON");
         params.upsert(p_slope);
         params.upsert(p_int);
+        params = roundtrip_config(params, regime);
 
         if let Ok(mapping) = ParamMapping::compile(&params.names(), &params) {
             assert!(
@@ -468,59 +578,68 @@ mod imp {
 
         let seed_loss: Loss =
             serde_json::from_str(r#"{"Huber":1.345}"#).expect("seed Loss JSON");
-        let loss = if u.arbitrary::<bool>()? {
-            match u.int_in_range(0_u8..=4)? {
-                0 => Loss::Linear,
-                1 => Loss::SoftL1(draw_val(u, regime, 0.2, 3.0)?),
-                2 => Loss::Huber(draw_val(u, regime, 0.2, 3.0)?),
-                3 => Loss::Cauchy(draw_val(u, regime, 0.2, 3.0)?),
-                _ => Loss::Arctan(draw_val(u, regime, 0.2, 3.0)?),
-            }
-        } else {
-            seed_loss
-        };
+        let loss = roundtrip_config(
+            if u.arbitrary::<bool>()? {
+                match u.int_in_range(0_u8..=4)? {
+                    0 => Loss::Linear,
+                    1 => Loss::SoftL1(draw_val(u, regime, 0.2, 3.0)?),
+                    2 => Loss::Huber(draw_val(u, regime, 0.2, 3.0)?),
+                    3 => Loss::Cauchy(draw_val(u, regime, 0.2, 3.0)?),
+                    _ => Loss::Arctan(draw_val(u, regime, 0.2, 3.0)?),
+                }
+            } else {
+                seed_loss
+            },
+            regime,
+        );
         let _ = loss.validate();
 
         let seed_objective: Objective =
             serde_json::from_str(r#"{"StudentT":{"nu":4.0}}"#).expect("seed Objective JSON");
-        let objective = match u.int_in_range(0_u8..=4)? {
-            0 => Objective::LeastSquares,
-            1 => {
-                if matches!(seed_objective, Objective::StudentT { .. }) {
-                    Objective::StudentT {
-                        nu: draw_val(u, regime, 0.5, 10.0)?,
+        let objective = roundtrip_config(
+            match u.int_in_range(0_u8..=4)? {
+                0 => Objective::LeastSquares,
+                1 => {
+                    if matches!(seed_objective, Objective::StudentT { .. }) {
+                        Objective::StudentT {
+                            nu: draw_val(u, regime, 0.5, 10.0)?,
+                        }
+                    } else {
+                        Objective::LeastSquares
                     }
-                } else {
-                    Objective::LeastSquares
                 }
-            }
-            2 => Objective::NegativeBinomial {
-                alpha: draw_val(u, regime, 0.1, 2.0)?,
+                2 => Objective::NegativeBinomial {
+                    alpha: draw_val(u, regime, 0.1, 2.0)?,
+                },
+                3 => Objective::PoissonWStat {
+                    bg_counts: vec![draw_val(u, regime, 0.0, 5.0)?; x.len()],
+                    exposure_ratio: draw_val(u, regime, 0.2, 2.0)?,
+                },
+                _ => Objective::PoissonCash,
             },
-            3 => Objective::PoissonWStat {
-                bg_counts: vec![draw_val(u, regime, 0.0, 5.0)?; x.len()],
-                exposure_ratio: draw_val(u, regime, 0.2, 2.0)?,
-            },
-            _ => Objective::PoissonCash,
-        };
+            regime,
+        );
         let _ = objective.validate(x.len());
 
         let seed_weights: Weights = serde_json::from_str(r#"{"PoissonNeyman":{"floor":1.0}}"#)
             .expect("seed Weights JSON");
-        let weights = match u.int_in_range(0_u8..=3)? {
-            0 => Weights::Unweighted,
-            1 => Weights::Sigma(vec![draw_val(u, regime, 0.1, 2.0)?; x.len()]),
-            2 => Weights::Direct(vec![draw_val(u, regime, 0.0, 3.0)?; x.len()]),
-            _ => {
-                if matches!(seed_weights, Weights::PoissonNeyman { .. }) {
-                    Weights::PoissonNeyman {
-                        floor: draw_val(u, regime, 0.1, 2.0)?,
+        let weights = roundtrip_config(
+            match u.int_in_range(0_u8..=3)? {
+                0 => Weights::Unweighted,
+                1 => Weights::Sigma(vec![draw_val(u, regime, 0.1, 2.0)?; x.len()]),
+                2 => Weights::Direct(vec![draw_val(u, regime, 0.0, 3.0)?; x.len()]),
+                _ => {
+                    if matches!(seed_weights, Weights::PoissonNeyman { .. }) {
+                        Weights::PoissonNeyman {
+                            floor: draw_val(u, regime, 0.1, 2.0)?,
+                        }
+                    } else {
+                        Weights::Unweighted
                     }
-                } else {
-                    Weights::Unweighted
                 }
-            }
-        };
+            },
+            regime,
+        );
 
         let mut prior: Prior = serde_json::from_str(
             r#"{"Gaussian":{"param":"l_slope","mean":2.0,"sigma":1.0}}"#,
@@ -535,6 +654,7 @@ mod imp {
             *mean = draw_val(u, regime, -2.0, 4.0)?;
             *sigma = draw_val(u, regime, 0.2, 3.0)?;
         }
+        prior = roundtrip_config(prior, regime);
 
         let mut batch_cfg: BatchConfig = serde_json::from_str(
             r#"{"loss":"Linear","objective":"LeastSquares","priors":[],"scale_covar":null,"record_history":true}"#,
@@ -543,6 +663,7 @@ mod imp {
         batch_cfg.loss = loss;
         batch_cfg.objective = objective.clone();
         batch_cfg.priors = vec![prior.clone()];
+        batch_cfg = roundtrip_config(batch_cfg, regime);
 
         if let Ok(compiled) = model.compile(&params) {
             assert!(compiled.initial_phi().iter().all(|v| v.is_finite()));
@@ -582,6 +703,7 @@ mod imp {
                     if regime == Regime::Adversarial && u.arbitrary::<bool>()? {
                         prof.joint_params = if u.arbitrary::<bool>()? { 0 } else { usize::MAX };
                     }
+                    prof = roundtrip_config(prof, regime);
                     if let Ok(ci) = report.profile_confidence_interval("l_slope", &x, &y, &prof) {
                         assert!(
                             ci.lower.is_finite()
@@ -604,9 +726,15 @@ mod imp {
                         mcmc_cfg.burn_in = u.int_in_range(0_usize..=5)?;
                         mcmc_cfg.thin = u.int_in_range(0_usize..=2)?;
                     }
-                    let _ = EnsembleSampler::new(mcmc_cfg).sample_report(&report, &x, &y, &weights);
+                    mcmc_cfg = roundtrip_config(mcmc_cfg, regime);
+                    if let Ok(chain) =
+                        EnsembleSampler::new(mcmc_cfg).sample_report(&report, &x, &y, &weights)
+                    {
+                        assert_mcmc_chain_invariants(&chain);
+                    }
                 }
                 2 => {
+                    const ADVERSARIAL_TREE_DEPTHS: [usize; 6] = [0, 1, 2, 3, 15, 16];
                     let mut nuts_cfg: NutsConfig = serde_json::from_str(
                         r#"{"n_chains":1,"n_warmup":1,"n_draws_per_chain":2,"thin":1,"target_accept":0.8,"max_tree_depth":2,"init_scale":0.05,"seed":7,"marginalize_sigma":false}"#,
                     )
@@ -617,13 +745,13 @@ mod imp {
                         nuts_cfg.n_chains = u.int_in_range(0_usize..=2)?;
                         nuts_cfg.n_draws_per_chain = u.int_in_range(0_usize..=2)?;
                         nuts_cfg.thin = u.int_in_range(0_usize..=2)?;
-                        nuts_cfg.max_tree_depth = if u.arbitrary::<bool>()? {
-                            0
-                        } else {
-                            u.int_in_range(1_usize..=16)?
-                        };
+                        nuts_cfg.max_tree_depth = ADVERSARIAL_TREE_DEPTHS
+                            [u.int_in_range(0..=ADVERSARIAL_TREE_DEPTHS.len() - 1)?];
                     }
-                    let _ = NutsSampler::new(nuts_cfg).sample_report(&report, &x, &y);
+                    nuts_cfg = roundtrip_config(nuts_cfg, regime);
+                    if let Ok(chain) = NutsSampler::new(nuts_cfg).sample_report(&report, &x, &y) {
+                        assert_mcmc_chain_invariants(&chain);
+                    }
                 }
                 _ => {
                     let mut strat: CvStrategy =
@@ -634,11 +762,12 @@ mod imp {
                     {
                         *k = u.int_in_range(0_usize..=8)?;
                     }
+                    strat = roundtrip_config_eq(strat, regime);
                     let cv_cfg = CvConfig {
                         strategy: strat,
                         ..CvConfig::default()
                     };
-                    let _ = cross_validate(
+                    if let Ok(cv) = cross_validate(
                         &model,
                         &params,
                         &x,
@@ -646,7 +775,20 @@ mod imp {
                         &weights,
                         &TrustRegionLm::default().with_max_iter(2),
                         &cv_cfg,
-                    );
+                    ) {
+                        if cv.n_failed_folds == 0 {
+                            assert!(cv.mean_mse.is_finite() && cv.rmse.is_finite());
+                        }
+                        assert!(
+                            !cv.fold_mse.is_empty()
+                                && cv.fold_mse.iter().all(|v| v.is_finite() && *v >= 0.0)
+                                && cv.mean_mse.is_finite()
+                                && cv.std_mse.is_finite()
+                                && cv.rmse.is_finite()
+                                && cv.weighted_rmse.is_finite()
+                                && cv.mean_deviance.is_finite()
+                        );
+                    }
                 }
             }
         }
@@ -665,15 +807,25 @@ mod imp {
             } else {
                 u.int_in_range(1_usize..=2)?
             };
+            auto_cfg = roundtrip_config(auto_cfg, regime);
             if let Ok(sp) = BSpline::uniform("bs_", 0.0, 4.0, 4, 2) {
                 let c_ids = sp.coeffs().to_vec();
                 let sp_model = Model::leaf(sp);
-                if let Ok(sp_params) = sp_model.make_params() {
-                    let _ = sp_model
+                if let Ok(sp_params) = sp_model.make_params()
+                    && let Ok(auto) = sp_model
                         .fit(&sp_params, &x, &y)
                         .prior(Prior::smoothness_l2(c_ids, 2, 1.0))
                         .solver(TrustRegionLm::default().with_max_iter(3))
-                        .fit_auto_smooth(&auto_cfg);
+                        .fit_auto_smooth(&auto_cfg)
+                {
+                    assert_fit_report_invariants(&auto.report, &sp_params, x.len());
+                    assert!(
+                        !auto.lambdas.is_empty()
+                            && auto.lambdas.iter().all(|&lam| lam.is_finite() && lam > 0.0)
+                            && !auto.criterion_value.is_nan(),
+                        "invalid AutoSmoothReport lambdas/criterion: {:?}",
+                        auto.lambdas
+                    );
                 }
             }
         }
@@ -704,6 +856,7 @@ mod imp {
                 } else {
                     None
                 };
+                cfg = roundtrip_config(cfg, regime);
 
                 let comp = ode_component!(
                     prefix: "ode_",
@@ -753,6 +906,7 @@ mod imp {
                 } else {
                     u.int_in_range(0_usize..=2)?
                 };
+                cfg1 = roundtrip_config(cfg1, regime);
 
                 let pde1 = pde_1d_component!(
                     prefix: "p1d_",
@@ -798,6 +952,7 @@ mod imp {
                     cfg2.nx = u.int_in_range(3_usize..=5)?;
                     cfg2.ny = u.int_in_range(3_usize..=5)?;
                 }
+                cfg2 = roundtrip_config(cfg2, regime);
                 let pde2 = pde_2d_component!(
                     prefix: "p2d_",
                     name: "Heat2D",
@@ -854,6 +1009,7 @@ mod imp {
                     },
                     _ => kernel,
                 };
+                kernel = roundtrip_config(kernel, regime);
                 let _ = kernel.validate();
 
                 let mut cfg: GpConfig<1> = serde_json::from_str(
@@ -881,6 +1037,7 @@ mod imp {
                         },
                     };
                 }
+                cfg = roundtrip_config(cfg, regime);
 
                 let x_gp = [0.0_f64, 0.7, 1.4, 2.1, 2.8];
                 let y_gp = [0.2_f64, 0.9, 1.1, 0.4, -0.3];
@@ -923,12 +1080,15 @@ mod imp {
                 }
             }
             _ => {
-                let extrap: Extrapolation = serde_json::from_str(match u.int_in_range(0_u8..=2)? {
-                    0 => r#""Clamp""#,
-                    1 => r#""Zero""#,
-                    _ => r#""Linear""#,
-                })
-                .expect("seed Extrapolation JSON");
+                let extrap: Extrapolation = roundtrip_config_eq(
+                    serde_json::from_str(match u.int_in_range(0_u8..=2)? {
+                        0 => r#""Clamp""#,
+                        1 => r#""Zero""#,
+                        _ => r#""Linear""#,
+                    })
+                    .expect("seed Extrapolation JSON"),
+                    regime,
+                );
                 if let Ok(fc) =
                     FixedCurve::from_xy("fc_", &[0.0, 1.0, 2.0], &[1.0, 2.5, 1.5], extrap)
                 {
@@ -936,12 +1096,15 @@ mod imp {
                     fc.eval_into(&[-0.5, 0.5, 2.5, f64::NAN], &[1.0], &mut out);
                 }
 
-                let order: GaussOrder = serde_json::from_str(match u.int_in_range(0_u8..=2)? {
-                    0 => r#""Three""#,
-                    1 => r#""Five""#,
-                    _ => r#""Seven""#,
-                })
-                .expect("seed GaussOrder JSON");
+                let order: GaussOrder = roundtrip_config_eq(
+                    serde_json::from_str(match u.int_in_range(0_u8..=2)? {
+                        0 => r#""Three""#,
+                        1 => r#""Five""#,
+                        _ => r#""Seven""#,
+                    })
+                    .expect("seed GaussOrder JSON"),
+                    regime,
+                );
                 if let Ok(binned) = Model::leaf(Linear::new("l_")).integrate_bin_edges(order, true)
                     && let Ok(bins) = bin_intervals(&[0.0, 1.0, 2.0, 3.0])
                     && let Ok(params) = binned.make_params()

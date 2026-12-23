@@ -1,9 +1,9 @@
 //! Two-regime (`Adversarial` / `Smooth`) random input primitives, 4-point central
-//! finite-difference evaluators, and shared `FitReport` invariant assertions.
+//! finite-difference evaluators, and shared `FitReport` / `McmcChain` invariant assertions.
 
 use arbitrary::Unstructured;
 use nalgebra::DMatrix;
-use rslmfit::{FitReport, Parameters, Tie};
+use rslmfit::{FitReport, McmcChain, Parameters, Tie};
 
 /// Targeted IEEE-754 and branch-threshold dictionary used in [`Regime::Adversarial`].
 const ADVERSARIAL_F64_DICT: [f64; 28] = [
@@ -347,5 +347,64 @@ pub fn assert_fit_report_invariants<X: Copy + Send + Sync + 'static>(
     }
     for &c in &report.cost_history {
         assert!(c.is_finite(), "non-finite cost_history entry = {c:?}");
+    }
+}
+
+/// Assert structural and finiteness invariants on any `Ok(McmcChain)` returned by
+/// [`rslmfit::EnsembleSampler`] or [`rslmfit::NutsSampler`].
+pub fn assert_mcmc_chain_invariants(chain: &McmcChain) {
+    let n_params = chain.param_names.len();
+    assert!(!chain.samples.is_empty(), "McmcChain.samples must be non-empty");
+    assert_eq!(
+        chain.samples.len(),
+        chain.log_prob.len(),
+        "McmcChain samples/log_prob length mismatch"
+    );
+    assert!(
+        chain.acceptance_fraction.is_finite()
+            && (0.0..=1.0).contains(&chain.acceptance_fraction),
+        "invalid McmcChain.acceptance_fraction: {:?}",
+        chain.acceptance_fraction
+    );
+    for (row_idx, row) in chain.samples.iter().enumerate() {
+        assert_eq!(
+            row.len(),
+            n_params,
+            "McmcChain sample row {row_idx} length mismatch"
+        );
+        for (col_idx, &v) in row.iter().enumerate() {
+            assert!(
+                v.is_finite(),
+                "non-finite McmcChain sample at ({row_idx}, {col_idx}): {v:?}"
+            );
+        }
+    }
+    for (idx, &lp) in chain.log_prob.iter().enumerate() {
+        assert!(lp.is_finite(), "non-finite McmcChain.log_prob[{idx}]: {lp:?}");
+    }
+    assert_eq!(
+        chain.summaries.len(),
+        n_params,
+        "McmcChain.summaries count mismatch"
+    );
+    for name in &chain.param_names {
+        let s = chain
+            .summaries
+            .get(name)
+            .unwrap_or_else(|| panic!("missing McmcParamSummary for `{name}`"));
+        assert!(
+            s.median.is_finite()
+                && s.mean.is_finite()
+                && s.std.is_finite()
+                && s.std >= 0.0
+                && s.q16.is_finite()
+                && s.q84.is_finite()
+                && s.q025.is_finite()
+                && s.q975.is_finite()
+                && s.ess.is_finite()
+                && s.ess >= 0.0
+                && !s.r_hat.is_nan(),
+            "invalid McmcParamSummary for `{name}`: {s:?}"
+        );
     }
 }
