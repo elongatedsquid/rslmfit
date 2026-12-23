@@ -212,6 +212,19 @@ fn test_serde_target_compiles_and_runs_under_current_features() {
 
 #[test]
 #[cfg(feature = "serde")]
+fn test_serde_wire_svd_overflow_column_norm_regression() {
+    // Promoted from cargo-fuzz: extreme weights caused jw_mat column norm overflow -> NaN -> nalgebra SVD panic
+    const CRASH_INPUT: &[u8] = &[
+        40, 1, 205, 237, 205, 44, 50, 50, 50, 205, 205, 205, 205, 205, 205, 205, 205, 205, 205,
+        205, 205, 205, 47, 205, 205, 205, 205, 0, 0, 0, 0, 0, 0, 205, 205, 205, 205, 205, 205, 0,
+        155, 36, 120, 10, 67, 165, 67, 28, 219,
+    ];
+    let mut u = Unstructured::new(CRASH_INPUT);
+    let _ = fuzz_serde_wire(&mut u);
+}
+
+#[test]
+#[cfg(feature = "serde")]
 fn test_serde_wire_extreme_mcmc_chain_and_adversarial_gp_extrapolation() {
     for samples_json in [
         r#"[[-1e308],[1e308]]"#,

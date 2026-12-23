@@ -1345,10 +1345,13 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
             &mut scratch.m_jac[..n_total * p],
             &mut scratch.tie_dual[..compiled.mapping.max_tie_arity.max(1)],
         );
+        if !gram.h_full.iter().all(|v| v.is_finite()) {
+            return Err(FitError::NonFiniteEvaluation);
+        }
         let mut d_inv = vec![1.0_f64; p];
         for j in 0..p {
             let dj = gram.h_full[(j, j)].max(0.0).sqrt();
-            if dj > 1e-30 {
+            if dj.is_finite() && dj > 1e-30 {
                 d_inv[j] = 1.0 / dj;
             }
         }
@@ -1357,6 +1360,9 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
             for c in 0..p {
                 h_scaled[(r, c)] *= d_inv[r] * d_inv[c];
             }
+        }
+        if !h_scaled.iter().all(|v| v.is_finite()) {
+            return Err(FitError::NonFiniteEvaluation);
         }
         let eig = h_scaled.symmetric_eigen();
         let ev_max = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
@@ -1457,16 +1463,36 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
         };
 
         let (cond, c_phi) = if quad_priors {
+            if !jw_mat.iter().all(|v| v.is_finite()) {
+                return Err(FitError::NonFiniteEvaluation);
+            }
             let mut d_inv = vec![1.0_f64; p];
             let n_rows = jw_mat.nrows();
             for j in 0..p {
-                let col_norm = jw_mat.column(j).norm();
-                if col_norm > 1e-30 {
-                    d_inv[j] = 1.0 / col_norm;
-                    for i in 0..n_rows {
-                        jw_mat[(i, j)] *= d_inv[j];
+                let max_abs = (0..n_rows).fold(0.0_f64, |acc, i| acc.max(jw_mat[(i, j)].abs()));
+                if max_abs > 0.0 {
+                    let scaled_sq: f64 = (0..n_rows)
+                        .map(|i| {
+                            let t = jw_mat[(i, j)] / max_abs;
+                            t * t
+                        })
+                        .sum();
+                    let sqrt_sq = scaled_sq.sqrt();
+                    let col_norm = max_abs * sqrt_sq;
+                    if col_norm > 1e-30 {
+                        d_inv[j] = if col_norm.is_finite() {
+                            1.0 / col_norm
+                        } else {
+                            (1.0 / max_abs) / sqrt_sq
+                        };
+                        for i in 0..n_rows {
+                            jw_mat[(i, j)] = (jw_mat[(i, j)] / max_abs) / sqrt_sq;
+                        }
                     }
                 }
+            }
+            if !jw_mat.iter().all(|v| v.is_finite()) {
+                return Err(FitError::NonFiniteEvaluation);
             }
             let svd = jw_mat.svd(false, true);
             let s = &svd.singular_values;
@@ -1506,10 +1532,13 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
                 &mut h_full,
                 &mut dummy_rhs,
             )?;
+            if !h_full.iter().all(|v| v.is_finite()) {
+                return Err(FitError::NonFiniteEvaluation);
+            }
             let mut d_inv = vec![1.0_f64; p];
             for j in 0..p {
                 let dj = h_full[(j, j)].max(0.0).sqrt();
-                if dj > 1e-30 {
+                if dj.is_finite() && dj > 1e-30 {
                     d_inv[j] = 1.0 / dj;
                 }
             }
@@ -1518,6 +1547,9 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
                 for c in 0..p {
                     h_scaled[(r, c)] *= d_inv[r] * d_inv[c];
                 }
+            }
+            if !h_scaled.iter().all(|v| v.is_finite()) {
+                return Err(FitError::NonFiniteEvaluation);
             }
             let eig = h_scaled.symmetric_eigen();
             let ev_max = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
@@ -1913,6 +1945,9 @@ pub fn project_active_free_columns_covariance<X: Copy + Send + Sync + 'static>(
     let sigma = &report.cov_phi;
     let s_at = sigma * a_mat.transpose();
     let a_s_at = &a_mat * &s_at;
+    if !a_s_at.iter().all(|v| v.is_finite()) {
+        return;
+    }
     let svd = a_s_at.svd(true, true);
     let s_max = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
     let a_s_at_pinv = if s_max > 0.0
@@ -1988,4 +2023,27 @@ pub fn project_active_free_columns_covariance<X: Copy + Send + Sync + 'static>(
 
     report.covariance = covariance;
     report.correlation = correlation;
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::models::Linear;
+    use crate::{FitBuilder, Model, TrustRegionLm, Weights};
+
+    #[test]
+    fn build_report_extreme_weights_never_panics_in_svd() {
+        let model = Model::leaf(Linear::new("l_"));
+        let params = model.make_params().expect("make_params");
+        let x = [0.0, 1.0, 2.0, 3.0];
+        let y = [0.0, 1.0, 2.0, 3.0];
+        // Tiny sigma (1e-308) makes w = 1/sigma = 1e308; zero initial residual converges immediately
+        // into build_report_with_gram where w * jac overflows to +Inf and col_norm = +Inf.
+        let res = FitBuilder::new(model, &params, &x, &y)
+            .weights(Weights::Sigma(vec![1e-308; 4]))
+            .solver(TrustRegionLm::default().with_max_iter(2))
+            .run();
+        if let Ok(report) = res {
+            assert!(report.params.iter().all(|(_, p)| p.value.is_finite()));
+        }
+    }
 }

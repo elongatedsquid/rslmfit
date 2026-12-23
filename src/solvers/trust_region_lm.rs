@@ -586,6 +586,9 @@ impl TrustRegionLm {
                         a_mat[(r, r)] += lambda;
                     }
 
+                    if !a_mat.iter().all(|v| v.is_finite()) {
+                        return Err(FitError::NonFiniteEvaluation);
+                    }
                     let svd = a_mat.clone().svd(true, true);
                     let Ok(v_hat) = svd.solve(&scaled_grad, 1e-14) else {
                         lambda *= nu;
@@ -605,6 +608,9 @@ impl TrustRegionLm {
                                 a_mat[(r, c)] = h_mat[(r, c)] * inv_dr / diag_scale[c];
                             }
                             a_mat[(r, r)] += lambda;
+                        }
+                        if !a_mat.iter().all(|v| v.is_finite()) {
+                            return Err(FitError::NonFiniteEvaluation);
                         }
                         let svd_gn = a_mat.clone().svd(true, true);
                         let Ok(v_gn) = svd_gn.solve(&scaled_grad, 1e-14) else {
