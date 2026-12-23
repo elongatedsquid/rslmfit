@@ -829,6 +829,9 @@ impl EnsembleSampler {
             } else {
                 0.0
             };
+            if !mean.is_finite() || !var.is_finite() {
+                return Err(FitError::NonFiniteEvaluation);
+            }
             let std = var.max(0.0).sqrt();
             col.sort_by(f64::total_cmp);
 
@@ -860,7 +863,7 @@ impl EnsembleSampler {
             0.0
         };
 
-        Ok(McmcChain {
+        let chain = McmcChain {
             param_names: report.param_names.clone(),
             samples,
             log_prob: retained_lp,
@@ -871,7 +874,52 @@ impl EnsembleSampler {
             thin: cfg.thin,
             summaries,
             stopped_early,
-        })
+        };
+        chain.validate_finiteness()?;
+        Ok(chain)
+    }
+}
+
+impl McmcChain {
+    /// Validate that all draws, log-probabilities, acceptance statistics, and per-parameter
+    /// summaries are finite (and `r_hat` is not `NaN`).
+    pub(crate) fn validate_finiteness(&self) -> Result<()> {
+        let n_params = self.param_names.len();
+        if self.samples.is_empty()
+            || self.samples.len() != self.log_prob.len()
+            || !self.acceptance_fraction.is_finite()
+        {
+            return Err(FitError::NonFiniteEvaluation);
+        }
+        for row in &self.samples {
+            if row.len() != n_params || row.iter().any(|v| !v.is_finite()) {
+                return Err(FitError::NonFiniteEvaluation);
+            }
+        }
+        if self.log_prob.iter().any(|lp| !lp.is_finite()) {
+            return Err(FitError::NonFiniteEvaluation);
+        }
+        if self.summaries.len() != n_params {
+            return Err(FitError::NonFiniteEvaluation);
+        }
+        for name in &self.param_names {
+            let Some(s) = self.summaries.get(name) else {
+                return Err(FitError::NonFiniteEvaluation);
+            };
+            if !s.median.is_finite()
+                || !s.mean.is_finite()
+                || !s.std.is_finite()
+                || !s.q16.is_finite()
+                || !s.q84.is_finite()
+                || !s.q025.is_finite()
+                || !s.q975.is_finite()
+                || !s.ess.is_finite()
+                || s.r_hat.is_nan()
+            {
+                return Err(FitError::NonFiniteEvaluation);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1093,6 +1141,35 @@ mod tests {
         };
         assert!(matches!(
             var_overflow.eval_derived(&Tie::alias("a")),
+            Err(FitError::NonFiniteEvaluation)
+        ));
+    }
+
+    #[test]
+    fn ensemble_sampler_rejects_overflowing_posterior_summaries() {
+        use crate::expr::Model;
+        use crate::models::Constant;
+
+        let cst = Constant::new("c_");
+        let p_c0 = cst.c0();
+        let model = Model::leaf(cst);
+        let x = [0.0_f64, 1.0, 2.0];
+        let y = [1e308_f64, 1e308, 1e308];
+        let mut params = model.make_params().unwrap();
+        params.set(&p_c0, 1e308).unwrap();
+        let weights = Weights::Sigma(vec![1.0; 3]);
+        let rep = model
+            .fit(&params, &x, &y)
+            .weights(weights.clone())
+            .run()
+            .unwrap();
+
+        let cfg = McmcConfig::default()
+            .with_n_walkers(4)
+            .with_n_steps(3)
+            .with_burn_in(1);
+        assert!(matches!(
+            EnsembleSampler::new(cfg).sample_report(&rep, &x, &y, &weights),
             Err(FitError::NonFiniteEvaluation)
         ));
     }

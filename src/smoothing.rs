@@ -492,7 +492,9 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                 let init_lam = if *lambda > 0.0 {
                     lambda.clamp(config.min_lambda, config.max_lambda)
                 } else {
-                    (config.min_lambda * config.max_lambda).sqrt()
+                    (0.5 * (config.min_lambda.ln() + config.max_lambda.ln()))
+                        .exp()
+                        .clamp(config.min_lambda, config.max_lambda)
                 };
                 *lambda = init_lam;
                 terms.push(SmoothTermSpec {
@@ -520,7 +522,9 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                 let init_lam = if *lambda > 0.0 {
                     lambda.clamp(config.min_lambda, config.max_lambda)
                 } else {
-                    (config.min_lambda * config.max_lambda).sqrt()
+                    (0.5 * (config.min_lambda.ln() + config.max_lambda.ln()))
+                        .exp()
+                        .clamp(config.min_lambda, config.max_lambda)
                 };
                 *lambda = init_lam;
                 terms.push(SmoothTermSpec {
@@ -699,6 +703,9 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                 }
             }
 
+            if lambdas.iter().any(|&lam| !lam.is_finite() || lam <= 0.0) || cur_reml.is_nan() {
+                return Err(FitError::NonFiniteEvaluation);
+            }
             Ok(AutoSmoothReport {
                 report: cur_report,
                 lambdas,
@@ -799,6 +806,11 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
             let final_report = solve_at(&lambdas, &warm, &mut priors)?;
             outer_iters += 1;
             let criterion_value = eval_criterion_from_report(&final_report, config.criterion);
+            if lambdas.iter().any(|&lam| !lam.is_finite() || lam <= 0.0)
+                || criterion_value.is_nan()
+            {
+                return Err(FitError::NonFiniteEvaluation);
+            }
             Ok(AutoSmoothReport {
                 report: final_report,
                 lambdas,

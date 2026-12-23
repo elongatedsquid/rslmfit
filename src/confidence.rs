@@ -450,6 +450,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
 
         let name = key.as_param_name();
         let best = self.value(name)?;
+        if !best.is_finite() {
+            return Err(FitError::NonFiniteEvaluation);
+        }
         let param_idx = self
             .compiled
             .mapping
@@ -467,7 +470,11 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         let min_b = p_meta.min;
         let max_b = p_meta.max;
 
-        let stderr = self.stderr(name)?.max(1e-5 * best.abs().max(1.0));
+        let raw_stderr = self.stderr(name)?;
+        if !raw_stderr.is_finite() {
+            return Err(FitError::NonFiniteEvaluation);
+        }
+        let stderr = raw_stderr.max(1e-5 * best.abs().max(1.0));
         // Venzon & Moolgavkar (1988) first-order tangent d(eta)/d(psi) = Cov(eta, psi) / Var(psi)
         let var_psi = self.covariance[(param_idx, param_idx)];
         let tangent: Vec<f64> = if var_psi.is_finite() && var_psi > 1e-30 {
@@ -487,6 +494,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         let predict_warm = |anchor_val: f64, anchor_params: &Parameters, cand_val: f64| -> Parameters {
             let d_psi = cand_val - anchor_val;
             let mut pred = anchor_params.clone();
+            if !d_psi.is_finite() {
+                return pred;
+            }
             for (j, pname) in self.param_names.iter().enumerate() {
                 if j == param_idx || tangent[j] == 0.0 {
                     continue;
@@ -495,13 +505,23 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                     && entry.vary
                     && entry.tie.is_none()
                 {
-                    entry.value = tangent[j].mul_add(d_psi, entry.value).clamp(entry.min, entry.max);
+                    let next_v = tangent[j].mul_add(d_psi, entry.value);
+                    if next_v.is_finite() {
+                        entry.value = next_v.clamp(entry.min, entry.max);
+                    }
                 }
             }
             pred
         };
 
-        let find_bound = |dir: f64, limit: f64| -> (f64, bool) {
+        let find_bound = |dir: f64, limit: f64| -> Result<(f64, bool)> {
+            let has_finite_limit = limit.is_finite();
+            let numeric_ceiling = if dir > 0.0 { f64::MAX } else { f64::MIN };
+            if !has_finite_limit
+                && ((dir > 0.0 && best >= f64::MAX) || (dir < 0.0 && best <= f64::MIN))
+            {
+                return Err(FitError::NonFiniteEvaluation);
+            }
             let mut lo_v = best;
             let mut lo_d = 0.0_f64;
             let mut lo_params = self.params.clone();
@@ -509,15 +529,27 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             let mut hi_v = best;
             let mut hi_d: Option<f64> = None;
             let mut bracketed = false;
+            let mut ever_hit_ceiling = false;
 
             for _ in 0..16 {
-                let mut cand = dir.mul_add(step, best);
-                let hit_limit = if (dir > 0.0 && cand >= limit) || (dir < 0.0 && cand <= limit) {
-                    cand = limit;
-                    true
+                let raw_cand = dir.mul_add(step, best);
+                let (cand, hit_limit, hit_ceiling) = if has_finite_limit
+                    && ((dir > 0.0 && raw_cand >= limit) || (dir < 0.0 && raw_cand <= limit))
+                {
+                    (limit, true, false)
+                } else if !raw_cand.is_finite()
+                    || (dir > 0.0 && raw_cand >= f64::MAX)
+                    || (dir < 0.0 && raw_cand <= f64::MIN)
+                {
+                    (numeric_ceiling, false, true)
                 } else {
-                    false
+                    (raw_cand, false, false)
                 };
+                ever_hit_ceiling |= hit_ceiling;
+
+                if hit_ceiling && (cand - lo_v).abs() == 0.0 {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
 
                 let warm = predict_warm(lo_v, &lo_params, cand);
                 if let Some((d, solved_p)) =
@@ -539,13 +571,16 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                     break;
                 }
                 if hit_limit {
-                    return (limit, true);
+                    return Ok((limit, true));
+                }
+                if hit_ceiling {
+                    return Err(FitError::NonFiniteEvaluation);
                 }
                 step *= 2.0;
             }
 
             if !bracketed {
-                return (lo_v, false);
+                return Ok((lo_v, false));
             }
 
             let tol = 1e-5 * stderr;
@@ -569,7 +604,12 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 } else {
                     0.5
                 };
-                let trial = frac.mul_add(hi_v - lo_v, lo_v);
+                let diff = hi_v - lo_v;
+                let trial = if diff.is_finite() {
+                    frac.mul_add(diff, lo_v)
+                } else {
+                    (1.0 - frac).mul_add(lo_v, frac * hi_v)
+                };
                 let warm = predict_warm(lo_v, &lo_params, trial);
                 if let Some((d, solved_p)) =
                     self.eval_fixed_profile_delta_from(&warm, &[(name, trial)], x, y, options)
@@ -587,11 +627,21 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                     hi_d = None;
                 }
             }
-            (0.5 * (lo_v + hi_v), false)
+            if ever_hit_ceiling && hi_d.is_none() {
+                return Err(FitError::NonFiniteEvaluation);
+            }
+            let mid = 0.5_f64.mul_add(lo_v, 0.5 * hi_v);
+            if !mid.is_finite() {
+                return Err(FitError::NonFiniteEvaluation);
+            }
+            Ok((mid, false))
         };
 
-        let (lower, lower_at_bound) = find_bound(-1.0, min_b);
-        let (upper, upper_at_bound) = find_bound(1.0, max_b);
+        let (lower, lower_at_bound) = find_bound(-1.0, min_b)?;
+        let (upper, upper_at_bound) = find_bound(1.0, max_b)?;
+        if !best.is_finite() || !lower.is_finite() || !upper.is_finite() {
+            return Err(FitError::NonFiniteEvaluation);
+        }
 
         Ok(ProfileInterval {
             param: name.to_owned(),
@@ -672,22 +722,27 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 "profile_derived_interval requires a derived expression with positive variance depending on free parameters",
             ));
         }
-        let stderr = var_g.sqrt();
+        let stderr = var_g.sqrt().max(16.0 * f64::EPSILON * best.abs());
         let inv_scale = 1.0 / stderr.max(1e-6 * best.abs().max(1.0));
         let tangent: Vec<f64> = sigma_g.iter().map(|&sg| sg / var_g).collect();
 
         let predict_warm = |anchor_c: f64, anchor_params: &Parameters, cand_c: f64| -> Parameters {
             let dc = cand_c - anchor_c;
             let mut pred = anchor_params.clone();
-            for (j, pname) in self.param_names.iter().enumerate() {
-                if tangent[j] == 0.0 {
-                    continue;
-                }
-                if let Ok(entry) = pred.get_mut(pname.as_str())
-                    && entry.vary
-                    && entry.tie.is_none()
-                {
-                    entry.value = tangent[j].mul_add(dc, entry.value).clamp(entry.min, entry.max);
+            if dc.is_finite() {
+                for (j, pname) in self.param_names.iter().enumerate() {
+                    if tangent[j] == 0.0 {
+                        continue;
+                    }
+                    if let Ok(entry) = pred.get_mut(pname.as_str())
+                        && entry.vary
+                        && entry.tie.is_none()
+                    {
+                        let next_v = tangent[j].mul_add(dc, entry.value);
+                        if next_v.is_finite() {
+                            entry.value = next_v.clamp(entry.min, entry.max);
+                        }
+                    }
                 }
             }
             nudge_exact_bound_free_params(&mut pred);
@@ -695,6 +750,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         };
 
         let eval_at_c = |warm_p: &Parameters, cand_c: f64| -> Option<(f64, Parameters)> {
+            if !cand_c.is_finite() {
+                return None;
+            }
             let eq_con = build_scaled_tie_eq_constraint(expr, cand_c, inv_scale);
             let builder = self
                 .compiled
@@ -728,7 +786,8 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                     .ok()?,
             };
             let achieved = eval_tie_value(expr, &rep.params).ok()?;
-            if ((achieved - cand_c) * inv_scale).abs() > 1e-3 {
+            let rel_err = (achieved - cand_c) * inv_scale;
+            if !rel_err.is_finite() || rel_err.abs() > 1e-3 {
                 return None;
             }
             let mut next_warm = self.params.clone();
@@ -744,7 +803,11 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             Some(((rep.objective_cost - self.objective_cost).max(0.0), next_warm))
         };
 
-        let find_dir = |dir: f64| -> (f64, bool) {
+        let find_dir = |dir: f64| -> Result<(f64, bool)> {
+            if (dir > 0.0 && best >= f64::MAX) || (dir < 0.0 && best <= f64::MIN) {
+                return Err(FitError::NonFiniteEvaluation);
+            }
+            let numeric_ceiling = if dir > 0.0 { f64::MAX } else { f64::MIN };
             let mut lo_c = best;
             let mut lo_d = 0.0_f64;
             let mut lo_params = self.params.clone();
@@ -753,9 +816,22 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             let mut hi_d: Option<f64> = None;
             let mut bracketed = false;
             let mut hit_infeasible = false;
+            let mut ever_hit_ceiling = false;
 
             for _ in 0..14 {
-                let cand = dir.mul_add(step, best);
+                let raw_cand = dir.mul_add(step, best);
+                let (cand, hit_ceiling) = if !raw_cand.is_finite()
+                    || (dir > 0.0 && raw_cand >= f64::MAX)
+                    || (dir < 0.0 && raw_cand <= f64::MIN)
+                {
+                    (numeric_ceiling, true)
+                } else {
+                    (raw_cand, false)
+                };
+                ever_hit_ceiling |= hit_ceiling;
+                if hit_ceiling && (cand - lo_c).abs() == 0.0 {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
                 let warm = predict_warm(lo_c, &lo_params, cand);
                 if let Some((d, solved_p)) = eval_at_c(&warm, cand) {
                     if d >= delta_target {
@@ -774,11 +850,14 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                     hit_infeasible = true;
                     break;
                 }
+                if hit_ceiling {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
                 step *= 2.0;
             }
 
             if !bracketed {
-                return (lo_c, false);
+                return Ok((lo_c, false));
             }
 
             let tol = 1e-4 * stderr;
@@ -801,7 +880,12 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 } else {
                     0.5
                 };
-                let trial = frac.mul_add(hi_c - lo_c, lo_c);
+                let diff = hi_c - lo_c;
+                let trial = if diff.is_finite() {
+                    frac.mul_add(diff, lo_c)
+                } else {
+                    (1.0 - frac).mul_add(lo_c, frac * hi_c)
+                };
                 let warm = predict_warm(lo_c, &lo_params, trial);
                 if let Some((d, solved_p)) = eval_at_c(&warm, trial) {
                     if d >= delta_target {
@@ -819,15 +903,25 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                     infeasible_wall = true;
                 }
             }
-            if infeasible_wall && hi_d.is_none() {
+            if ever_hit_ceiling && hi_d.is_none() {
+                return Err(FitError::NonFiniteEvaluation);
+            }
+            let (bound, at_bound) = if infeasible_wall && hi_d.is_none() {
                 (lo_c, true)
             } else {
-                (0.5 * (lo_c + hi_c), false)
+                (0.5_f64.mul_add(lo_c, 0.5 * hi_c), false)
+            };
+            if !bound.is_finite() {
+                return Err(FitError::NonFiniteEvaluation);
             }
+            Ok((bound, at_bound))
         };
 
-        let (lower, lower_at_bound) = find_dir(-1.0);
-        let (upper, upper_at_bound) = find_dir(1.0);
+        let (lower, lower_at_bound) = find_dir(-1.0)?;
+        let (upper, upper_at_bound) = find_dir(1.0)?;
+        if !best.is_finite() || !lower.is_finite() || !upper.is_finite() {
+            return Err(FitError::NonFiniteEvaluation);
+        }
 
         Ok(ProfileInterval {
             param: label.to_owned(),
@@ -1124,33 +1218,33 @@ pub(crate) fn nudge_exact_bound_free_params(params: &mut crate::params::Paramete
 }
 
 fn eval_tie_value(expr: &Tie, params: &Parameters) -> Result<f64> {
-    match expr {
-        Tie::Alias(target) => params.value(target.as_str()),
-        Tie::Scale { target, factor } => Ok(factor * params.value(target.as_str())?),
+    let v = match expr {
+        Tie::Alias(target) => params.value(target.as_str())?,
+        Tie::Scale { target, factor } => factor * params.value(target.as_str())?,
         Tie::Affine {
             target,
             scale,
             offset,
-        } => Ok(scale.mul_add(params.value(target.as_str())?, *offset)),
+        } => scale.mul_add(params.value(target.as_str())?, *offset),
         Tie::LinearComb { terms, offset } => {
-            let mut v = *offset;
+            let mut acc = *offset;
             for (name, coeff) in terms {
-                v = coeff.mul_add(params.value(name.as_str())?, v);
+                acc = coeff.mul_add(params.value(name.as_str())?, acc);
             }
-            Ok(v)
+            acc
         }
         Tie::Expr(nl) => {
             let mut vals = Vec::with_capacity(nl.inputs.len());
             for name in &nl.inputs {
                 vals.push(params.value(name.as_str())?);
             }
-            let v = nl.kernel.eval_f64(&vals);
-            if v.is_finite() {
-                Ok(v)
-            } else {
-                Err(FitError::NonFiniteEvaluation)
-            }
+            nl.kernel.eval_f64(&vals)
         }
+    };
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(FitError::NonFiniteEvaluation)
     }
 }
 
@@ -1352,5 +1446,81 @@ mod tests {
             resolve_profile_threshold(4, Some(1.0), true, &Objective::LeastSquares, &huge_joint, 1),
             Err(FitError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn unbounded_extreme_scale_profile_intervals_never_leak_infinity() {
+        use crate::expr::Model;
+        use crate::models::Constant;
+
+        let cst = Constant::new("c_");
+        let p_c0 = cst.c0();
+        let model = Model::leaf(cst);
+        let x = [0.0_f64, 1.0, 2.0];
+
+        // 1. Finite interval near 1.2e308 where `lo + hi > f64::MAX`: both profile methods must
+        // converge to finite lower/upper bounds rather than overflowing `0.5 * (lo + hi)` to +Inf.
+        let y_near_max = [1.2e308_f64, 1.2e308, 1.2e308];
+        let mut params = model.make_params().unwrap();
+        params.set(&p_c0, 1.2e308).unwrap();
+        let w_mid = Weights::Sigma(vec![1e153; 3]);
+        let rep_mid = model
+            .fit(&params, &x, &y_near_max)
+            .weights(w_mid.clone())
+            .run()
+            .unwrap();
+        let opts_mid = ProfileOptions::default().with_weights(w_mid);
+
+        let ci = rep_mid
+            .profile_confidence_interval(&p_c0, &x, &y_near_max, &opts_mid)
+            .expect("1.2e308 finite profile CI should succeed without midpoint overflow");
+        assert!(
+            ci.best.is_finite() && ci.lower.is_finite() && ci.upper.is_finite(),
+            "non-finite profile_confidence_interval: {ci:?}"
+        );
+
+        let ci_der = rep_mid
+            .profile_derived_interval("c0", &Tie::alias(&p_c0), &x, &y_near_max, &opts_mid)
+            .expect("1.2e308 finite derived profile CI should succeed without midpoint overflow");
+        assert!(
+            ci_der.best.is_finite() && ci_der.lower.is_finite() && ci_der.upper.is_finite(),
+            "non-finite profile_derived_interval: {ci_der:?}"
+        );
+
+        // 2. Unbracketable upper bound exceeding `f64::MAX` on an unbounded parameter:
+        // outward step overflows `f64::MAX` without reaching `critical_delta`, so both methods
+        // must return `Err(FitError::NonFiniteEvaluation)` rather than `Ok` with `±Inf`.
+        let y_edge = [1.79e308_f64, 1.79e308, 1.79e308];
+        let mut p_edge = model.make_params().unwrap();
+        p_edge.set(&p_c0, 1.79e308).unwrap();
+        let rep_edge = model
+            .fit(&p_edge, &x, &y_edge)
+            .weights(Weights::Sigma(vec![1e153; 3]))
+            .run()
+            .unwrap();
+        let opts_huge_w = ProfileOptions::default().with_weights(Weights::Sigma(vec![1e308; 3]));
+        assert!(
+            matches!(
+                rep_edge.profile_confidence_interval(&p_c0, &x, &y_edge, &opts_huge_w),
+                Err(FitError::NonFiniteEvaluation)
+            ),
+            "expected NonFiniteEvaluation when unbounded profile upper bound exceeds f64::MAX"
+        );
+        let opts_huge_sigma = ProfileOptions::default()
+            .with_weights(Weights::Sigma(vec![1e153; 3]))
+            .with_sigma_level(1e154);
+        assert!(
+            matches!(
+                rep_edge.profile_derived_interval(
+                    "c0",
+                    &Tie::alias(&p_c0),
+                    &x,
+                    &y_edge,
+                    &opts_huge_sigma
+                ),
+                Err(FitError::NonFiniteEvaluation)
+            ),
+            "expected NonFiniteEvaluation when derived profile upper bound exceeds f64::MAX"
+        );
     }
 }

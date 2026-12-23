@@ -1019,6 +1019,9 @@ impl NutsSampler {
             } else {
                 0.0
             };
+            if !mean.is_finite() || !var.is_finite() {
+                return Err(FitError::NonFiniteEvaluation);
+            }
             let std = var.max(0.0).sqrt();
             col.sort_by(f64::total_cmp);
 
@@ -1068,6 +1071,10 @@ impl NutsSampler {
             summaries,
             stopped_early,
         };
+        chain.validate_finiteness()?;
+        if !mean_tree_depth.is_finite() || adapted_step_sizes.iter().any(|s| !s.is_finite()) {
+            return Err(FitError::NonFiniteEvaluation);
+        }
         let diag = NutsDiagnostics {
             n_divergences,
             n_max_depth_hits,
@@ -1149,4 +1156,36 @@ fn build_metric_cholesky<X: Copy + Send + Sync + 'static>(
         diag[j] = scale;
     }
     DMatrix::from_diagonal(&diag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::Model;
+    use crate::models::Constant;
+
+    #[test]
+    fn nuts_sampler_rejects_overflowing_posterior_summaries() {
+        let cst = Constant::new("c_");
+        let p_c0 = cst.c0();
+        let model = Model::leaf(cst);
+        let x = [0.0_f64, 1.0, 2.0];
+        let y = [1e308_f64, 1e308, 1e308];
+        let mut params = model.make_params().unwrap();
+        params.set(&p_c0, 1e308).unwrap();
+        let rep = model
+            .fit(&params, &x, &y)
+            .weights(Weights::Sigma(vec![1.0; 3]))
+            .run()
+            .unwrap();
+
+        let cfg = NutsConfig::default()
+            .with_n_chains(2)
+            .with_n_warmup(1)
+            .with_n_draws(2);
+        assert!(matches!(
+            NutsSampler::new(cfg).sample_report(&rep, &x, &y),
+            Err(FitError::NonFiniteEvaluation)
+        ));
+    }
 }

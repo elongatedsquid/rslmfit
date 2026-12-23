@@ -780,7 +780,7 @@ pub(crate) fn eval_priors_cost(
                     .index_of(param)
                     .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
                 let x = theta[idx];
-                if x < *min || x > *max {
+                if !x.is_finite() || !(*min..=*max).contains(&x) {
                     return Err(FitError::NonFiniteEvaluation);
                 }
             }
@@ -995,7 +995,7 @@ pub(crate) fn add_priors_cost_and_grad(
                     .index_of(param)
                     .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
                 let x = theta[idx];
-                if x < *min || x > *max {
+                if !x.is_finite() || !(*min..=*max).contains(&x) {
                     return Err(FitError::NonFiniteEvaluation);
                 }
             }
@@ -1352,7 +1352,7 @@ fn add_priors_normal_equations_inner(
                     .index_of(param)
                     .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
                 let x = theta[idx];
-                if x < *min || x > *max {
+                if !x.is_finite() || !(*min..=*max).contains(&x) {
                     return Err(FitError::NonFiniteEvaluation);
                 }
             }
@@ -1797,6 +1797,9 @@ pub(crate) fn append_quadratic_prior_rows(
             }
         }
     }
+    if !total.is_finite() {
+        return Err(FitError::NonFiniteEvaluation);
+    }
     Ok(total)
 }
 
@@ -1837,6 +1840,55 @@ mod tests {
             {
                 assert!(c_cov.is_finite() && h_cov[(0, 0)].is_finite() && rhs[0].is_finite());
             }
+        }
+    }
+
+    #[test]
+    fn uniform_prior_rejects_nan_and_infinite_theta_across_all_evaluators() {
+        let cst = Constant::new("c_");
+        let p_name = cst.c0();
+        let model = Model::leaf(cst);
+        let params = model.make_params().unwrap();
+        let compiled = model.compile(&params).unwrap();
+        let mapping = compiled.mapping();
+        let priors = [Prior::uniform(&p_name, -1.0, 1.0)];
+        priors[0].validate(mapping).unwrap();
+
+        let mut scratch = EvalScratch::new(&compiled, 0);
+        mapping.decode_values_and_jacobian(
+            &[0.25],
+            &mut scratch.theta,
+            &mut scratch.m_jac,
+            &mut scratch.tie_dual,
+        );
+        assert_eq!(eval_priors_cost(&priors, mapping, &scratch).unwrap(), 0.0);
+
+        for bad in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+            scratch.theta[0] = bad;
+            assert!(
+                matches!(
+                    eval_priors_cost(&priors, mapping, &scratch),
+                    Err(FitError::NonFiniteEvaluation)
+                ),
+                "eval_priors_cost accepted {bad:?}"
+            );
+            let mut grad = [0.0_f64; 1];
+            assert!(
+                matches!(
+                    add_priors_cost_and_grad(&priors, mapping, &scratch, &mut grad),
+                    Err(FitError::NonFiniteEvaluation)
+                ),
+                "add_priors_cost_and_grad accepted {bad:?}"
+            );
+            let mut h_mat = DMatrix::<f64>::zeros(1, 1);
+            let mut rhs = DVector::<f64>::zeros(1);
+            assert!(
+                matches!(
+                    add_priors_covariance_hessian(&priors, mapping, &scratch, &mut h_mat, &mut rhs),
+                    Err(FitError::NonFiniteEvaluation)
+                ),
+                "add_priors_covariance_hessian accepted {bad:?}"
+            );
         }
     }
 }

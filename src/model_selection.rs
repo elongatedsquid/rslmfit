@@ -530,6 +530,9 @@ where
         let x_val: Vec<X> = val_indices.iter().map(|&i| x[i]).collect();
         let y_val: Vec<f64> = val_indices.iter().map(|&i| y[i]).collect();
         let preds = report.eval(&x_val).map_err(|_| ())?;
+        if preds.iter().any(|p| !p.is_finite()) {
+            return Err(());
+        }
 
         let mut se_sum = 0.0_f64;
         let mut act_cnt = 0_usize;
@@ -541,6 +544,9 @@ where
                 se_sum = diff.mul_add(diff, se_sum);
                 act_cnt += 1;
             }
+        }
+        if !se_sum.is_finite() {
+            return Err(());
         }
         let mse = (act_cnt > 0).then(|| se_sum / (act_cnt as f64));
         let mut wse_opt: Option<(f64, usize)> = None;
@@ -688,6 +694,14 @@ where
     } else {
         mean_mse
     };
+    if !mean_mse.is_finite()
+        || !std_mse.is_finite()
+        || !rmse.is_finite()
+        || !weighted_rmse.is_finite()
+        || !mean_deviance.is_finite()
+    {
+        return Err(FitError::NonFiniteEvaluation);
+    }
 
     Ok(CvReport {
         fold_mse,
