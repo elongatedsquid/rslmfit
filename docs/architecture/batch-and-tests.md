@@ -30,6 +30,7 @@ flowchart TD
         L1["Layer 1: t01_special_autodiff (special::* · depth-5 Scalar f64/Dual/Jet2 parity & FD)"]
         L2["Layer 2: t02_serde_wire (all 54 Deserialize wire types & consumers) · t03_params_ties_priors (Tie DAGs · bijections · Prior AD/Hessian)"]
         L3["Layer 3: t04_models_components (all 37 models & adapters) · t05_dag_tape_operators (CSE · 1D/2D conv/bin/warp · linearity) · t06_tape_zero_alloc"]
+        L4["Layer 4: t07_objectives_common (8 Objectives x 5 Weights x 5 Losses x Priors · analytic grad vs 4-pt FD · W-stat / Mills helpers) · t08_solvers_smoothing (12 solvers + AugmentedLagrangian + fit_auto_smooth totality · SparseJacobian/SparseLm, VarPro, NnlsLasso KKT, PoissonFisher differential checks)"]
         ARB["Stable Runner: crates/rslmfit-fuzz-harnesses/tests/arbtest_suite.rs (cargo test --workspace)"]
         ZAF["Isolated Zero-Alloc Runners: tests/zero_alloc_fuzz.rs & fuzz/fuzz_targets/tape_zero_alloc.rs (CountingAlloc)"]
         LIBF["Nightly Runner: fuzz/fuzz_targets/*.rs (excluded cargo-fuzz / libFuzzer workspace)"]
@@ -52,16 +53,20 @@ flowchart TD
     HOOK --> L1
     HOOK --> L2
     HOOK --> L3
+    HOOK --> L4
     RNG --> L1
     RNG --> L2
     RNG --> MGEN --> L3
+    MGEN --> L4
     L1 --> ARB
     L2 --> ARB
     L3 --> ARB
+    L4 --> ARB
     L3 --> ZAF
     L1 --> LIBF
     L2 --> LIBF
     L3 --> LIBF
+    L4 --> LIBF
 ```
 
-> **Layer Roadmap**: Layers 1–3 (Targets 01–06) are implemented and active under both `cargo test --workspace` (`arbtest` + isolated `zero_alloc_fuzz`) and nightly `cargo +nightly fuzz`; Layers 4–6 (Targets 07–12) are specified in [`../superpowers/plans/2026-12-23-whole-project-fuzzing.md`](../superpowers/plans/2026-12-23-whole-project-fuzzing.md).
+> **Layer Roadmap**: Layers 1–4 (Targets 01–08) are implemented and active under both `cargo test --workspace` (`arbtest` + isolated `zero_alloc_fuzz`) and nightly `cargo +nightly fuzz`; Layers 5–6 (Targets 09–12) are specified in [`../superpowers/plans/2026-12-23-whole-project-fuzzing.md`](../superpowers/plans/2026-12-23-whole-project-fuzzing.md).
