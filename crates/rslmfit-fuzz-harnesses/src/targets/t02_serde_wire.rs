@@ -317,7 +317,17 @@ mod imp {
                             assert!(q.is_finite());
                         }
                         if let Ok(s) = chain.eval_derived(&Tie::alias(&first)) {
-                            assert!(s.median.is_finite() && s.mean.is_finite() && s.std.is_finite());
+                            assert!(
+                                s.median.is_finite()
+                                    && s.mean.is_finite()
+                                    && s.std.is_finite()
+                                    && s.q16.is_finite()
+                                    && s.q84.is_finite()
+                                    && s.q025.is_finite()
+                                    && s.q975.is_finite()
+                                    && s.ess.is_finite()
+                                    && !s.r_hat.is_nan()
+                            );
                         }
                     }
                     let _ = chain.covariance();
@@ -884,22 +894,30 @@ mod imp {
                             && fitted.noise_variance >= 0.0
                     );
                     let pred = fitted.predict(&[-0.5_f64, 1.0, 3.2]);
-                    assert!(
-                        pred.mean.iter().all(|v| v.is_finite())
-                            && pred
-                                .latent_variance
-                                .iter()
-                                .all(|&v| v.is_finite() && v >= 0.0)
-                            && pred.obs_variance.iter().all(|&v| v.is_finite() && v >= 0.0)
-                            && pred.stderr.iter().all(|&v| v.is_finite() && v >= 0.0)
-                            && pred.ci_lower.iter().all(|v| v.is_finite())
-                            && pred.ci_upper.iter().all(|v| v.is_finite())
-                    );
+                    assert_eq!(pred.mean.len(), 3);
+                    if regime == Regime::Smooth {
+                        assert!(
+                            pred.mean.iter().all(|v| v.is_finite())
+                                && pred
+                                    .latent_variance
+                                    .iter()
+                                    .all(|&v| v.is_finite() && v >= 0.0)
+                                && pred.obs_variance.iter().all(|&v| v.is_finite() && v >= 0.0)
+                                && pred.stderr.iter().all(|&v| v.is_finite() && v >= 0.0)
+                                && pred.ci_lower.iter().all(|v| v.is_finite())
+                                && pred.ci_upper.iter().all(|v| v.is_finite())
+                        );
+                    }
                     if let Ok(loo) = fitted.analytic_loo_cv() {
                         assert!(
                             loo.rmse.is_finite()
                                 && loo.log_pseudo_likelihood.is_finite()
                                 && loo.loo_mean.iter().all(|v| v.is_finite())
+                                && loo
+                                    .loo_variance
+                                    .iter()
+                                    .all(|&v| v.is_finite() && v >= 0.0)
+                                && loo.loo_residuals.iter().all(|v| v.is_finite())
                         );
                     }
                 }

@@ -159,6 +159,65 @@ fn test_serde_target_compiles_and_runs_under_current_features() {
 }
 
 #[test]
+#[cfg(feature = "serde")]
+fn test_serde_wire_extreme_mcmc_chain_and_adversarial_gp_extrapolation() {
+    for samples_json in [
+        r#"[[-1e308],[1e308]]"#,
+        r#"[[1e308],[1e308]]"#,
+        r#"[[1e200],[1.1]]"#,
+    ] {
+        let json = format!(
+            r#"{{"param_names":["l_slope"],"samples":{samples_json},"log_prob":[-1.0,-1.2],"acceptance_fraction":0.4,"n_walkers":2,"n_steps":4,"burn_in":1,"thin":1,"summaries":{{}},"stopped_early":false}}"#
+        );
+        // Header bytes: branch1 (true=1), tag=39 (McmcChain), raw-bytes arm (true=1), length byte.
+        // Note Unstructured consumes from the end for arbitrary::<bool>() / int_in_range, so probe
+        // via direct deserialization + harness invariants AND via Unstructured buffers.
+        let chain: rslmfit::McmcChain =
+            serde_json::from_str(&json).expect("valid extreme McmcChain JSON");
+        if let Ok(q) = chain.quantile("l_slope", 0.5) {
+            assert!(q.is_finite(), "non-finite quantile: {q}");
+        }
+        if let Ok(s) = chain.eval_derived(&rslmfit::Tie::alias("l_slope")) {
+            assert!(
+                s.median.is_finite()
+                    && s.mean.is_finite()
+                    && s.std.is_finite()
+                    && s.ess.is_finite()
+            );
+        }
+        let mut buf = json.into_bytes();
+        buf.extend_from_slice(&[39, 1, 1]);
+        let _ = fuzz_serde_wire(&mut Unstructured::new(&buf));
+    }
+
+    // Adversarial unoptimized GpKernel::Linear that fits on [0.0..2.8] without overflowing K_y
+    // while overflowing variance at extrapolated x = 3.2.
+    let gp = rslmfit::GaussianProcess::<1>::new(rslmfit::GpKernel::Linear {
+        bias_variance: 1.0,
+        slope_variance: 2e307,
+        center: vec![0.0],
+    })
+    .with_optimize_hyperparams(false)
+    .with_noise(1e307, false)
+    .fit(&[0.0, 0.7, 1.4, 2.1, 2.8], &[0.2, 0.9, 1.1, 0.4, -0.3])
+    .expect("GpKernel::Linear at 2e307 fits within f64::MAX on [0, 2.8]");
+    let pred = gp.predict(&[-0.5, 1.0, 3.2]);
+    assert_eq!(pred.mean.len(), 3);
+    if let Ok(loo) = gp.analytic_loo_cv() {
+        assert!(loo.rmse.is_finite() && loo.log_pseudo_likelihood.is_finite());
+    }
+}
+
+#[test]
+fn test_target03_deep_smooth_multihop_extremal_slices() {
+    // High-byte slices drive Regime::Smooth (`>= 40`), `n_params = 10`, and max-gain multi-hop ties.
+    for fill in [0xFF_u8, 0xFE_u8, 0xFD_u8, 0xFC_u8, 0xC0_u8, 0x80_u8] {
+        let buf = [fill; 512];
+        let _ = fuzz_params_ties_priors_constraints(&mut Unstructured::new(&buf));
+    }
+}
+
+#[test]
 fn arbtest_t01_special_and_autodiff() {
     arbtest::arbtest(fuzz_special_and_autodiff).budget(arbtest_budget());
 }

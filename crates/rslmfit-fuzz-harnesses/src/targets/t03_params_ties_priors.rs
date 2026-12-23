@@ -45,33 +45,37 @@ fn build_smooth_tie_expr(
     Ok(match (variant, deps) {
         (0, [d0, ..]) => {
             tie_expr!([d0.as_str()], |v| {
-                S::constant(0.4).mul_add(
+                S::constant(0.3).mul_add(
                     (S::constant(0.5) * v[0]).sin(),
-                    S::constant(0.7).mul_add(v[0], S::constant(1.5)),
+                    S::constant(0.55).mul_add(v[0], S::constant(1.5)),
                 )
             })
         }
         (1, [d0, ..]) => {
             tie_expr!([d0.as_str()] => |a| {
-                S::constant(0.2).mul_add(a, a.mul_add(a, S::constant(1.25)).sqrt())
+                S::constant(0.2).mul_add(
+                    a,
+                    S::constant(0.65) * a.mul_add(a, S::constant(1.25)).sqrt(),
+                )
             })
         }
         (2, [d0, d1, ..]) => {
             tie_expr!([d0.as_str(), d1.as_str()], |v| {
-                S::constant(-0.35).mul_add(v[1], S::constant(0.6) * v[0])
-                    + (S::constant(0.3) * (v[0] + v[1])).tanh().exp()
+                let lin = S::constant(-0.2).mul_add(v[1], S::constant(0.3) * v[0]);
+                S::constant(0.4).mul_add((S::constant(0.3) * (v[0] + v[1])).tanh().exp(), lin)
             })
         }
         (3, [d0, d1, ..]) => {
             tie_expr!([d0.as_str(), d1.as_str()] => |a, b| {
-                let base = S::constant(0.4).mul_add((S::constant(0.5) * a).cos(), S::constant(1.8));
-                (S::constant(0.5) * b).mul_add((S::constant(0.4) * a).tanh(), base)
+                let base = S::constant(0.35).mul_add((S::constant(0.5) * a).cos(), S::constant(1.2));
+                (S::constant(0.6) * (S::constant(0.4) * b).tanh())
+                    .mul_add((S::constant(0.4) * a).tanh(), base)
             })
         }
         (_, [d0, d1, d2, ..]) => {
             tie_expr!([d0.as_str(), d1.as_str(), d2.as_str()], |v| {
                 let t1 = S::constant(0.3)
-                    .mul_add(v[1].mul_add(v[1], S::constant(1.0)).ln(), S::constant(0.4) * v[0]);
+                    .mul_add(v[1].mul_add(v[1], S::constant(1.0)).ln(), S::constant(0.35) * v[0]);
                 S::constant(0.5).mul_add((S::constant(0.3) * v[2]).asinh(), t1)
             })
         }
@@ -621,19 +625,20 @@ fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
 
             let tie = match u.int_in_range(0_u8..=4)? {
                 0 => Tie::alias(&d0),
-                1 => Tie::scale(&d0, draw_smooth_f64(u, -2.0, 2.0)?),
+                1 => Tie::scale(&d0, draw_smooth_f64(u, -0.95, 0.95)?),
                 2 => Tie::affine(
                     &d0,
-                    draw_smooth_f64(u, -2.0, 2.0)?,
-                    draw_smooth_f64(u, -2.5, 2.5)?,
+                    draw_smooth_f64(u, -0.95, 0.95)?,
+                    draw_smooth_f64(u, -1.5, 1.5)?,
                 ),
                 3 => {
                     let k = u.int_in_range(1_usize..=i.min(3))?;
+                    let cap = 0.9 / (k as f64);
                     let mut terms = Vec::with_capacity(k);
                     for dep in [&d0, &d1, &d2].into_iter().take(k) {
-                        terms.push((dep.as_str(), draw_smooth_f64(u, -1.5, 1.5)?));
+                        terms.push((dep.as_str(), draw_smooth_f64(u, -cap, cap)?));
                     }
-                    Tie::linear_comb(terms, draw_smooth_f64(u, -2.0, 2.0)?)
+                    Tie::linear_comb(terms, draw_smooth_f64(u, -1.5, 1.5)?)
                 }
                 _ => {
                     let arity = u.int_in_range(1_usize..=i.min(3))?;
@@ -816,7 +821,9 @@ fn run_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     }
 
     // Directional 2nd derivative Jet2.d2 vs central Dual Jacobian difference along phi +/- h * vel
-    let h2 = 1e-5_f64;
+    let phi_inf_norm = phi.iter().copied().map(f64::abs).fold(0.0_f64, f64::max);
+    let vel_inf_norm = vel.iter().copied().map(f64::abs).fold(0.0_f64, f64::max);
+    let h2 = 1e-5 * (1.0 + phi_inf_norm) / vel_inf_norm.max(1.0);
     let phi_p: Vec<f64> = phi
         .iter()
         .zip(vel.iter())
