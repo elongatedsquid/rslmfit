@@ -504,6 +504,14 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
                 }
             }
             if pg_inf <= self.gtol && iter > 0 {
+                // The proximal gradient mapping certifies the (feasible, box-clamped) momentum
+                // point `y`, not the stale iterate `x`: adopt `y` so the returned solution is the
+                // one that actually satisfies the KKT stopping test.
+                let y_total = fy + eval_l1_penalty(&y, &is_penalized, self.l1_lambda);
+                if y_total.is_finite() {
+                    x.copy_from_slice(&y);
+                    cur_total_cost = y_total;
+                }
                 termination = TerminationReason::GradientTolerance;
                 break;
             }
@@ -858,5 +866,105 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
         report.objective_cost = 2.0f64.mul_add(reg_pen, report.objective_cost);
         report.cost_history = cost_history;
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::expr::Model;
+    use crate::models::Gaussian;
+    use crate::params::{Parameter, Parameters};
+    use crate::report::TerminationReason;
+
+    use super::NnlsLasso;
+
+    /// Regression (fuzz Target 08): FISTA certified `GradientTolerance` from the proximal
+    /// gradient mapping at the extrapolated momentum point `y` but returned the stale iterate
+    /// `x`, so a poorly-scaled basis column kept a non-zero amplitude violating L1 KKT.
+    #[test]
+    fn gradient_tolerance_returns_certified_iterate_satisfying_kkt() {
+        let x = [
+            -7.085_011_835_507_021_5,
+            -6.981_331_283_114_545,
+            -6.212_290_295_911_155_4,
+            -6.208_819_950_543_464,
+            -6.153_444_776_560_974,
+            -0.298_538_913_812_507_1,
+            0.224_406_608_435_282_48,
+            0.504_615_986_740_283_9,
+            2.157_927_280_876_571_7,
+            2.421_725_175_001_616_7,
+            2.641_055_870_751_696_2,
+            3.339_408_388_672_567_6,
+            7.855_061_979_461_397,
+        ];
+        let y = [
+            0.009_662_830_779_911_348,
+            -0.019_305_966_010_504_102,
+            -0.000_951_756_814_842_994_1,
+            -0.043_365_209_900_960_54,
+            0.047_184_295_733_352_68,
+            0.122_879_876_520_213_64,
+            0.024_140_756_352_865_38,
+            -0.003_817_796_590_782_568_7,
+            0.031_547_934_921_640_75,
+            -0.039_884_469_475_870_06,
+            -0.033_974_250_774_760_03,
+            -0.036_086_075_241_217_94,
+            -0.017_235_060_595_515_12,
+        ];
+        let basis = [
+            ("b0_", 2.969_604_264_486_762_6, -2.844_090_659_363_945, 0.913_850_552_517_138_8),
+            ("b1_", 2.216_928_916_081_093_4, 2.821_392_528_546_731_6, 0.589_920_169_248_009_4),
+        ];
+        let mut params = Parameters::new();
+        let mut model: Option<Model<f64>> = None;
+        for (pfx, amp, center, sigma) in basis {
+            let mut pa = Parameter::new(format!("{pfx}amplitude"), amp);
+            pa.bounds(0.0, f64::INFINITY).expect("valid bounds");
+            params.insert(pa).expect("distinct");
+            for (nm, v) in [("center", center), ("sigma", sigma)] {
+                let mut pf = Parameter::new(format!("{pfx}{nm}"), v);
+                pf.vary(false);
+                params.insert(pf).expect("distinct");
+            }
+            let leaf = Model::leaf(Gaussian::new(pfx));
+            model = Some(match model {
+                Some(m) => m + leaf,
+                None => leaf,
+            });
+        }
+        let model = model.expect("two leaves");
+        let (l1, l2) = (0.496_236_620_619_881_16, 0.005_253_215_096_569_896_5);
+        let mut solver = NnlsLasso::elastic_net(l1, l2);
+        solver.max_iter = 20;
+        solver.polish_active_set = false;
+        let rep = model.fit(&params, &x, &y).solver(solver).run().expect("fit");
+
+        for (pfx, _, center, sigma) in basis {
+            let a = rep.value(format!("{pfx}amplitude").as_str()).expect("present");
+            assert!(a >= 0.0);
+            // Independent KKT check: g = -b^T r + l1 + l2 * a with b the unit Gaussian basis.
+            let mut g_data = 0.0_f64;
+            for (&xi, &yi) in x.iter().zip(y.iter()) {
+                let mut f = 0.0_f64;
+                for (pfx2, _, c2, s2) in basis {
+                    let a2 = rep.value(format!("{pfx2}amplitude").as_str()).expect("present");
+                    let z = (xi - c2) / s2;
+                    f = a2.mul_add((-0.5 * z * z).exp(), f);
+                }
+                let z = (xi - center) / sigma;
+                g_data = (-0.5 * z * z).exp().mul_add(f - yi, g_data);
+            }
+            let g = l2.mul_add(a, g_data + l1);
+            if rep.termination.is_converged() {
+                if a > 0.0 {
+                    assert!(g.abs() <= 1e-6, "{pfx}: a={a} g={g} ({:?})", rep.termination);
+                } else {
+                    assert!(g >= -1e-6, "{pfx}: a={a} g={g} ({:?})", rep.termination);
+                }
+            }
+        }
+        assert_ne!(rep.termination, TerminationReason::UserStopped);
     }
 }
