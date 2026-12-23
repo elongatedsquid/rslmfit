@@ -199,6 +199,9 @@ impl PoissonFisher {
                     a_mat[(r, r)] += lambda;
                 }
 
+                if !a_mat.iter().all(|v| v.is_finite()) {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
                 let svd = a_mat.clone().svd(true, true);
                 let Ok(mut dphi) = svd.solve(&scaled_score, 1e-14) else {
                     lambda *= nu;
@@ -328,5 +331,53 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for PoissonFisher {
         scratch: &mut EvalScratch,
     ) -> Result<FitReport<X>> {
         self.solve_from_phi(compiled, problem, scratch, compiled.initial_phi())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::expr::Model;
+    use crate::models::Linear;
+    use crate::objective::Objective;
+    use crate::params::{Parameter, Parameters};
+
+    use super::PoissonFisher;
+
+    /// Regression (fuzz Target 07): coordinates near `1e188` overflowed the Fisher information
+    /// to `inf`, and the damped scaled system `F / (d_r d_c) + lambda I` turned into NaN, which
+    /// panicked inside nalgebra's SVD ("Singular value was NaN").
+    #[test]
+    fn overflowing_fisher_information_returns_error_instead_of_panicking() {
+        let x = [
+            2.252_526_342_575_774e-23,
+            2.252_526_342_575_774e-23,
+            -6.069_616_696_717_807_5e187,
+            -4.982_415_967_251_949e187,
+            7.291_122_019_556_397e-304,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        let y = [0.0; 9];
+        let model = Model::leaf(Linear::new("l_"));
+        let mut params = Parameters::new();
+        params
+            .insert(Parameter::new("l_intercept", 2.252_526_342_575_774e-23))
+            .expect("distinct");
+        params.insert(Parameter::new("l_slope", 0.0)).expect("distinct");
+        let solver = PoissonFisher {
+            max_iter: 5,
+            ..PoissonFisher::default()
+        };
+        if let Ok(rep) = model
+            .fit(&params, &x, &y)
+            .objective(Objective::PoissonCash)
+            .solver(solver)
+            .run()
+        {
+            assert!(rep.objective_cost().is_finite());
+            assert!(rep.params.iter().all(|(_, p)| p.value.is_finite()));
+        }
     }
 }

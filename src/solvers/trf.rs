@@ -350,6 +350,9 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                             / (diag_scale[r] * diag_scale[r]).max(1e-60);
                         a_mat[(r, r)] += (lambda + cl_curv).max(lambda);
                     }
+                    if !a_mat.iter().all(|v| v.is_finite()) {
+                        return Err(FitError::NonFiniteEvaluation);
+                    }
                     let svd = a_mat.clone().svd(true, true);
                     let Ok(dh) = svd.solve(&scaled_rhs, 1e-14) else {
                         lambda *= nu;

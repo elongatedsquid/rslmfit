@@ -284,6 +284,9 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
                         }
                     }
 
+                    if !phi_sub.iter().chain(y_rem.iter()).all(|v| v.is_finite()) {
+                        return Err(FitError::NonFiniteEvaluation);
+                    }
                     let svd_sub = phi_sub.svd(true, true);
                     let c_sub = svd_sub
                         .solve(&y_rem, 1e-12)
@@ -462,6 +465,9 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
                     a_nl[(r, r)] += lambda;
                 }
 
+                if !a_nl.iter().all(|v| v.is_finite()) {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
                 let svd = a_nl.clone().svd(true, true);
                 let Ok(mut d_alpha) = svd.solve(&scaled_grad, 1e-14) else {
                     lambda *= nu;
