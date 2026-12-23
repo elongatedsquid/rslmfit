@@ -262,8 +262,11 @@ pub fn eval_scalar_cost_gls(
                     return Err(FitError::NonFiniteEvaluation);
                 }
                 let t1 = if yi > 0.0 { yi * (yi / f).ln() } else { 0.0 };
-                let t2 = (yi + inv_a) * (alpha.mul_add(yi, 1.0) / alpha.mul_add(f, 1.0)).ln();
-                sum += t1 - t2;
+                // ln((1 + a y) / (1 + a f)) = ln_1p(a (y - f) / (1 + a f)): avoids the catastrophic
+                // cancellation of both ratios rounding to 1 when `alpha` is tiny (Poisson limit).
+                let t2 = (yi + inv_a) * (alpha * (yi - f) / alpha.mul_add(f, 1.0)).ln_1p();
+                // Each unit deviance is mathematically >= 0; clamp residual rounding noise.
+                sum += (t1 - t2).max(0.0);
             }
             Ok(sum)
         }
@@ -2029,6 +2032,35 @@ pub fn project_active_free_columns_covariance<X: Copy + Send + Sync + 'static>(
 mod tests {
     use crate::models::Linear;
     use crate::{FitBuilder, Model, TrustRegionLm, Weights};
+
+    /// Regression (fuzz Target 07): for tiny dispersion `alpha` the Negative Binomial term
+    /// `(y + 1/alpha) * ln((1 + alpha y) / (1 + alpha f))` cancelled catastrophically (both
+    /// ratios rounded to `1`), returning a negative deviance inside `Ok(FitReport)`.
+    #[test]
+    fn negative_binomial_deviance_stays_nonnegative_and_reaches_poisson_limit() {
+        use crate::objective::{Loss, Objective};
+        let vals = [0.468_75, 0.937_5, 2.0, 5.5];
+        let y = [0.468_75, 0.0, 3.0, 4.0];
+        let cash = super::eval_scalar_cost(&vals, &y, None, Loss::Linear, &Objective::PoissonCash)
+            .expect("cash");
+        for alpha in [2.252_526_342_575_774e-23, 1e-300, 1e-16, 1e-8, 1e-3, 1.0, 1e6] {
+            let nb = super::eval_scalar_cost(
+                &vals,
+                &y,
+                None,
+                Loss::Linear,
+                &Objective::NegativeBinomial { alpha },
+            )
+            .expect("nb");
+            assert!(nb.is_finite() && nb >= 0.0, "alpha={alpha:e}: NB cost {nb}");
+            if alpha <= 1e-16 {
+                assert!(
+                    (nb - cash).abs() <= 1e-12 * (1.0 + cash),
+                    "alpha={alpha:e}: NB {nb} vs Poisson limit {cash}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn build_report_extreme_weights_never_panics_in_svd() {
