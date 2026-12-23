@@ -3,10 +3,15 @@
 use arbitrary::Unstructured;
 use rslmfit::models::Linear;
 use rslmfit::{FitError, Model};
+#[cfg(feature = "serde")]
+use rslmfit::{ParamMapping, Parameter, Parameters};
 use rslmfit::__fuzz_internals::{
     eval_priors_cost_and_grad_at_phi, is_jointly_linear, log_jacobian_det_and_grad,
 };
-use rslmfit_fuzz_harnesses::{arbtest_budget, fuzz_special_and_autodiff};
+use rslmfit_fuzz_harnesses::{
+    arbtest_budget, fuzz_params_ties_priors_constraints, fuzz_serde_wire,
+    fuzz_special_and_autodiff,
+};
 
 #[test]
 fn test_fuzz_internals_rejects_mismatched_lengths_and_oob_indices() {
@@ -35,6 +40,135 @@ fn test_target01_empty_and_short_slices() {
 }
 
 #[test]
+#[cfg(feature = "serde")]
+fn test_deserialized_adversarial_parameter_invariants() {
+    let lin = Linear::new("l_");
+    let model = Model::leaf(lin);
+    let base_params = model.make_params().expect("make_params");
+    let req_names = base_params.names();
+
+    let assert_rejected = |params: &Parameters, label: &str| {
+        match ParamMapping::compile(&req_names, params) {
+            Err(
+                FitError::InvalidBounds { .. }
+                | FitError::NonFiniteInput(_)
+                | FitError::CyclicTie(_)
+                | FitError::UnknownParameter(_),
+            ) => {}
+            Err(other) => panic!("{label}: unexpected FitError variant: {other:?}"),
+            Ok(mapping) => {
+                assert!(
+                    mapping.initial_phi().iter().all(|v| v.is_finite()),
+                    "{label}: initial_phi contained non-finite entry: {:?}",
+                    mapping.initial_phi()
+                );
+                panic!("{label}: expected Err(FitError::*), got Ok({mapping:?})");
+            }
+        }
+        assert!(
+            model.compile(params).is_err(),
+            "{label}: Model::compile should reject invalid deserialized parameters"
+        );
+    };
+
+    // 1. min > max (both vary = true and vary = false, and when paired with a valid tie)
+    for json in [
+        r#"{"name":"l_slope","value":1.0,"min":5.0,"max":2.0,"vary":true,"tie":null}"#,
+        r#"{"name":"l_slope","value":3.0,"min":5.0,"max":2.0,"vary":false,"tie":null}"#,
+        r#"{"name":"l_slope","value":1.0,"min":5.0,"max":2.0,"vary":false,"tie":{"Alias":"l_intercept"}}"#,
+    ] {
+        let p: Parameter = serde_json::from_str(json).expect("deserialize min > max");
+        let mut params = base_params.clone();
+        params.upsert(p);
+        assert_rejected(&params, json);
+    }
+
+    // 2. min = -1e308 & max = 1e308 (!(max - min).is_finite()) for vary = true and vary = false
+    for json in [
+        r#"{"name":"l_slope","value":0.0,"min":-1e308,"max":1e308,"vary":true,"tie":null}"#,
+        r#"{"name":"l_slope","value":0.0,"min":-1e308,"max":1e308,"vary":false,"tie":null}"#,
+    ] {
+        let p: Parameter = serde_json::from_str(json).expect("deserialize overflow span");
+        let mut params = base_params.clone();
+        params.upsert(p);
+        assert_rejected(&params, json);
+    }
+
+    // 3. One-sided lower bound where value - min overflows to +inf
+    let p_one_sided: Parameter = serde_json::from_str(
+        r#"{"name":"l_slope","value":1e308,"min":-1e308,"max":null,"vary":true,"tie":null}"#,
+    )
+    .expect("deserialize one-sided overflow");
+    let mut params_os = base_params.clone();
+    params_os.upsert(p_one_sided);
+    assert_rejected(&params_os, "one-sided latent overflow");
+
+    // 4. value: NaN via struct mutation post-deserialize
+    let mut p_nan: Parameter = serde_json::from_str(
+        r#"{"name":"l_slope","value":1.0,"min":null,"max":null,"vary":true,"tie":null}"#,
+    )
+    .expect("deserialize base parameter");
+    p_nan.value = f64::NAN;
+    let mut params_nan = base_params.clone();
+    params_nan.upsert(p_nan);
+    assert_rejected(&params_nan, "post-deserialize NaN value");
+
+    // 5. vary: true paired with a cyclic Tie::Alias (self-cycle and 2-node cycle)
+    let p_self_cycle: Parameter = serde_json::from_str(
+        r#"{"name":"l_slope","value":1.0,"min":null,"max":null,"vary":true,"tie":{"Alias":"l_slope"}}"#,
+    )
+    .expect("deserialize self-cycle");
+    let mut params_sc = base_params.clone();
+    params_sc.upsert(p_self_cycle);
+    assert_rejected(&params_sc, "vary:true self-cycle Tie::Alias");
+
+    let p_cyc_a: Parameter = serde_json::from_str(
+        r#"{"name":"l_slope","value":1.0,"min":null,"max":null,"vary":true,"tie":{"Alias":"l_intercept"}}"#,
+    )
+    .expect("deserialize 2-cycle a");
+    let p_cyc_b: Parameter = serde_json::from_str(
+        r#"{"name":"l_intercept","value":0.0,"min":null,"max":null,"vary":true,"tie":{"Alias":"l_slope"}}"#,
+    )
+    .expect("deserialize 2-cycle b");
+    let mut params_2c = base_params.clone();
+    params_2c.upsert(p_cyc_a);
+    params_2c.upsert(p_cyc_b);
+    assert_rejected(&params_2c, "vary:true 2-cycle Tie::Alias");
+
+    // Valid deserialized parameter produces finite initial_phi with zero NaNs
+    let p_ok: Parameter = serde_json::from_str(
+        r#"{"name":"l_slope","value":2.5,"min":-10.0,"max":10.0,"vary":true,"tie":null}"#,
+    )
+    .expect("deserialize valid parameter");
+    let mut params_ok = base_params;
+    params_ok.upsert(p_ok);
+    let mapping_ok = ParamMapping::compile(&req_names, &params_ok).expect("valid compile");
+    assert!(
+        mapping_ok.initial_phi().iter().all(|v| v.is_finite()),
+        "valid mapping must have finite initial_phi"
+    );
+}
+
+#[test]
+fn test_serde_target_compiles_and_runs_under_current_features() {
+    let _ = fuzz_serde_wire(&mut Unstructured::new(b"{\"name\":\"p\",\"value\":1.0}"));
+    for slice in [&[][..], &[0_u8][..], &[0xFF_u8; 3][..]] {
+        let _ = fuzz_serde_wire(&mut Unstructured::new(slice));
+        let _ = fuzz_params_ties_priors_constraints(&mut Unstructured::new(slice));
+    }
+}
+
+#[test]
 fn arbtest_t01_special_and_autodiff() {
     arbtest::arbtest(fuzz_special_and_autodiff).budget(arbtest_budget());
+}
+
+#[test]
+fn arbtest_t02_serde_wire() {
+    arbtest::arbtest(fuzz_serde_wire).budget(arbtest_budget());
+}
+
+#[test]
+fn arbtest_t03_params_ties_priors_constraints() {
+    arbtest::arbtest(fuzz_params_ties_priors_constraints).budget(arbtest_budget());
 }

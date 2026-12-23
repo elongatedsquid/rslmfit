@@ -10,6 +10,8 @@ pub mod rng;
 pub mod targets;
 
 pub use targets::t01_special_autodiff::fuzz_special_and_autodiff;
+pub use targets::t02_serde_wire::fuzz_serde_wire;
+pub use targets::t03_params_ties_priors::fuzz_params_ties_priors_constraints;
 
 /// Return the per-target `arbtest` execution budget from `ARBTEST_BUDGET_MS`
 /// (defaulting to `200 ms` when unset or invalid).

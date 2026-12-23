@@ -20,3 +20,17 @@ path = "fuzz_targets/special_and_autodiff.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "serde_wire_fuzz"
+path = "fuzz_targets/serde_wire_fuzz.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "params_ties_priors_constraints"
+path = "fuzz_targets/params_ties_priors_constraints.rs"
+test = false
+doc = false
+bench = false
