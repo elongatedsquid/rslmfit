@@ -241,45 +241,69 @@ fn verify_component_smooth<X: Copy + Send + Sync + 'static>(
 
         let p_norm = local_p.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
         let h = 1e-5_f64 * (1.0 + p_norm);
+        let h2 = 2.0 * h;
+        let eval_path = |t: f64| -> Vec<f64> {
+            (0..k)
+                .map(|j| (0.5 * local_a[j]).mul_add(t * t, local_v[j].mul_add(t, local_p[j])))
+                .collect()
+        };
         let can_perturb = (0..k).all(|j| {
             let spec = comp.param_specs()[j];
-            let pp = (0.5 * local_a[j]).mul_add(h * h, local_v[j].mul_add(h, local_p[j]));
-            let pm = (0.5 * local_a[j]).mul_add(h * h, (-local_v[j]).mul_add(h, local_p[j]));
-            (!spec.min.is_finite() || (pp >= spec.min && pm >= spec.min))
-                && (!spec.max.is_finite() || (pp <= spec.max && pm <= spec.max))
+            [h, -h, h2, -h2].into_iter().all(|t| {
+                let pt = (0.5 * local_a[j]).mul_add(t * t, local_v[j].mul_add(t, local_p[j]));
+                (!spec.min.is_finite() || pt >= spec.min)
+                    && (!spec.max.is_finite() || pt <= spec.max)
+            })
         });
         if can_perturb {
-            let p_plus: Vec<f64> = (0..k)
-                .map(|j| (0.5 * local_a[j]).mul_add(h * h, local_v[j].mul_add(h, local_p[j])))
-                .collect();
-            let p_minus: Vec<f64> = (0..k)
-                .map(|j| (0.5 * local_a[j]).mul_add(h * h, (-local_v[j]).mul_add(h, local_p[j])))
-                .collect();
-            let mut op = vec![0.0_f64; m];
-            let mut om = vec![0.0_f64; m];
-            let mut jp = vec![0.0_f64; k * m];
-            let mut jm = vec![0.0_f64; k * m];
-            if comp.eval_and_jacobian_into(x, &p_plus, &mut op, &mut jp)
-                && comp.eval_and_jacobian_into(x, &p_minus, &mut om, &mut jm)
+            let p_p1 = eval_path(h);
+            let p_m1 = eval_path(-h);
+            let p_p2 = eval_path(h2);
+            let p_m2 = eval_path(-h2);
+            let mut op1 = vec![0.0_f64; m];
+            let mut om1 = vec![0.0_f64; m];
+            let mut op2 = vec![0.0_f64; m];
+            let mut om2 = vec![0.0_f64; m];
+            let mut jp1 = vec![0.0_f64; k * m];
+            let mut jm1 = vec![0.0_f64; k * m];
+            let mut jp2 = vec![0.0_f64; k * m];
+            let mut jm2 = vec![0.0_f64; k * m];
+            if comp.eval_and_jacobian_into(x, &p_p1, &mut op1, &mut jp1)
+                && comp.eval_and_jacobian_into(x, &p_m1, &mut om1, &mut jm1)
+                && comp.eval_and_jacobian_into(x, &p_p2, &mut op2, &mut jp2)
+                && comp.eval_and_jacobian_into(x, &p_m2, &mut om2, &mut jm2)
             {
-                for i in 0..m {
-                    let mut d1_p = 0.0_f64;
-                    let mut d1_m = 0.0_f64;
+                let d1_at = |jac_buf: &[f64], t: f64, i: usize| -> f64 {
+                    let mut acc = 0.0_f64;
                     for j in 0..k {
-                        let vp = local_a[j].mul_add(h, local_v[j]);
-                        let vm = (-local_a[j]).mul_add(h, local_v[j]);
-                        d1_p = jp[j * m + i].mul_add(vp, d1_p);
-                        d1_m = jm[j * m + i].mul_add(vm, d1_m);
+                        let vt = local_a[j].mul_add(t, local_v[j]);
+                        acc = jac_buf[j * m + i].mul_add(vt, acc);
                     }
+                    acc
+                };
+                for i in 0..m {
+                    let d1_p1 = d1_at(&jp1, h, i);
+                    let d1_m1 = d1_at(&jm1, -h, i);
+                    let d1_p2 = d1_at(&jp2, h2, i);
+                    let d1_m2 = d1_at(&jm2, -h2, i);
                     let jd2 = out_jet[i].d2;
                     assert!(
-                        jd2.is_finite() && d1_p.is_finite() && d1_m.is_finite(),
-                        "{label} non-finite jet2.d2 inputs[{i}]: jd2={jd2:?}, d1_p={d1_p:?}, d1_m={d1_m:?}"
+                        jd2.is_finite()
+                            && d1_p1.is_finite()
+                            && d1_m1.is_finite()
+                            && d1_p2.is_finite()
+                            && d1_m2.is_finite(),
+                        "{label} non-finite jet2.d2 inputs[{i}]: jd2={jd2:?}, d1_p1={d1_p1:?}, d1_m1={d1_m1:?}"
                     );
-                    if jd2.abs() > 1e100 || d1_p.abs() > 1e100 || d1_m.abs() > 1e100 {
+                    if jd2.abs() > 1e100
+                        || d1_p1.abs() > 1e100
+                        || d1_m1.abs() > 1e100
+                        || d1_p2.abs() > 1e100
+                        || d1_m2.abs() > 1e100
+                    {
                         continue;
                     }
-                    let fd2 = (d1_p - d1_m) / (2.0 * h);
+                    let fd2 = 8.0_f64.mul_add(d1_p1 - d1_m1, d1_m2 - d1_p2) / (12.0 * h);
                     assert!(fd2.is_finite(), "{label} non-finite jet2 fd2[{i}]: {fd2:?}");
                     if fd2.abs() > 1e100 {
                         continue;

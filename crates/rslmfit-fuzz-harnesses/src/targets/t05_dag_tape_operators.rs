@@ -148,44 +148,71 @@ fn verify_compiled_ad_vs_fd<X: Copy + Send + Sync + 'static>(
         );
         let phi_scale = phi.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
         let h = 1e-5_f64 * (1.0 + phi_scale);
-        let phi_p: Vec<f64> = phi.iter().zip(vel.iter()).map(|(&a, &v)| h.mul_add(v, a)).collect();
-        let phi_m: Vec<f64> = phi
-            .iter()
-            .zip(vel.iter())
-            .map(|(&a, &v)| (-h).mul_add(v, a))
-            .collect();
-        let jp = compiled
-            .eval_and_jacobian(&mut sc, x, &phi_p)
+        let h2 = 2.0 * h;
+        let shift_phi = |dt: f64| -> Vec<f64> {
+            phi.iter()
+                .zip(vel.iter())
+                .map(|(&a, &v)| dt.mul_add(v, a))
+                .collect()
+        };
+        let jp1 = compiled
+            .eval_and_jacobian(&mut sc, x, &shift_phi(h))
             .unwrap_or_else(|e| panic!("{label}: smooth perturbed +h jac failed: {e}"))
             .1
             .to_vec();
-        let jm = compiled
-            .eval_and_jacobian(&mut sc, x, &phi_m)
+        let jm1 = compiled
+            .eval_and_jacobian(&mut sc, x, &shift_phi(-h))
             .unwrap_or_else(|e| panic!("{label}: smooth perturbed -h jac failed: {e}"))
             .1
             .to_vec();
+        let jp2 = compiled
+            .eval_and_jacobian(&mut sc, x, &shift_phi(h2))
+            .unwrap_or_else(|e| panic!("{label}: smooth perturbed +2h jac failed: {e}"))
+            .1
+            .to_vec();
+        let jm2 = compiled
+            .eval_and_jacobian(&mut sc, x, &shift_phi(-h2))
+            .unwrap_or_else(|e| panic!("{label}: smooth perturbed -2h jac failed: {e}"))
+            .1
+            .to_vec();
         assert!(
-            jp.iter().all(|v| v.is_finite()) && jm.iter().all(|v| v.is_finite()),
+            jp1.iter().all(|v| v.is_finite())
+                && jm1.iter().all(|v| v.is_finite())
+                && jp2.iter().all(|v| v.is_finite())
+                && jm2.iter().all(|v| v.is_finite()),
             "{label}: non-finite smooth perturbed jac output"
         );
         {
             for i in 0..m {
                 let mut d1_0 = 0.0_f64;
-                let mut d1_p = 0.0_f64;
-                let mut d1_m = 0.0_f64;
+                let mut d1_p1 = 0.0_f64;
+                let mut d1_m1 = 0.0_f64;
+                let mut d1_p2 = 0.0_f64;
+                let mut d1_m2 = 0.0_f64;
                 for (j, &vj) in vel.iter().enumerate() {
                     d1_0 = jac[j * m + i].mul_add(vj, d1_0);
-                    d1_p = jp[j * m + i].mul_add(vj, d1_p);
-                    d1_m = jm[j * m + i].mul_add(vj, d1_m);
+                    d1_p1 = jp1[j * m + i].mul_add(vj, d1_p1);
+                    d1_m1 = jm1[j * m + i].mul_add(vj, d1_m1);
+                    d1_p2 = jp2[j * m + i].mul_add(vj, d1_p2);
+                    d1_m2 = jm2[j * m + i].mul_add(vj, d1_m2);
                 }
                 assert!(
-                    d1_0.is_finite() && d1_p.is_finite() && d1_m.is_finite(),
+                    d1_0.is_finite()
+                        && d1_p1.is_finite()
+                        && d1_m1.is_finite()
+                        && d1_p2.is_finite()
+                        && d1_m2.is_finite(),
                     "{label}: non-finite directional derivatives at [{i}]"
                 );
-                if d2[i].abs() > 1e100 || d1_p.abs() > 1e100 || d1_m.abs() > 1e100 {
+                if d2[i].abs() > 1e100
+                    || d1_p1.abs() > 1e100
+                    || d1_m1.abs() > 1e100
+                    || d1_p2.abs() > 1e100
+                    || d1_m2.abs() > 1e100
+                {
                     continue;
                 }
-                let fd2 = (d1_p - d1_m) / (2.0 * h);
+                let fd2 = 8.0_f64.mul_add(d1_p1 - d1_m1, d1_m2 - d1_p2) / (12.0 * h);
                 assert!(
                     fd2.is_finite(),
                     "{label}: non-finite jet2 fd2[{i}]: {fd2:?}"

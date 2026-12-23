@@ -310,6 +310,17 @@ fn test_target04_empty_and_short_slices() {
 }
 
 #[test]
+fn test_target04_damped_sine_jet2_4pt_fd_regression() {
+    // Promoted from cargo-fuzz: DampedSine at negative x with large |f''''| exceeded 2-pt O(h^2) FD
+    const CRASH_INPUT: &[u8] = &[
+        255, 239, 13, 127, 254, 13, 127, 254, 207, 116, 101, 109, 112, 101, 101, 48, 103, 97, 207,
+        116, 31, 101, 109, 112, 101, 101, 48, 103, 97, 101,
+    ];
+    let mut u = Unstructured::new(CRASH_INPUT);
+    let _ = fuzz_models_and_components(&mut u);
+}
+
+#[test]
 fn test_target05_empty_and_short_slices() {
     for slice in [&[][..], &[0_u8][..], &[0xFF_u8; 2][..], &[0xFF_u8; 3][..]] {
         let mut u = Unstructured::new(slice);
