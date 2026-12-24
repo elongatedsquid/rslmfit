@@ -1010,6 +1010,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             return Err(FitError::SingularCovariance);
         }
 
+        let p_clamped = confidence.clamp(1e-15, 1.0 - 1e-15);
         let critical_sq = if self.uses_student_t() {
             if self.dof == 0 {
                 return Err(FitError::InvalidConfig(
@@ -1019,12 +1020,17 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             let f_dist = FisherSnedecor::new(2.0, self.dof as f64).map_err(|_| {
                 FitError::InvalidConfig("invalid F-distribution degrees of freedom")
             })?;
-            2.0 * f_dist.inverse_cdf(confidence)
+            2.0 * f_dist.inverse_cdf(p_clamped)
         } else {
             let chi2 = ChiSquared::new(2.0)
                 .map_err(|_| FitError::InvalidConfig("failed to construct ChiSquared(2)"))?;
-            chi2.inverse_cdf(confidence)
+            chi2.inverse_cdf(p_clamped)
         };
+        if !critical_sq.is_finite() {
+            return Err(FitError::InvalidConfig(
+                "covariance_contour critical quantile overflowed to non-finite",
+            ));
+        }
 
         let half_trace = 0.5 * (v_xx + v_yy);
         let half_diff = 0.5 * (v_xx - v_yy);
@@ -1522,5 +1528,31 @@ mod tests {
             ),
             "expected NonFiniteEvaluation when derived profile upper bound exceeds f64::MAX"
         );
+    }
+
+    #[test]
+    fn test_covariance_contour_extreme_confidence_no_panic() {
+        use crate::Model;
+        use crate::models::Linear;
+
+        let lin = Linear::new("l_");
+        let model = Model::leaf(lin.clone());
+        let params = model.make_params().expect("make_params");
+        let x = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let y = [1.1, 2.9, 5.2, 6.8, 9.1, 10.9];
+        let rep = model.fit(&params, &x, &y).run().expect("fit");
+
+        for conf in [1.0 - f64::EPSILON, f64::MIN_POSITIVE, 5e-324] {
+            let contour = rep
+                .covariance_contour(lin.slope(), lin.intercept(), conf, 8)
+                .expect("clamped extreme confidence contour should succeed without statrs panic");
+            assert!(contour.critical_sq.is_finite() && contour.critical_sq >= 0.0);
+            assert!(
+                contour
+                    .points
+                    .iter()
+                    .all(|&(px, py)| px.is_finite() && py.is_finite())
+            );
+        }
     }
 }

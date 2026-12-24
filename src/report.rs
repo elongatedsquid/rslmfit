@@ -503,16 +503,40 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 "Student-t interval requires residual degrees of freedom dof > 0",
             ));
         }
+        let p = 0.5f64.mul_add(confidence, 0.5);
+        if !(0.5..=1.0 - 1e-15).contains(&p) {
+            return Err(FitError::InvalidConfig(
+                "confidence level too close to 1.0 for finite Student-t quantile",
+            ));
+        }
         let dist = StudentsT::new(0.0, 1.0, dof as f64)
             .map_err(|_| FitError::InvalidConfig("invalid Student-t degrees of freedom"))?;
-        Ok(dist.inverse_cdf(0.5f64.mul_add(confidence, 0.5)))
+        let crit = dist.inverse_cdf(p);
+        if !crit.is_finite() {
+            return Err(FitError::InvalidConfig(
+                "Student-t quantile overflowed to non-finite",
+            ));
+        }
+        Ok(crit)
     }
 
     fn normal_critical(confidence: f64) -> Result<f64> {
         Self::validate_confidence(confidence)?;
+        let p = 0.5f64.mul_add(confidence, 0.5);
+        if !(0.5..=1.0 - 1e-15).contains(&p) {
+            return Err(FitError::InvalidConfig(
+                "confidence level too close to 1.0 for finite Normal quantile",
+            ));
+        }
         let dist = Normal::new(0.0, 1.0)
             .map_err(|_| FitError::InvalidConfig("failed to construct standard normal"))?;
-        Ok(dist.inverse_cdf(0.5f64.mul_add(confidence, 0.5)))
+        let crit = dist.inverse_cdf(p);
+        if !crit.is_finite() {
+            return Err(FitError::InvalidConfig(
+                "Normal quantile overflowed to non-finite",
+            ));
+        }
+        Ok(crit)
     }
 
     fn critical_multiplier(&self, confidence: f64) -> Result<f64> {
@@ -1953,5 +1977,27 @@ mod tests {
             (cv_lo - cv_hi).abs() < 1e-3,
             "Kaastra C_v discontinuity at mu=25: exact={cv_lo}, asymp={cv_hi}"
         );
+    }
+
+    #[test]
+    fn test_confidence_and_prediction_bands_extreme_confidence_no_panic() {
+        use crate::models::Linear;
+        use crate::{FitError, Model};
+
+        let lin = Linear::new("l_");
+        let model = Model::leaf(lin);
+        let params = model.make_params().expect("make_params");
+        let x = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let y = [1.1, 2.9, 5.2, 6.8, 9.1, 10.9];
+        let rep = model.fit(&params, &x, &y).run().expect("fit");
+
+        assert!(matches!(
+            rep.eval_confidence_band(&x, 1.0 - f64::EPSILON),
+            Err(FitError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            rep.eval_prediction_band(&x, 1.0 - f64::EPSILON),
+            Err(FitError::InvalidConfig(_))
+        ));
     }
 }

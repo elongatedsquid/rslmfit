@@ -128,6 +128,9 @@ fn equilibrated_pinv(m: &DMatrix<f64>, rel_tol: f64) -> Option<DMatrix<f64>> {
     if n == 0 {
         return Some(DMatrix::zeros(0, 0));
     }
+    if !m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let d: Vec<f64> = (0..n)
         .map(|i| {
             let s = m[(i, i)].abs().sqrt();
@@ -137,11 +140,18 @@ fn equilibrated_pinv(m: &DMatrix<f64>, rel_tol: f64) -> Option<DMatrix<f64>> {
     let mut scaled = DMatrix::<f64>::zeros(n, n);
     for r in 0..n {
         for c in 0..n {
-            scaled[(r, c)] = m[(r, c)] / (d[r] * d[c]);
+            let v = m[(r, c)] / (d[r] * d[c]);
+            if !v.is_finite() {
+                return None;
+            }
+            scaled[(r, c)] = v;
         }
     }
     let svd = scaled.svd(true, true);
     let s_max = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
+    if !s_max.is_finite() {
+        return None;
+    }
     let (u, vt) = (svd.u?, svd.v_t?);
     let tol = s_max * rel_tol;
     let s_inv = DVector::from_iterator(
@@ -154,6 +164,9 @@ fn equilibrated_pinv(m: &DMatrix<f64>, rel_tol: f64) -> Option<DMatrix<f64>> {
     for r in 0..n {
         for c in 0..n {
             inv[(r, c)] /= d[r] * d[c];
+            if !inv[(r, c)].is_finite() {
+                return None;
+            }
         }
     }
     Some(inv)
@@ -165,6 +178,9 @@ fn equilibrated_solve_vec(m: &DMatrix<f64>, b: &DVector<f64>, rel_tol: f64) -> O
     if n == 0 {
         return Some(DVector::zeros(0));
     }
+    if !m.iter().all(|v| v.is_finite()) || !b.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let d: Vec<f64> = (0..n)
         .map(|i| {
             let s = m[(i, i)].abs().sqrt();
@@ -174,15 +190,26 @@ fn equilibrated_solve_vec(m: &DMatrix<f64>, b: &DVector<f64>, rel_tol: f64) -> O
     let mut scaled = DMatrix::<f64>::zeros(n, n);
     let mut b_scaled = DVector::<f64>::zeros(n);
     for r in 0..n {
-        b_scaled[r] = b[r] / d[r];
+        let br = b[r] / d[r];
+        if !br.is_finite() {
+            return None;
+        }
+        b_scaled[r] = br;
         for c in 0..n {
-            scaled[(r, c)] = m[(r, c)] / (d[r] * d[c]);
+            let v = m[(r, c)] / (d[r] * d[c]);
+            if !v.is_finite() {
+                return None;
+            }
+            scaled[(r, c)] = v;
         }
     }
     let svd = scaled.svd(true, true);
     let mut x = svd.solve(&b_scaled, rel_tol).ok()?;
     for r in 0..n {
         x[r] /= d[r];
+        if !x[r].is_finite() {
+            return None;
+        }
     }
     Some(x)
 }
@@ -1188,6 +1215,23 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
             );
         }
 
+        if !chisq.is_finite()
+            || !effective_dof.is_finite()
+            || !var_scale.is_finite()
+            || reduced_chisq.is_some_and(|rc| !rc.is_finite())
+            || theta_g.iter().any(|v| !v.is_finite())
+            || !global_covariance.iter().all(|v| v.is_finite())
+            || global_uncertainties.values().any(|v| !v.is_finite())
+            || local_params_out
+                .iter()
+                .any(|lp| lp.iter().any(|(_, p)| !p.value.is_finite()))
+            || local_uncertainties
+                .iter()
+                .any(|lu| lu.values().any(|v| !v.is_finite()))
+        {
+            return Err(FitError::NonFiniteEvaluation);
+        }
+
         Ok(GlobalFitReport {
             global_params: global_params_out,
             global_uncertainties,
@@ -1203,5 +1247,38 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
             termination,
             cost_history,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{Constant, Linear};
+
+    #[test]
+    fn test_global_fit_rejects_overflowing_chisq_as_non_finite() {
+        let mut global_params = Parameters::new();
+        global_params
+            .insert(Parameter::new("l_slope", 1.0))
+            .expect("insert global");
+        let model = Model::leaf(Linear::new("l_")) + Model::leaf(Constant::new("c0_"));
+        let mut lp = Parameters::new();
+        lp.insert(Parameter::new("l_intercept", 0.0))
+            .expect("insert intercept");
+        lp.insert(Parameter::new("c0_c0", 0.0))
+            .expect("insert c0");
+        let x = [0.0, 1.0, 2.0, 3.0];
+        let y = [1e200, -1e200, 1e200, -1e200];
+        let res = GlobalFit::new(global_params)
+            .max_iter(4)
+            .add_dataset(model, lp, &x, &y, Weights::Unweighted)
+            .run();
+        assert!(
+            matches!(
+                res,
+                Err(FitError::NonFiniteEvaluation | FitError::SingularCovariance)
+            ),
+            "expected typed error for overflowing chisq, got {res:?}"
+        );
     }
 }
