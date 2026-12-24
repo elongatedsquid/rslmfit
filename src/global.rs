@@ -122,7 +122,10 @@ impl GlobalFitReport {
     }
 }
 
-/// Column-equilibrated symmetric pseudoinverse $M^+$ via SVD.
+/// Column-equilibrated symmetric positive-semidefinite pseudoinverse $M^+$ via
+/// symmetric eigendecomposition, discarding zero and negative numerical-noise eigenvalues
+/// (e.g., from floating-point cancellation in Schur complements) so the result is always
+/// symmetric PSD.
 fn equilibrated_pinv(m: &DMatrix<f64>, rel_tol: f64) -> Option<DMatrix<f64>> {
     let n = m.nrows();
     if n == 0 {
@@ -140,33 +143,45 @@ fn equilibrated_pinv(m: &DMatrix<f64>, rel_tol: f64) -> Option<DMatrix<f64>> {
     let mut scaled = DMatrix::<f64>::zeros(n, n);
     for r in 0..n {
         for c in 0..n {
-            let v = m[(r, c)] / (d[r] * d[c]);
+            let v = 0.5 * (m[(r, c)] + m[(c, r)]) / (d[r] * d[c]);
             if !v.is_finite() {
                 return None;
             }
             scaled[(r, c)] = v;
         }
     }
-    let svd = scaled.svd(true, true);
-    let s_max = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
-    if !s_max.is_finite() {
+    let eig = nalgebra::SymmetricEigen::new(scaled);
+    if !eig.eigenvalues.iter().all(|v| v.is_finite())
+        || !eig.eigenvectors.iter().all(|v| v.is_finite())
+    {
         return None;
     }
-    let (u, vt) = (svd.u?, svd.v_t?);
-    let tol = s_max * rel_tol;
-    let s_inv = DVector::from_iterator(
+    let lam_max = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+    if !lam_max.is_finite() {
+        return None;
+    }
+    let tol = lam_max * rel_tol;
+    let lam_inv = DVector::from_iterator(
         n,
-        svd.singular_values
+        eig.eigenvalues
             .iter()
-            .map(|&sv| if sv > tol { 1.0 / sv } else { 0.0 }),
+            .map(|&ev| if ev > tol { 1.0 / ev } else { 0.0 }),
     );
-    let mut inv = vt.transpose() * DMatrix::from_diagonal(&s_inv) * u.transpose();
+    let mut inv = &eig.eigenvectors * DMatrix::from_diagonal(&lam_inv) * eig.eigenvectors.transpose();
     for r in 0..n {
         for c in 0..n {
             inv[(r, c)] /= d[r] * d[c];
             if !inv[(r, c)].is_finite() {
                 return None;
             }
+        }
+    }
+    for r in 0..n {
+        inv[(r, r)] = inv[(r, r)].max(0.0);
+        for c in (r + 1)..n {
+            let sym = 0.5 * (inv[(r, c)] + inv[(c, r)]);
+            inv[(r, c)] = sym;
+            inv[(c, r)] = sym;
         }
     }
     Some(inv)
@@ -1280,5 +1295,16 @@ mod tests {
             ),
             "expected typed error for overflowing chisq, got {res:?}"
         );
+    }
+
+    #[test]
+    fn test_equilibrated_pinv_discards_negative_schur_cancellation_eigenvalues() {
+        // Simulates a Schur complement S = U - W V^+ W^T with a small negative numerical-noise
+        // eigenvalue (-1e-12) alongside a positive eigenvalue (1.0).
+        let m = DMatrix::from_row_slice(2, 2, &[-1e-12, 0.0, 0.0, 1.0]);
+        let pinv = equilibrated_pinv(&m, 1e-13).expect("PSD pseudoinverse");
+        assert!(pinv[(0, 0)] >= 0.0, "negative variance diag: {}", pinv[(0, 0)]);
+        assert!((pinv[(0, 0)]).abs() <= 1e-15);
+        assert!((pinv[(1, 1)] - 1.0).abs() <= 1e-12);
     }
 }
