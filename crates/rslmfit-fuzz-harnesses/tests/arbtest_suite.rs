@@ -569,16 +569,9 @@ fn test_all_solvers_handle_callback_early_stop_and_singular_inputs() {
             .fit_auto_smooth(&config);
         if let Ok(rep) = res {
             assert_fit_report_invariants(&rep.report, &params, x.len());
-            // REML honours max_outer_iter (+3 backtracking slack); GCV/AICc always run a 9-point
-            // grid scan plus a [6, 25]-evaluation Brent search, so only bounded termination holds.
-            let bound = if criterion == SmoothCriterion::RemlFellnerSchall {
-                8 + 3
-            } else {
-                3 + 2 * (9 + 25) + 1
-            };
             assert!(
-                rep.outer_iters <= bound,
-                "auto-smooth outer_iters={} > {bound}",
+                rep.outer_iters <= 8,
+                "auto-smooth outer_iters={} > 8 ({criterion:?})",
                 rep.outer_iters
             );
             assert!(rep.lambdas.iter().all(|l| l.is_finite() && *l > 0.0));
@@ -596,6 +589,10 @@ fn arbtest_t07_objectives_and_common() {
 fn arbtest_t08_solvers_and_smoothing() {
     arbtest::arbtest(fuzz_solvers_and_smoothing).budget(arbtest_budget());
 }
+
+// Note: promoted raw `CRASH_INPUT` byte arrays below depend on fuzz generator draw order and
+// serve as end-to-end replay checks; each underlying bug is also covered by a standalone
+// deterministic unit regression test in `src/`.
 
 #[test]
 fn test_target07_negative_binomial_tiny_alpha_regression() {

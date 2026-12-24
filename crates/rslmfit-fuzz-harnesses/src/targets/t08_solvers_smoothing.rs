@@ -20,11 +20,11 @@ use nalgebra::{DMatrix, DVector};
 use rslmfit::__fuzz_internals::eval_problem_cost_at_phi;
 use rslmfit::models::{Constant, Gaussian, Linear};
 use rslmfit::{
-    AugmentedLagrangian, AutoSmoothConfig, BasinHopping, CallbackAction, CompiledModel, Constraint,
+    AugmentedLagrangian, AutoSmoothConfig, BasinHopping, CallbackAction, Constraint,
     DifferentialEvolution, EvalScratch, FitBuilder, FitProblem, FitReport, Lbfgs, LbfgsB, Loss,
     Model, MultiStart, NelderMead, NnlsLasso, Objective, Parameter, Parameters, PoissonFisher,
-    Prior, SamplingStrategy, SmoothCriterion, SparseJacobian, SparseLm, Trf, TrustRegionLm, VarPro,
-    Weights, constraint_expr,
+    Prior, SamplingStrategy, SmoothCriterion, SparseJacobian, SparseLm, TerminationReason, Trf,
+    TrustRegionLm, VarPro, Weights, constraint_expr,
 };
 
 use crate::model_gen::draw_builtin_leaf_1d;
@@ -164,7 +164,13 @@ impl AdvProblem {
         }
     }
 
-    fn check(&self, res: rslmfit::Result<FitReport<f64>>, iter_cap: Option<usize>, ctx: &str) {
+    fn check(
+        &self,
+        res: rslmfit::Result<FitReport<f64>>,
+        iter_cap: Option<usize>,
+        stop_flag: &AtomicBool,
+        ctx: &str,
+    ) {
         if let Ok(rep) = res {
             assert_fit_report_invariants(&rep, &self.params, self.x.len());
             if let Some(cap) = iter_cap {
@@ -172,6 +178,14 @@ impl AdvProblem {
                     rep.niter <= cap.max(1),
                     "{ctx}: niter={} exceeded max_iter={cap}",
                     rep.niter
+                );
+            }
+            if stop_flag.load(Ordering::SeqCst) {
+                assert!(
+                    rep.termination == TerminationReason::UserStopped
+                        || rep.termination.is_converged(),
+                    "{ctx}: callback Stop ignored (termination = {:?})",
+                    rep.termination
                 );
             }
         }
@@ -334,7 +348,7 @@ fn run_route(u: &mut Unstructured<'_>, prob: &AdvProblem, route: u8) -> arbitrar
         0 => {
             let s = draw_inner_lm(u)?;
             let cap = s.max_iter;
-            prob.check(b.solver(s).run(), Some(cap), "TrustRegionLm");
+            prob.check(b.solver(s).run(), Some(cap), &flag, "TrustRegionLm");
         }
         1 => {
             let s = Trf {
@@ -345,7 +359,7 @@ fn run_route(u: &mut Unstructured<'_>, prob: &AdvProblem, route: u8) -> arbitrar
                 ..Trf::default()
             };
             let cap = s.max_iter;
-            prob.check(b.solver(s).run(), Some(cap), "Trf");
+            prob.check(b.solver(s).run(), Some(cap), &flag, "Trf");
         }
         2 => {
             let s = PoissonFisher {
@@ -373,9 +387,9 @@ fn run_route(u: &mut Unstructured<'_>, prob: &AdvProblem, route: u8) -> arbitrar
                     .objective(objective)
                     .solver(s)
                     .run();
-                prob.check(res, Some(cap), "PoissonFisher");
+                prob.check(res, Some(cap), &flag, "PoissonFisher");
             } else {
-                prob.check(b.solver(s).run(), Some(cap), "PoissonFisher");
+                prob.check(b.solver(s).run(), Some(cap), &flag, "PoissonFisher");
             }
         }
         3 => {
@@ -390,7 +404,7 @@ fn run_route(u: &mut Unstructured<'_>, prob: &AdvProblem, route: u8) -> arbitrar
                 ..SparseLm::default()
             };
             let cap = s.max_iter;
-            prob.check(b.solver(s).run(), Some(cap), "SparseLm");
+            prob.check(b.solver(s).run(), Some(cap), &flag, "SparseLm");
         }
         4 => {
             let s = VarPro {
@@ -400,7 +414,7 @@ fn run_route(u: &mut Unstructured<'_>, prob: &AdvProblem, route: u8) -> arbitrar
                 gtol: draw_tol(u)?,
                 ..VarPro::default()
             };
-            prob.check(b.solver(s).run(), None, "VarPro");
+            prob.check(b.solver(s).run(), None, &flag, "VarPro");
         }
         5 => {
             let s = NnlsLasso {
@@ -413,7 +427,7 @@ fn run_route(u: &mut Unstructured<'_>, prob: &AdvProblem, route: u8) -> arbitrar
                 polish_active_set: u.arbitrary()?,
                 ..NnlsLasso::default()
             };
-            prob.check(b.solver(s).run(), None, "NnlsLasso");
+            prob.check(b.solver(s).run(), None, &flag, "NnlsLasso");
         }
         6 => {
             let s = Lbfgs {
@@ -424,7 +438,7 @@ fn run_route(u: &mut Unstructured<'_>, prob: &AdvProblem, route: u8) -> arbitrar
                 gtol: draw_tol(u)?,
             };
             let cap = s.max_iter;
-            prob.check(b.solver(s).run(), Some(cap), "Lbfgs");
+            prob.check(b.solver(s).run(), Some(cap), &flag, "Lbfgs");
         }
         7 => {
             let s = LbfgsB {
@@ -435,7 +449,7 @@ fn run_route(u: &mut Unstructured<'_>, prob: &AdvProblem, route: u8) -> arbitrar
                 gtol: draw_tol(u)?,
             };
             let cap = s.max_iter;
-            prob.check(b.solver(s).run(), Some(cap), "LbfgsB");
+            prob.check(b.solver(s).run(), Some(cap), &flag, "LbfgsB");
         }
         8 => {
             let s = NelderMead {
@@ -445,7 +459,7 @@ fn run_route(u: &mut Unstructured<'_>, prob: &AdvProblem, route: u8) -> arbitrar
                 initial_step: draw_cfg(u, 0.01, 2.0)?,
             };
             let cap = s.max_iter;
-            prob.check(b.solver(s).run(), Some(cap), "NelderMead");
+            prob.check(b.solver(s).run(), Some(cap), &flag, "NelderMead");
         }
         9 => {
             let s = DifferentialEvolution {
@@ -458,7 +472,7 @@ fn run_route(u: &mut Unstructured<'_>, prob: &AdvProblem, route: u8) -> arbitrar
                 seed: u.arbitrary()?,
                 polish: u.arbitrary()?,
             };
-            prob.check(b.solver(s).run(), None, "DifferentialEvolution");
+            prob.check(b.solver(s).run(), None, &flag, "DifferentialEvolution");
         }
         10 => {
             let s = MultiStart {
@@ -472,7 +486,7 @@ fn run_route(u: &mut Unstructured<'_>, prob: &AdvProblem, route: u8) -> arbitrar
                 unconstrained_radius: draw_cfg(u, 0.1, 10.0)?,
                 seed: u.arbitrary()?,
             };
-            prob.check(b.solver(s).run(), None, "MultiStart");
+            prob.check(b.solver(s).run(), None, &flag, "MultiStart");
         }
         11 => {
             let s = BasinHopping {
@@ -482,7 +496,7 @@ fn run_route(u: &mut Unstructured<'_>, prob: &AdvProblem, route: u8) -> arbitrar
                 temperature: draw_cfg(u, 0.01, 10.0)?,
                 seed: u.arbitrary()?,
             };
-            prob.check(b.solver(s).run(), None, "BasinHopping");
+            prob.check(b.solver(s).run(), None, &flag, "BasinHopping");
         }
         12 => {
             let names = prob.params.names();
@@ -495,7 +509,7 @@ fn run_route(u: &mut Unstructured<'_>, prob: &AdvProblem, route: u8) -> arbitrar
                 max_rho: draw_cfg(u, 100.0, 1e8)?,
                 tol: draw_tol(u)?,
             };
-            prob.check(b.solver(s).run(), None, "AugmentedLagrangian");
+            prob.check(b.solver(s).run(), None, &flag, "AugmentedLagrangian");
         }
         _ => {
             let criterion = match u.int_in_range(0_u8..=2)? {
@@ -512,18 +526,9 @@ fn run_route(u: &mut Unstructured<'_>, prob: &AdvProblem, route: u8) -> arbitrar
             let inner = draw_inner_lm(u)?;
             if let Ok(rep) = b.solver(inner).fit_auto_smooth(&config) {
                 assert_fit_report_invariants(&rep.report, &prob.params, prob.x.len());
-                // `max_outer_iter` is not a strict evaluation cap: REML backtracking may overshoot
-                // by up to 3 solves, and GCV/AICc always run a 9-point grid scan plus a Brent
-                // search clamped to [6, 25] evaluations per smoothing term and cycle. Assert the
-                // resulting structural bound (bounded termination) rather than the nominal budget.
-                let bound = match criterion {
-                    SmoothCriterion::RemlFellnerSchall => max_outer.max(1) + 3,
-                    _ => 3 + 2 * prob.priors.len().max(1) * (9 + 25) + 1,
-                };
                 assert!(
-                    rep.outer_iters <= bound,
-                    "auto-smooth outer_iters={} exceeded bound={bound} (max_outer_iter={max_outer}, \
-                     {criterion:?})",
+                    rep.outer_iters <= max_outer,
+                    "auto-smooth outer_iters={} exceeded max_outer_iter={max_outer} ({criterion:?})",
                     rep.outer_iters
                 );
                 assert!(
@@ -569,12 +574,11 @@ fn run_adversarial(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
 // Regime B: structured differential checks
 // ---------------------------------------------------------------------------------------------
 
-/// Ratio `sigma_min / sigma_max` of the column-major `m x p` Jacobian `jac`.
-fn singular_value_ratio(jac: &[f64], m: usize, p: usize) -> f64 {
-    if m == 0 || p == 0 || m < p {
+/// Ratio `sigma_min / sigma_max` of a matrix `mat`.
+fn singular_value_ratio_mat(mat: &DMatrix<f64>) -> f64 {
+    if mat.nrows() == 0 || mat.ncols() == 0 || mat.nrows() < mat.ncols() {
         return 0.0;
     }
-    let mat = DMatrix::from_column_slice(m, p, jac);
     let sv = mat.singular_values();
     let max = sv.iter().copied().fold(0.0_f64, f64::max);
     let min = sv.iter().copied().fold(f64::INFINITY, f64::min);
@@ -585,14 +589,37 @@ fn singular_value_ratio(jac: &[f64], m: usize, p: usize) -> f64 {
     }
 }
 
-/// Compute the latent Jacobian of `compiled` at its initial `phi` and return the
-/// `sigma_min / sigma_max` conditioning ratio.
-fn conditioning_at_initial(compiled: &CompiledModel<f64>, x: &[f64]) -> f64 {
-    let mut scratch = EvalScratch::new(compiled, x.len());
+/// Compute the whitened latent Jacobian of `model` at the converged parameters of `report` and
+/// return its `sigma_min / sigma_max` conditioning ratio.
+fn conditioning_at_report(
+    model: &Model<f64>,
+    report: &FitReport<f64>,
+    x: &[f64],
+    sqrt_weights: Option<&[f64]>,
+    chol: Option<&DMatrix<f64>>,
+) -> f64 {
+    let Ok(compiled) = model.compile(&report.params) else {
+        return 0.0;
+    };
+    let mut scratch = EvalScratch::new(&compiled, x.len());
     let p = compiled.n_free();
-    compiled
-        .eval_and_jacobian(&mut scratch, x, compiled.initial_phi())
-        .map_or(0.0, |(_, jac)| singular_value_ratio(jac, x.len(), p))
+    let Ok((_, jac)) = compiled.eval_and_jacobian(&mut scratch, x, compiled.initial_phi()) else {
+        return 0.0;
+    };
+    let mut j_mat = DMatrix::from_column_slice(x.len(), p, jac);
+    if let Some(sw) = sqrt_weights {
+        for r in 0..x.len() {
+            for c in 0..p {
+                j_mat[(r, c)] *= sw[r];
+            }
+        }
+    } else if let Some(l) = chol {
+        let Some(whitened) = l.solve_lower_triangular(&j_mat) else {
+            return 0.0;
+        };
+        j_mat = whitened;
+    }
+    singular_value_ratio_mat(&j_mat)
 }
 
 /// Whether two reports landed in the same basin of attraction (every parameter within
@@ -606,8 +633,9 @@ fn same_basin(a: &FitReport<f64>, b: &FitReport<f64>) -> bool {
 }
 
 /// Compare two converged reports that landed in the same basin: optimal costs always;
-/// parameter vectors only when the Jacobian conditioning guard `sigma_min / sigma_max >= 1e-5`
-/// holds (with a conditioning-scaled tolerance).
+/// parameter vectors only when the converged whitened Jacobian conditioning guard
+/// `sigma_min / sigma_max >= 1e-5` holds (with a conditioning-scaled tolerance strictly tighter
+/// than `same_basin`).
 fn compare_converged(a: &FitReport<f64>, b: &FitReport<f64>, ratio: f64, ctx: &str) {
     if !(a.termination.is_converged() && b.termination.is_converged()) || !same_basin(a, b) {
         return;
@@ -623,7 +651,7 @@ fn compare_converged(a: &FitReport<f64>, b: &FitReport<f64>, ratio: f64, ctx: &s
         for name in &a.param_names {
             let ta = a.value(name.as_str()).expect("present");
             let tb = b.value(name.as_str()).expect("present");
-            let tol = (1e-5 / ratio).min(1.0) * (1.0 + ta.abs().max(tb.abs()));
+            let tol = (1e-6 / ratio).min(0.05) * (1.0 + ta.abs().max(tb.abs()));
             assert!(
                 (ta - tb).abs() <= tol,
                 "{ctx}: `{name}` {ta:?} vs {tb:?} (tol={tol:?}, ratio={ratio:?})"
@@ -732,8 +760,6 @@ fn check_sparse(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     }
     let y = synth_y(u, &model, &tparams, &x, 0.05)?;
     let start = perturbed(u, &tparams, 0.05)?;
-    let compiled = model.compile(&start).expect("two-Gaussian model compiles");
-    let ratio = conditioning_at_initial(&compiled, &x);
     let lm = model.fit(&start, &x, &y).solver(capped_lm()).run();
     let sparse = model
         .fit(&start, &x, &y)
@@ -746,6 +772,7 @@ fn check_sparse(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     if let (Ok(a), Ok(b)) = (&lm, &sparse) {
         assert_fit_report_invariants(a, &start, n);
         assert_fit_report_invariants(b, &start, n);
+        let ratio = conditioning_at_report(&model, a, &x, None, None);
         compare_converged(a, b, ratio, "SparseLm vs TrustRegionLm");
     }
     Ok(())
@@ -840,7 +867,6 @@ fn check_varpro(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     }
 
     let compiled = model.compile(&start).expect("Gaussian + Linear compiles");
-    let ratio = conditioning_at_initial(&compiled, &x);
     let sw: Option<Vec<f64>> = match &weights {
         Weights::Sigma(s) => Some(s.iter().map(|&si| 1.0 / si).collect()),
         _ => None,
@@ -883,6 +909,7 @@ fn check_varpro(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     );
     if let Ok(lm) = mk().solver(capped_lm()).run() {
         assert_fit_report_invariants(&lm, &start, n);
+        let ratio = conditioning_at_report(&model, &lm, &x, sw.as_deref(), chol.as_ref());
         compare_converged(&vp, &lm, ratio, "VarPro vs TrustRegionLm");
     }
     Ok(())

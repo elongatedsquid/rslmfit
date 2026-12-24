@@ -278,28 +278,28 @@ git commit -m "feat(fuzz): add Layer 3 model, DAG/CSE tape, and zero-allocation 
   pub fn fuzz_solvers_and_smoothing(u: &mut Unstructured<'_>) -> arbitrary::Result<()>;
   ```
 
-- [ ] **Step 1: Add failing `arbtest_t07_objectives_and_common` and `arbtest_t08_solvers_and_smoothing` tests in `tests/arbtest_suite.rs`**
+- [x] **Step 1: Add failing `arbtest_t07_objectives_and_common` and `arbtest_t08_solvers_and_smoothing` tests in `tests/arbtest_suite.rs`**
 
 Include a deterministic smoke test `test_all_solvers_handle_callback_early_stop_and_singular_inputs` exercising all 12 solvers + `AugmentedLagrangian` with `CallbackAction::Stop` at iteration 1 and rank-deficient data.
 
-- [ ] **Step 2: Run `cargo test -p rslmfit-fuzz-harnesses` to verify failure**
+- [x] **Step 2: Run `cargo test -p rslmfit-fuzz-harnesses` to verify failure**
 
 Run: `cargo test -p rslmfit-fuzz-harnesses`
 Expected: FAIL (`fuzz_objectives_and_common` and `fuzz_solvers_and_smoothing` undefined).
 
-- [ ] **Step 3: Implement `t07_objectives_common.rs`, `t08_solvers_smoothing.rs`, and `fuzz` binaries**
+- [x] **Step 3: Implement `t07_objectives_common.rs`, `t08_solvers_smoothing.rs`, and `fuzz` binaries**
 
 - `t07_objectives_common.rs` (`n <= 24`): Regime A tests `Objective::validate`, `Weights` (including non-symmetric / indefinite `Weights::Covariance`), `wstat_bin_profile`, and `neg_log_phi_and_mills` across extreme `z in [-1e6, 1e6]` and counts. Regime B constructs valid `(Objective, Weights, Loss, Vec<Prior>)` problems (strictly positive model predictions for `PoissonCash`, `PoissonWStat`, `NegativeBinomial`, `PoissonGaussianBg`; `(0.05, 0.95)` predictions for `Binomial`; SPD `L * L^T + 0.1 * I` for GLS `Weights::Covariance`) and verifies `eval_problem_cost_and_grad_at_phi` matches 4-point central FD of `eval_problem_cost_at_phi` across every variant!
 - `t08_solvers_smoothing.rs` (`n <= 24`, `n_free <= 6`, `max_iter <= 20`, `MultiStart` `n_starts <= 4`, `BasinHopping` `n_hops <= 3`, `DifferentialEvolution` `pop_size <= 8, max_gen <= 6`, `AutoSmoothConfig` `max_outer_iter <= 8`):
   - Regime A routes arbitrary problems into all 12 solvers + `AugmentedLagrangian` + `fit_auto_smooth` (`RemlFellnerSchall`, `Gcv`, `Aicc`), asserting bounded termination and `assert_fit_report_invariants` on every `Ok(FitReport)`.
   - Regime B runs 4 structured differential checks (guarding converged parameter-vector comparisons with `sigma_min / sigma_max >= 1e-5` or a small `Prior::Gaussian` ridge, otherwise comparing optimal objective cost): (a) `SparseJacobian::from_dense` CSR `matvec`, `t_matvec`, `gram_matrix`, and `SparseLm` colored-FD vs dense `J*v`, `J^T*u`, `J^T*J`, and dense `TrustRegionLm`; (b) `VarPro` vs `TrustRegionLm` optimal cost on well-conditioned `Gaussian + Linear` problems with optional GLS / quadratic priors; (c) `NnlsLasso` active-set non-negativity (`>= 0.0`) and KKT optimality on positive basis unmixing; (d) `PoissonFisher` deviance decrease on `PoissonCash` and `PoissonWStat` synthetic spectra.
 
-- [ ] **Step 4: Run tests, clippy, and nightly `fuzz` check**
+- [x] **Step 4: Run tests, clippy, and nightly `fuzz` check**
 
 Run: `cargo test --workspace && cargo clippy --workspace --all-targets && cargo +nightly check --manifest-path fuzz/Cargo.toml --bins`
 Expected: PASS with 0 warnings.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src crates/rslmfit-fuzz-harnesses fuzz tests
