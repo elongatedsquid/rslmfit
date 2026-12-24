@@ -344,13 +344,14 @@ fn eval_criterion_from_report<X: Copy + Send + Sync + 'static>(
     }
 }
 
-/// Brent's derivative-free 1D minimization on `[ax, bx]` with interior starting point `cx_init`.
+/// Brent's derivative-free 1D minimization on `[ax, bx]` with interior starting point `cx_init`,
+/// strictly performing at most `max_evals` objective evaluations.
 fn brent_minimize_1d<F>(
     ax: f64,
     bx: f64,
     cx_init: f64,
     tol: f64,
-    max_iter: usize,
+    max_evals: usize,
     mut f: F,
 ) -> (f64, f64, usize)
 where
@@ -360,6 +361,9 @@ where
     let mut a = ax.min(bx);
     let mut b = ax.max(bx);
     let mut x = cx_init.clamp(a, b);
+    if max_evals == 0 {
+        return (x, f64::INFINITY, 0);
+    }
     let mut w = x;
     let mut v = x;
     let mut fx = f(x);
@@ -369,7 +373,7 @@ where
     let mut e = 0.0_f64;
     let mut evals = 1_usize;
 
-    for _ in 0..max_iter {
+    for _ in 1..max_evals {
         let xm = 0.5 * (a + b);
         let tol1 = tol.mul_add(x.abs(), 1e-10);
         let tol2 = 2.0 * tol1;
@@ -649,6 +653,9 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
             }
 
             for _ in 1..config.max_outer_iter {
+                if outer_iters >= config.max_outer_iter {
+                    break;
+                }
                 let max_dlog = lambdas
                     .iter()
                     .zip(proposed.iter())
@@ -662,6 +669,9 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                 let mut step_scale = 1.0_f64;
                 let mut accepted = None;
                 for _bt in 0..4 {
+                    if outer_iters >= config.max_outer_iter {
+                        break;
+                    }
                     let cand_lams: Vec<f64> = lambdas
                         .iter()
                         .zip(proposed.iter())
@@ -675,7 +685,7 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                         let (cand_reml, cand_next) =
                             fellner_schall_step(&rep, &terms, &cand_lams, config);
                         if cand_reml <= 1e-6f64.mul_add(cur_reml.abs().max(1.0), cur_reml)
-                            || _bt == 3
+                            || (_bt == 3 && outer_iters < config.max_outer_iter)
                         {
                             accepted = Some((cand_lams, rep, cand_reml, cand_next));
                             break;
@@ -718,52 +728,105 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
             let ln_max = config.max_lambda.ln();
             let mut outer_iters = 0_usize;
             let mut warm = builder.params.clone();
+            let mut best: Option<(FitReport<X>, Vec<f64>, f64)> = None;
+            let mut last_err: Option<FitError> = None;
 
-            // For multi-penalty models (K > 1), run 3 fast Fellner-Schall steps first to obtain
-            // a well-scaled starting point before coordinate-wise Brent refinement.
-            if terms.len() > 1
-                && let Ok(mut rep) = solve_at(&lambdas, &warm, &mut priors)
-            {
-                outer_iters += 1;
-                warm = rep.params.clone();
-                for _ in 0..2 {
-                    let (_, next_l) = fellner_schall_step(&rep, &terms, &lambdas, config);
-                    if let Ok(r2) = solve_at(&next_l, &warm, &mut priors) {
+            // For multi-penalty models (K > 1), run up to 3 fast Fellner-Schall steps first
+            // (strictly within `max_outer_iter`) to obtain a well-scaled starting point before
+            // coordinate-wise Brent refinement.
+            if terms.len() > 1 && outer_iters < config.max_outer_iter {
+                match solve_at(&lambdas, &warm, &mut priors) {
+                    Ok(mut rep) => {
                         outer_iters += 1;
-                        lambdas = next_l;
-                        warm = r2.params.clone();
-                        rep = r2;
-                    } else {
-                        break;
+                        let cv = eval_criterion_from_report(&rep, config.criterion);
+                        warm = rep.params.clone();
+                        best = Some((rep.clone(), lambdas.clone(), cv));
+                        for _ in 0..2 {
+                            if outer_iters >= config.max_outer_iter {
+                                break;
+                            }
+                            let (_, next_l) =
+                                fellner_schall_step(&rep, &terms, &lambdas, config);
+                            match solve_at(&next_l, &warm, &mut priors) {
+                                Ok(r2) => {
+                                    outer_iters += 1;
+                                    let cv2 = eval_criterion_from_report(&r2, config.criterion);
+                                    lambdas = next_l;
+                                    warm = r2.params.clone();
+                                    if best.as_ref().is_none_or(|(_, _, bv)| cv2 < *bv) {
+                                        best = Some((r2.clone(), lambdas.clone(), cv2));
+                                    }
+                                    rep = r2;
+                                }
+                                Err(e) => {
+                                    last_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
                     }
                 }
             }
 
             let n_cycles = if terms.len() == 1 { 1 } else { 2 };
-            for _cycle in 0..n_cycles {
+            'cycles: for _cycle in 0..n_cycles {
                 for k in 0..terms.len() {
-                    // Coarse 9-point log-grid scan to bracket the global valley reliably
-                    // (avoiding boundary traps at EDF -> N where GCV/AICc diverge).
-                    let n_grid = 9_usize;
+                    let remaining = config.max_outer_iter.saturating_sub(outer_iters);
+                    if remaining == 0 {
+                        break 'cycles;
+                    }
+
+                    // Coarse log-grid scan (up to 9 points, strictly bounded by remaining budget)
+                    // to bracket the global valley reliably (avoiding boundary traps at EDF -> N
+                    // where GCV/AICc diverge).
+                    let n_grid = 9_usize.min(remaining);
                     let mut grid_u = Vec::with_capacity(n_grid);
                     let mut best_idx = 0_usize;
                     let mut best_v = f64::INFINITY;
                     let mut trial = lambdas.clone();
 
                     for g in 0..n_grid {
-                        let frac = (g as f64) / ((n_grid - 1) as f64);
+                        if outer_iters >= config.max_outer_iter {
+                            break;
+                        }
+                        let frac = if n_grid == 1 {
+                            0.5
+                        } else {
+                            (g as f64) / ((n_grid - 1) as f64)
+                        };
                         let u = frac.mul_add(ln_max - ln_min, ln_min);
-                        trial[k] = u.exp();
-                        if let Ok(rep) = solve_at(&trial, &warm, &mut priors) {
-                            outer_iters += 1;
-                            let cv = eval_criterion_from_report(&rep, config.criterion);
-                            if cv < best_v {
-                                best_v = cv;
-                                best_idx = g;
-                                warm = rep.params;
+                        trial[k] = u.exp().clamp(config.min_lambda, config.max_lambda);
+                        match solve_at(&trial, &warm, &mut priors) {
+                            Ok(rep) => {
+                                outer_iters += 1;
+                                let cv = eval_criterion_from_report(&rep, config.criterion);
+                                if cv < best_v {
+                                    best_v = cv;
+                                    best_idx = g;
+                                    warm = rep.params.clone();
+                                }
+                                if best.as_ref().is_none_or(|(_, _, bv)| cv < *bv) {
+                                    best = Some((rep, trial.clone(), cv));
+                                }
+                            }
+                            Err(e) => {
+                                last_err = Some(e);
                             }
                         }
                         grid_u.push(u);
+                    }
+
+                    if !grid_u.is_empty() {
+                        lambdas[k] =
+                            grid_u[best_idx].exp().clamp(config.min_lambda, config.max_lambda);
+                    }
+
+                    let rem_budget = config.max_outer_iter.saturating_sub(outer_iters).min(25);
+                    if rem_budget == 0 || grid_u.is_empty() {
+                        break 'cycles;
                     }
 
                     let lo_u = if best_idx > 0 {
@@ -771,16 +834,12 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                     } else {
                         ln_min
                     };
-                    let hi_u = if best_idx + 1 < n_grid {
+                    let hi_u = if best_idx + 1 < grid_u.len() {
                         grid_u[best_idx + 1]
                     } else {
                         ln_max
                     };
                     let mid_u = grid_u[best_idx];
-                    let rem_budget = config
-                        .max_outer_iter
-                        .saturating_sub(outer_iters)
-                        .clamp(6, 25);
 
                     let mut trial_brent = lambdas.clone();
                     let warm_ref = warm.clone();
@@ -792,31 +851,102 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                         rem_budget,
                         |u| {
                             trial_brent[k] = u.exp().clamp(config.min_lambda, config.max_lambda);
-                            solve_at(&trial_brent, &warm_ref, &mut priors).map_or(
-                                f64::INFINITY,
-                                |rep| eval_criterion_from_report(&rep, config.criterion),
-                            )
+                            match solve_at(&trial_brent, &warm_ref, &mut priors) {
+                                Ok(rep) => {
+                                    let cv = eval_criterion_from_report(&rep, config.criterion);
+                                    if best.as_ref().is_none_or(|(_, _, bv)| cv < *bv) {
+                                        best = Some((rep, trial_brent.clone(), cv));
+                                    }
+                                    cv
+                                }
+                                Err(e) => {
+                                    last_err = Some(e);
+                                    f64::INFINITY
+                                }
+                            }
                         },
                     );
                     outer_iters += b_evals;
                     lambdas[k] = opt_u.exp().clamp(config.min_lambda, config.max_lambda);
+                    if let Some((ref rep, _, _)) = best {
+                        warm = rep.params.clone();
+                    }
                 }
             }
 
-            let final_report = solve_at(&lambdas, &warm, &mut priors)?;
-            outer_iters += 1;
-            let criterion_value = eval_criterion_from_report(&final_report, config.criterion);
-            if lambdas.iter().any(|&lam| !lam.is_finite() || lam <= 0.0)
+            let Some((final_report, final_lambdas, criterion_value)) = best else {
+                return Err(last_err.unwrap_or(FitError::NonFiniteEvaluation));
+            };
+            if final_lambdas
+                .iter()
+                .any(|&lam| !lam.is_finite() || lam <= 0.0)
                 || criterion_value.is_nan()
             {
                 return Err(FitError::NonFiniteEvaluation);
             }
             Ok(AutoSmoothReport {
                 report: final_report,
-                lambdas,
+                lambdas: final_lambdas,
                 criterion_value,
                 outer_iters,
             })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AutoSmoothConfig, SmoothCriterion};
+    use crate::models::BSpline;
+    use crate::{Model, Prior};
+
+    #[test]
+    fn max_outer_iter_is_strict_cap_across_all_criteria() {
+        let n = 20;
+        let x: Vec<f64> = (0..n).map(|i| (i as f64) / ((n - 1) as f64)).collect();
+        let y: Vec<f64> = x
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| (std::f64::consts::TAU * t).sin() + if i % 2 == 0 { 0.05 } else { -0.05 })
+            .collect();
+        let sp = BSpline::cubic_uniform("s_", 0.0, 1.0, 12).expect("bspline");
+        let model = Model::leaf(sp.clone());
+        let params = model.make_params().expect("params");
+
+        for criterion in [
+            SmoothCriterion::RemlFellnerSchall,
+            SmoothCriterion::Gcv,
+            SmoothCriterion::Aicc,
+        ] {
+            let zero_cfg = AutoSmoothConfig::default()
+                .with_criterion(criterion)
+                .with_max_outer_iter(0);
+            assert!(
+                model
+                    .fit(&params, &x, &y)
+                    .prior(Prior::smoothness_l2(sp.coeffs(), 2, 1.0))
+                    .fit_auto_smooth(&zero_cfg)
+                    .is_err(),
+                "{criterion:?}: max_outer_iter=0 must return Err"
+            );
+
+            for cap in [1_usize, 3, 5, 10] {
+                let cfg = AutoSmoothConfig::default()
+                    .with_criterion(criterion)
+                    .with_max_outer_iter(cap);
+                let rep = model
+                    .fit(&params, &x, &y)
+                    .prior(Prior::smoothness_l2(sp.coeffs(), 2, 1e-6))
+                    .fit_auto_smooth(&cfg)
+                    .expect("auto_smooth");
+                assert!(
+                    rep.outer_iters >= 1 && rep.outer_iters <= cap,
+                    "{criterion:?} cap={cap}: outer_iters={}",
+                    rep.outer_iters
+                );
+                assert!(rep.lambdas.iter().all(|l| l.is_finite() && *l > 0.0));
+                assert!(!rep.criterion_value.is_nan());
+            }
         }
     }
 }
