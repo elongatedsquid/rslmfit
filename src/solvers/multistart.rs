@@ -290,12 +290,16 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for MultiStart<S> 
         let mut last_err: Option<FitError> = None;
         let mut total_nfev = 0_usize;
         let mut total_njev = 0_usize;
+        let mut any_user_stopped = false;
 
         for res in results {
             match res {
                 Ok(rep) => {
                     total_nfev += rep.nfev;
                     total_njev += rep.njev;
+                    if rep.termination == TerminationReason::UserStopped {
+                        any_user_stopped = true;
+                    }
                     if !rep.objective_cost().is_finite() {
                         continue;
                     }
@@ -315,6 +319,9 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for MultiStart<S> 
         if let Some(mut rep) = best {
             rep.nfev = total_nfev;
             rep.njev = total_njev;
+            if any_user_stopped && !rep.termination.is_converged() {
+                rep.termination = TerminationReason::UserStopped;
+            }
             Ok(rep)
         } else {
             Err(last_err.unwrap_or(FitError::NonFiniteEvaluation))

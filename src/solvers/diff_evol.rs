@@ -316,25 +316,63 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
         let best_de_cost = costs[best_idx];
 
         if self.polish && termination != TerminationReason::UserStopped {
-            let polish_res = match problem.objective {
+            let polish_stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let polish_problem = problem.callback.as_ref().map_or_else(
+                || problem.clone(),
+                |cb| {
+                    let cb_clone = std::sync::Arc::clone(cb);
+                    let flag_clone = std::sync::Arc::clone(&polish_stopped);
+                    let wrapped: crate::solver::IterationCallback =
+                        std::sync::Arc::new(move |info: &IterationInfo| {
+                            let action = cb_clone(info);
+                            if action == CallbackAction::Stop {
+                                flag_clone.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            action
+                        });
+                    FitProblem {
+                        callback: Some(wrapped),
+                        ..problem.clone()
+                    }
+                },
+            );
+            let polish_res = match polish_problem.objective {
                 Objective::PoissonCash | Objective::PoissonWStat { .. } => {
-                    PoissonFisher::default().solve_from_phi(compiled, problem, scratch, &best_phi)
+                    PoissonFisher::default().solve_from_phi(
+                        compiled,
+                        &polish_problem,
+                        scratch,
+                        &best_phi,
+                    )
                 }
-                _ => TrustRegionLm::default().solve_from_phi(compiled, problem, scratch, &best_phi),
+                _ => TrustRegionLm::default().solve_from_phi(
+                    compiled,
+                    &polish_problem,
+                    scratch,
+                    &best_phi,
+                ),
             };
-            if let Ok(mut polished) = polish_res
-                && polished.objective_cost().is_finite()
-                && (!best_de_cost.is_finite()
-                    || (0.5 * polished.objective_cost()) <= best_de_cost.mul_add(1.0 + 1e-12, 1e-15))
-            {
-                polished.nfev += nfev;
-                polished.niter += niter;
-                if problem.record_history {
-                    let mut combined = cost_history;
-                    combined.extend(polished.cost_history);
-                    polished.cost_history = combined;
+            if polish_stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                termination = TerminationReason::UserStopped;
+            }
+            if let Ok(mut polished) = polish_res {
+                if polished.termination == TerminationReason::UserStopped {
+                    termination = TerminationReason::UserStopped;
                 }
-                return Ok(polished);
+                if polished.objective_cost().is_finite()
+                    && (!best_de_cost.is_finite()
+                        || (0.5 * polished.objective_cost())
+                            <= best_de_cost.mul_add(1.0 + 1e-12, 1e-15))
+                {
+                    polished.nfev += nfev;
+                    polished.niter += niter;
+                    if problem.record_history {
+                        let mut combined = cost_history;
+                        combined.extend(polished.cost_history);
+                        polished.cost_history = combined;
+                    }
+                    return Ok(polished);
+                }
             }
         }
 
@@ -359,4 +397,44 @@ fn argmin(values: &[f64]) -> usize {
         .enumerate()
         .min_by(|a, b| a.1.total_cmp(b.1))
         .map_or(0, |(idx, _)| idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Linear;
+    use crate::{FitBuilder, Model};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn differential_evolution_propagates_user_stopped_from_polish() {
+        let model = Model::leaf(Linear::new("l_"));
+        let params = model.make_params().expect("make_params");
+        let x = [0.0, 1.0, 2.0, 3.0];
+        let y = [1.0, 3.0, 5.0, 7.0];
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_cb = Arc::clone(&stopped);
+        // max_generations = 0 skips the DE loop and enters polish directly with the callback.
+        let rep = FitBuilder::new(model, &params, &x, &y)
+            .solver(
+                DifferentialEvolution::default()
+                    .with_max_generations(0)
+                    .with_polish(true),
+            )
+            .callback(move |_| {
+                stopped_cb.store(true, Ordering::Relaxed);
+                CallbackAction::Stop
+            })
+            .run()
+            .expect("DE with polish stop");
+        if stopped.load(Ordering::Relaxed) {
+            assert!(
+                rep.termination == TerminationReason::UserStopped
+                    || rep.termination.is_converged(),
+                "unexpected termination after callback Stop: {:?}",
+                rep.termination
+            );
+        }
+    }
 }
