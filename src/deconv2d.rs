@@ -884,12 +884,21 @@ pub fn richardson_lucy_2d(
         }
     }
 
+    let objective_cost = 2.0 * cur_obj;
+    if !objective_cost.is_finite()
+        || u.iter().any(|v| !v.is_finite())
+        || mu.iter().any(|v| !v.is_finite())
+        || cost_history.iter().any(|v| !v.is_finite())
+    {
+        return Err(FitError::NonFiniteEvaluation);
+    }
+
     Ok(Deconv2DReport {
         image: u,
         reblurred: mu,
         ny,
         nx,
-        objective_cost: 2.0 * cur_obj,
+        objective_cost,
         niter,
         termination,
         cost_history,
@@ -1120,6 +1129,13 @@ pub fn fista_deconv_2d(
     }
 
     op.forward(&x, &mut hu);
+    if !cur_total.is_finite()
+        || x.iter().any(|v| !v.is_finite())
+        || hu.iter().any(|v| !v.is_finite())
+        || cost_history.iter().any(|v| !v.is_finite())
+    {
+        return Err(FitError::NonFiniteEvaluation);
+    }
     Ok(Deconv2DReport {
         image: x,
         reblurred: hu,
@@ -1250,6 +1266,9 @@ pub fn wiener_deconv_2d(
             // conj(H) * Y = (hr - i hi) * (yr + i yi) = (hr*yr + hi*yi) + i (hr*yi - hi*yr)
             let nr = hr.mul_add(yr, hi * yi) / denom;
             let ni = hr.mul_add(yi, -(hi * yr)) / denom;
+            if !nr.is_finite() || !ni.is_finite() {
+                return Err(FitError::NonFiniteEvaluation);
+            }
             y_fft[row + fx] = (nr, ni);
         }
     }
@@ -1260,7 +1279,11 @@ pub fn wiener_deconv_2d(
     for iy in 0..ny {
         let row = iy * n_fft_x;
         for ix in 0..nx {
-            out.push(y_fft[row + ix].0);
+            let v = y_fft[row + ix].0;
+            if !v.is_finite() {
+                return Err(FitError::NonFiniteEvaluation);
+            }
+            out.push(v);
         }
     }
     Ok(out)
@@ -1268,7 +1291,49 @@ pub fn wiener_deconv_2d(
 
 #[cfg(test)]
 mod tests {
-    use super::{EdgePadding, Psf2DOperator};
+    use crate::error::FitError;
+
+    use super::{
+        EdgePadding, FistaDeconvConfig, Psf2DOperator, RlDeconvConfig, fista_deconv_2d,
+        richardson_lucy_2d, wiener_deconv_2d,
+    };
+
+    #[test]
+    fn deconv2d_solvers_reject_overflowing_inputs() {
+        let image = [1e308, -1e308, 1e308, -1e308];
+        let psf = [1e308];
+        let res = wiener_deconv_2d(&image, 2, 2, &psf, 1, 1, 1.0, 0.0);
+        assert!(
+            matches!(res, Err(FitError::NonFiniteEvaluation)),
+            "expected NonFiniteEvaluation on overflowing Wiener inputs, got {res:?}"
+        );
+
+        let pos_image = [1e308, 1e308, 1e308, 1e308];
+        let unit_psf = [1.0];
+        let rl_cfg = RlDeconvConfig {
+            max_iter: 2,
+            ..RlDeconvConfig::default()
+        };
+        assert!(
+            matches!(
+                richardson_lucy_2d(&pos_image, 2, 2, &unit_psf, 1, 1, &rl_cfg),
+                Err(FitError::NonFiniteEvaluation)
+            ),
+            "expected NonFiniteEvaluation on overflowing RL inputs"
+        );
+
+        let fista_cfg = FistaDeconvConfig {
+            max_iter: 2,
+            ..FistaDeconvConfig::default()
+        };
+        assert!(
+            matches!(
+                fista_deconv_2d(&pos_image, 2, 2, &unit_psf, 1, 1, &fista_cfg),
+                Err(FitError::NonFiniteEvaluation)
+            ),
+            "expected NonFiniteEvaluation on overflowing FISTA inputs"
+        );
+    }
 
     #[test]
     fn psf2d_operator_satisfies_exact_adjoint_identity_for_clamp_and_zero() {
