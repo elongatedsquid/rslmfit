@@ -139,7 +139,14 @@ fn sub_dispatch_a_smooth(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
 
     let true_center = draw_smooth_f64(u, -1.5, 1.5)?;
     let true_sigma = draw_smooth_f64(u, 0.6, 2.0)?;
-    let x = draw_sorted_grid(u, n_pts, -4.0, 4.0, 0.25)?;
+    // Span [-3.5, 3.5] with smooth jitter so `true_center` always lies strictly inside the grid.
+    let step = 7.0 / ((n_pts - 1) as f64);
+    let mut x = Vec::with_capacity(n_pts);
+    for i in 0..n_pts {
+        let base = step.mul_add(i as f64, -3.5);
+        let jitter = draw_smooth_f64(u, -0.2 * step, 0.2 * step)?;
+        x.push(base + jitter);
+    }
 
     let mut ys: Vec<Vec<f64>> = Vec::with_capacity(k_ds);
     let mut sigmas: Vec<Vec<f64>> = Vec::with_capacity(k_ds);
