@@ -26,7 +26,7 @@ flowchart TD
     subgraph LOCAL["Local & Structured Solvers"]
         LM["trust_region_lm.rs (TrustRegionLm · Nielsen damping · GLS/prior Jet2 accel · Transtrum-Sethna Broyden · NL2SOL · callbacks)"]
         TRF["trf.rs (Trf · physical theta · Coleman-Li scaling · all MAP priors · active-bound covar projection)"]
-        PF["poisson_fisher.rs (PoissonFisher · Cash & WStat damped Fisher scoring + MAP priors)"]
+        PF["poisson_fisher.rs (PoissonFisher · Cash & WStat damped Fisher scoring + MAP priors · physical-unit Moré scaling · fraction-to-boundary latent step clipping)"]
         LASSO["nnls_lasso.rs (NnlsLasso · backtracking FISTA + adaptive restart + active-set Gauss-Newton · exact L1/NNLS zeros)"]
         LBFGS["lbfgs.rs (Lbfgs in latent phi · LbfgsB active-set in physical theta + active-bound covar projection)"]
         NM["nelder_mead.rs (NelderMead · derivative-free Gao-Han simplex)"]

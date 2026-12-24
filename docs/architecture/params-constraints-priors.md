@@ -9,7 +9,7 @@ flowchart TD
         PARAM["Parameter (initial value · bounds · vary · role)"]
         TIE["Tie (alias · linear · NonlinearTie via ScalarTieKernel · named & slice tie_expr!)"]
         PSET["Parameters (registry of free · fixed · tied params)"]
-        MAP["ParamMapping (topological CompiledTie order · BoundTransform · latent phi ↔ physical theta · Jacobian M · log_jacobian_det_and_grad)"]
+        MAP["ParamMapping (topological CompiledTie order · BoundTransform · latent phi ↔ physical theta · Jacobian M · log_jacobian_det_and_grad · latent_jacobian_diag · clip_step_to_boundary)"]
     end
 
     subgraph PRIORS["Priors & Regularization (prior.rs)"]
