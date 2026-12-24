@@ -594,3 +594,52 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
         Ok(report)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::expr::Model;
+    use crate::models::{Gaussian, Linear};
+    use crate::params::{Parameter, Parameters};
+
+    use super::VarPro;
+
+    /// Regression: huge coordinates near `1e188` overflow the linear basis matrix or reduced
+    /// nonlinear Gram matrix; VarPro must reject non-finite systems instead of panicking in SVD.
+    #[test]
+    fn overflowing_systems_return_error_instead_of_panicking() {
+        let x = [0.0, 1.0, 2.0, -6.0e187, 5.0e187, 3.0];
+        let y = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let model = Model::leaf(Gaussian::new("g_")) + Model::leaf(Linear::new("l_"));
+
+        for bounded_linear in [false, true] {
+            let mut params = Parameters::new();
+            params
+                .insert(Parameter::new("g_amplitude", 2.0))
+                .expect("distinct");
+            params
+                .insert(Parameter::new("g_center", 1.0))
+                .expect("distinct");
+            params
+                .insert(Parameter::new("g_sigma", 1.0))
+                .expect("distinct");
+            let mut slope = Parameter::new("l_slope", 0.0);
+            if bounded_linear {
+                slope.bounds(0.0, 10.0).expect("valid bounds");
+            }
+            params.insert(slope).expect("distinct");
+            params
+                .insert(Parameter::new("l_intercept", 1.0))
+                .expect("distinct");
+
+            let solver = VarPro {
+                max_iter: 5,
+                ..VarPro::default()
+            };
+            let res = model.fit(&params, &x, &y).solver(solver).run();
+            if let Ok(rep) = res {
+                assert!(rep.objective_cost().is_finite());
+                assert!(rep.params.iter().all(|(_, p)| p.value.is_finite()));
+            }
+        }
+    }
+}

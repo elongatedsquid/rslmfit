@@ -996,6 +996,11 @@ mod tests {
             .solver(solver)
             .run()
             .expect("fit");
+        assert!(
+            rep.termination.is_converged(),
+            "expected converged termination, got {:?}",
+            rep.termination
+        );
 
         for (pfx, _, center, sigma) in basis {
             let a = rep
@@ -1017,16 +1022,14 @@ mod tests {
                 g_data = (-0.5 * z * z).exp().mul_add(f - yi, g_data);
             }
             let g = l2.mul_add(a, g_data + l1);
-            if rep.termination.is_converged() {
-                if a > 0.0 {
-                    assert!(
-                        g.abs() <= 1e-6,
-                        "{pfx}: a={a} g={g} ({:?})",
-                        rep.termination
-                    );
-                } else {
-                    assert!(g >= -1e-6, "{pfx}: a={a} g={g} ({:?})", rep.termination);
-                }
+            if a > 0.0 {
+                assert!(
+                    g.abs() <= 1e-6,
+                    "{pfx}: a={a} g={g} ({:?})",
+                    rep.termination
+                );
+            } else {
+                assert!(g >= -1e-6, "{pfx}: a={a} g={g} ({:?})", rep.termination);
             }
         }
         assert_ne!(rep.termination, TerminationReason::UserStopped);
