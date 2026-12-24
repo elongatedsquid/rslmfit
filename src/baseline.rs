@@ -74,7 +74,7 @@ pub fn snip(
             for p in (1..=m_eff).rev() {
                 next[..p].copy_from_slice(&cur[..p]);
                 for i in p..(n - p) {
-                    let avg = 0.5 * (cur[i - p] + cur[i + p]);
+                    let avg = 0.5f64.mul_add(cur[i - p], 0.5 * cur[i + p]);
                     next[i] = cur[i].min(avg);
                 }
                 next[(n - p)..].copy_from_slice(&cur[(n - p)..]);
@@ -84,7 +84,7 @@ pub fn snip(
             for p in 1..=m_eff {
                 next[..p].copy_from_slice(&cur[..p]);
                 for i in p..(n - p) {
-                    let avg = 0.5 * (cur[i - p] + cur[i + p]);
+                    let avg = 0.5f64.mul_add(cur[i - p], 0.5 * cur[i + p]);
                     next[i] = cur[i].min(avg);
                 }
                 next[(n - p)..].copy_from_slice(&cur[(n - p)..]);
@@ -99,6 +99,10 @@ pub fn snip(
             let u = (s - 1.0).mul_add(s + 1.0, 0.0).max(0.0);
             *v = u + offset;
         }
+    }
+
+    if cur.iter().any(|v| !v.is_finite()) {
+        return Err(FitError::NonFiniteEvaluation);
     }
 
     Ok(cur)
@@ -249,6 +253,9 @@ pub fn arpls(y: &[f64], lambda: f64, max_iter: usize, tol: f64) -> Result<Vec<f6
             &mut l2,
             &mut z,
         );
+        if z.iter().any(|v| !v.is_finite()) {
+            return Err(FitError::NonFiniteEvaluation);
+        }
 
         let mut count_neg = 0_usize;
         let mut sum_neg = 0.0_f64;
@@ -272,11 +279,14 @@ pub fn arpls(y: &[f64], lambda: f64, max_iter: usize, tol: f64) -> Result<Vec<f6
             }
         }
         let std_neg = (var_acc / ((count_neg - 1) as f64)).sqrt();
-        if std_neg <= 1e-15 {
+        if !std_neg.is_finite() || std_neg <= 1e-15 {
             break;
         }
 
         let cutoff = 2.0f64.mul_add(std_neg, -mean_neg);
+        if !cutoff.is_finite() {
+            break;
+        }
         let mut diff_sq = 0.0_f64;
         let mut w_sq = 0.0_f64;
         for i in 0..n {
@@ -302,9 +312,37 @@ pub fn arpls(y: &[f64], lambda: f64, max_iter: usize, tol: f64) -> Result<Vec<f6
                 &mut l2,
                 &mut z,
             );
+            if z.iter().any(|v| !v.is_finite()) {
+                return Err(FitError::NonFiniteEvaluation);
+            }
             break;
         }
     }
 
     Ok(z)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arpls_and_snip_reject_overflowing_intermediate_evaluations() {
+        let y_extreme = [-1e308, 0.0, 1e308, 1e308, 1e308];
+        assert!(matches!(
+            arpls(&[1.0, 2.0, 3.0, 2.0, 1.0], f64::MAX, 5, 1e-6),
+            Err(FitError::NonFiniteEvaluation)
+        ));
+        assert!(matches!(
+            arpls(&y_extreme, 1e4, 5, 1e-6),
+            Err(FitError::NonFiniteEvaluation)
+        ));
+        assert!(matches!(
+            snip(&y_extreme, 2, true, true),
+            Err(FitError::NonFiniteEvaluation)
+        ));
+        // Non-LLS SNIP on extreme identical values should not overflow the midpoint average.
+        let b_max = snip(&[f64::MAX; 5], 2, true, false).expect("non-LLS snip avoids sum overflow");
+        assert!(b_max.iter().all(|v| v.is_finite()));
+    }
 }
