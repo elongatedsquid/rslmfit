@@ -1,6 +1,6 @@
 [package]
 name = "rslmfit"
-version = "0.4.0"
+version = "0.4.5"
 edition = "2024"
 description = "Composable nonlinear model fitting and optimization library with a zero-allocation tape evaluator in pure Rust"
 license = "GPL-3.0-only"
@@ -9,7 +9,7 @@ repository = "https://github.com/elongatedsquid/rslmfit"
 documentation = "https://docs.rs/rslmfit"
 keywords = ["curve-fitting", "optimization", "levenberg-marquardt", "spectroscopy", "autodiff"]
 categories = ["mathematics", "science", "algorithms"]
-exclude = ["crates/", "fuzz/", "docs/"]
+exclude = ["crates/", "fuzz/", "docs/", ".licenses/"]
 
 [workspace]
 members = [".", "crates/rslmfit-fuzz-harnesses"]
