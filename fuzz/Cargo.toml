@@ -90,3 +90,10 @@ path = "fuzz_targets/gaussian_process.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "global_multioutput_odr_batch_and_inference"
+path = "fuzz_targets/global_multioutput_odr_batch_and_inference.rs"
+test = false
+doc = false
+bench = false

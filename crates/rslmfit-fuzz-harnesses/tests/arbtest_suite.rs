@@ -9,7 +9,8 @@ use rslmfit::{FitError, Model};
 #[cfg(feature = "serde")]
 use rslmfit::{ParamMapping, Parameter, Parameters};
 use rslmfit_fuzz_harnesses::{
-    arbtest_budget, fuzz_dag_tape_and_operators, fuzz_deconv2d_and_baseline, fuzz_gaussian_process,
+    ALL_TARGETS, arbtest_budget, fuzz_dag_tape_and_operators, fuzz_deconv2d_and_baseline,
+    fuzz_gaussian_process, fuzz_global_multioutput_odr_batch_and_inference,
     fuzz_models_and_components, fuzz_objectives_and_common, fuzz_ode_and_pde,
     fuzz_params_ties_priors_constraints, fuzz_serde_wire, fuzz_solvers_and_smoothing,
     fuzz_special_and_autodiff,
@@ -747,6 +748,27 @@ fn arbtest_t10_deconv2d_and_baseline() {
 #[test]
 fn arbtest_t11_gaussian_process() {
     arbtest::arbtest(fuzz_gaussian_process).budget(arbtest_budget());
+}
+
+#[test]
+fn arbtest_t12_global_inference() {
+    arbtest::arbtest(fuzz_global_multioutput_odr_batch_and_inference).budget(arbtest_budget());
+}
+
+#[test]
+fn test_all_targets_handle_empty_and_short_byte_slices() {
+    assert_eq!(ALL_TARGETS.len(), 11);
+    for &(name, target_fn) in ALL_TARGETS {
+        for slice in [&[][..], &[0_u8][..], &[1_u8, 2][..], &[0xFF_u8; 8][..]] {
+            let mut u = Unstructured::new(slice);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| target_fn(&mut u)));
+            assert!(
+                res.is_ok(),
+                "target `{name}` panicked on short slice len={}",
+                slice.len()
+            );
+        }
+    }
 }
 
 // Note: promoted raw `CRASH_INPUT` byte arrays below depend on fuzz generator draw order and

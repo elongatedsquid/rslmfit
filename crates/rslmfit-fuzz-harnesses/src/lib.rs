@@ -6,6 +6,8 @@ use {serde as _, serde_json as _};
 
 use std::time::Duration;
 
+use arbitrary::Unstructured;
+
 pub mod model_gen;
 pub mod rng;
 pub mod targets;
@@ -21,6 +23,32 @@ pub use targets::t08_solvers_smoothing::fuzz_solvers_and_smoothing;
 pub use targets::t09_ode_pde::fuzz_ode_and_pde;
 pub use targets::t10_deconv2d_baseline::fuzz_deconv2d_and_baseline;
 pub use targets::t11_gaussian_process::fuzz_gaussian_process;
+pub use targets::t12_global_inference::fuzz_global_multioutput_odr_batch_and_inference;
+
+/// All 11 standard `Unstructured`-based fuzz targets (Targets 01–05 and 07–12).
+///
+/// Target 06 (`fuzz_tape_zero_alloc`) takes an extra allocation-counter closure and is
+/// exercised in its dedicated `CountingAlloc` integration binary (`zero_alloc_fuzz.rs`).
+#[allow(clippy::type_complexity)]
+pub const ALL_TARGETS: &[(&str, fn(&mut Unstructured<'_>) -> arbitrary::Result<()>)] = &[
+    ("t01_special_and_autodiff", fuzz_special_and_autodiff),
+    ("t02_serde_wire", fuzz_serde_wire),
+    (
+        "t03_params_ties_priors_constraints",
+        fuzz_params_ties_priors_constraints,
+    ),
+    ("t04_models_and_components", fuzz_models_and_components),
+    ("t05_dag_tape_and_operators", fuzz_dag_tape_and_operators),
+    ("t07_objectives_and_common", fuzz_objectives_and_common),
+    ("t08_solvers_and_smoothing", fuzz_solvers_and_smoothing),
+    ("t09_ode_and_pde", fuzz_ode_and_pde),
+    ("t10_deconv2d_and_baseline", fuzz_deconv2d_and_baseline),
+    ("t11_gaussian_process", fuzz_gaussian_process),
+    (
+        "t12_global_multioutput_odr_batch_and_inference",
+        fuzz_global_multioutput_odr_batch_and_inference,
+    ),
+];
 
 /// Return the per-target `arbtest` execution budget from `ARBTEST_BUDGET_MS`
 /// (defaulting to `200 ms` when unset or invalid).

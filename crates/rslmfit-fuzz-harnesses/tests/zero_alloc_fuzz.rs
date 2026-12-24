@@ -58,7 +58,14 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 
 #[test]
 fn test_target06_empty_and_short_slices() {
-    for slice in [&[][..], &[0_u8][..], &[0xFF_u8; 2][..], &[0xFF_u8; 3][..]] {
+    for slice in [
+        &[][..],
+        &[0_u8][..],
+        &[1_u8, 2][..],
+        &[0xFF_u8; 2][..],
+        &[0xFF_u8; 3][..],
+        &[0xFF_u8; 8][..],
+    ] {
         let mut u = Unstructured::new(slice);
         let _ = fuzz_tape_zero_alloc(&mut u, &thread_alloc_count);
     }

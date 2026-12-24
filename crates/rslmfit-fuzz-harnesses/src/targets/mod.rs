@@ -11,3 +11,4 @@ pub mod t08_solvers_smoothing;
 pub mod t09_ode_pde;
 pub mod t10_deconv2d_baseline;
 pub mod t11_gaussian_process;
+pub mod t12_global_inference;
