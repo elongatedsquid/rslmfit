@@ -772,6 +772,60 @@ impl BoundTransform {
         }
     }
 
+    /// Largest fraction `alpha in (0, 1]` of the latent step `dphi` that keeps at least `eta` of
+    /// the current physical distance to every finite bound (fraction-to-the-boundary rule).
+    ///
+    /// The softplus / logistic bijections flatten exponentially next to a bound: a full
+    /// Gauss–Newton step that overshoots a bound in physical units lands `phi` far into the
+    /// saturated tail where `d theta / d phi` underflows to 0, an absorbing state from which no
+    /// gradient-based solver can return. Truncating the step avoids entering that tail in one
+    /// jump while still letting genuine boundary optima be approached geometrically.
+    pub(crate) fn boundary_step_fraction(self, phi: f64, dphi: f64, eta: f64) -> f64 {
+        let softplus = |z: f64| {
+            if z > 37.0 {
+                z
+            } else if z < -37.0 {
+                z.exp()
+            } else {
+                z.exp().ln_1p()
+            }
+        };
+        let softplus_inv = |v: f64| {
+            if v > 37.0 {
+                v
+            } else if v < 1e-8 {
+                v.ln()
+            } else {
+                v.exp_m1().ln()
+            }
+        };
+        // Distance-to-bound `dist(z)` shrinks as `z` decreases; `inv` maps a distance back to `z`.
+        let towards_lower =
+            |z: f64, dz: f64, dist: &dyn Fn(f64) -> f64, inv: &dyn Fn(f64) -> f64| {
+                if dz >= 0.0 {
+                    return 1.0;
+                }
+                let d0 = dist(z);
+                if d0.is_nan() || d0 <= 0.0 || dist(z + dz) >= eta * d0 {
+                    return 1.0;
+                }
+                let alpha = (inv(eta * d0) - z) / dz;
+                if alpha.is_finite() {
+                    alpha.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            };
+        let logit = |t: f64| t.ln() - (-t).ln_1p();
+        match self {
+            Self::Unconstrained => 1.0,
+            Self::Lower(_) => towards_lower(phi, dphi, &softplus, &softplus_inv),
+            Self::Upper(_) => towards_lower(-phi, -dphi, &softplus, &softplus_inv),
+            Self::Box { .. } => towards_lower(phi, dphi, &sigmoid, &logit)
+                .min(towards_lower(-phi, -dphi, &sigmoid, &logit)),
+        }
+    }
+
     /// True if `phi` is effectively pinned against a finite bound edge.
     pub(crate) fn is_at_boundary(self, phi: f64) -> bool {
         match self {
@@ -1211,6 +1265,35 @@ impl ParamMapping {
                 }
             }
         }
+    }
+
+    /// Write `|d theta / d phi|` of every free parameter's bound transform at `phi` into `out`
+    /// (`len == n_free`; `1` for unconstrained parameters).
+    pub(crate) fn latent_jacobian_diag(&self, phi: &[f64], out: &mut [f64]) {
+        for (free_idx, &param_idx) in self.free_to_param.iter().enumerate() {
+            out[free_idx] = match self.roles[param_idx] {
+                ParamRole::Free { transform, .. } => transform.decode_jet2(phi[free_idx]).1.abs(),
+                _ => 1.0,
+            };
+        }
+    }
+
+    /// Clip each free bounded parameter's latent step `dphi[j]` so it keeps at least `eta` of its
+    /// current distance to each finite bound (see [`BoundTransform::boundary_step_fraction`]).
+    /// Clipping is per coordinate, so one parameter converging onto its bound does not throttle
+    /// the others. Returns `true` if any component was clipped.
+    pub(crate) fn clip_step_to_boundary(&self, phi: &[f64], dphi: &mut [f64], eta: f64) -> bool {
+        let mut clipped = false;
+        for (free_idx, &param_idx) in self.free_to_param.iter().enumerate() {
+            if let ParamRole::Free { transform, .. } = self.roles[param_idx] {
+                let alpha = transform.boundary_step_fraction(phi[free_idx], dphi[free_idx], eta);
+                if alpha < 1.0 {
+                    dphi[free_idx] *= alpha;
+                    clipped = true;
+                }
+            }
+        }
+        clipped
     }
 
     /// Names of free parameters currently pinned against a finite bound edge.
