@@ -241,7 +241,6 @@ pub fn eval_scalar_cost_gls(
             Ok(0.5 * (nu + 1.0) * sum)
         }
         Objective::NegativeBinomial { alpha } => {
-            let inv_a = 1.0 / alpha;
             let mut sum = 0.0_f64;
             for i in 0..y.len() {
                 if let Some(sw) = sqrt_weights
@@ -260,11 +259,27 @@ pub fn eval_scalar_cost_gls(
                     return Err(FitError::NonFiniteEvaluation);
                 }
                 let t1 = if yi > 0.0 { yi * (yi / f).ln() } else { 0.0 };
-                // ln((1 + a y) / (1 + a f)) = ln_1p(a (y - f) / (1 + a f)): avoids the catastrophic
-                // cancellation of both ratios rounding to 1 when `alpha` is tiny (Poisson limit).
-                let t2 = (yi + inv_a) * (alpha * (yi - f) / alpha.mul_add(f, 1.0)).ln_1p();
+                // ln((1 + a y) / (1 + a f)) = ln_1p(a (y - f) / (1 + a f)): avoids catastrophic
+                // cancellation when `alpha` is tiny, and for |z| < 1e-8 evaluates (1/a) ln_1p(z)
+                // as ((y - f) / (1 + a f)) * (1 - z/2) so subnormal `alpha` never overflows 1/a.
+                let denom = alpha.mul_add(f, 1.0);
+                let delta = (yi - f) / denom;
+                let z = alpha * delta;
+                if !z.is_finite() {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                let t2 = if z.abs() < 1e-8 {
+                    let inv_a_ln1p = delta * (-0.5_f64).mul_add(z, 1.0);
+                    yi.mul_add(z.ln_1p(), inv_a_ln1p)
+                } else {
+                    (yi + 1.0 / alpha) * z.ln_1p()
+                };
+                let d = t1 - t2;
+                if !d.is_finite() {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
                 // Each unit deviance is mathematically >= 0; clamp residual rounding noise.
-                sum += (t1 - t2).max(0.0);
+                sum += d.max(0.0);
             }
             Ok(sum)
         }
@@ -2157,6 +2172,7 @@ mod tests {
         let cash = super::eval_scalar_cost(&vals, &y, None, Loss::Linear, &Objective::PoissonCash)
             .expect("cash");
         for alpha in [
+            1e-310,
             2.252_526_342_575_774e-23,
             1e-300,
             1e-16,
@@ -2181,6 +2197,20 @@ mod tests {
                 );
             }
         }
+        // `Objective::validate` rejects subnormal/tiny `alpha` whose reciprocal overflows.
+        assert!(Objective::NegativeBinomial { alpha: 1e-310 }.validate(vals.len()).is_err());
+        // Overflowing unit deviance (huge y, tiny f) must return Err rather than clamping NaN/-inf to 0.
+        let overflow = super::eval_scalar_cost(
+            &[1e-300],
+            &[1e308],
+            None,
+            Loss::Linear,
+            &Objective::NegativeBinomial { alpha: 0.5 },
+        );
+        assert!(
+            overflow.is_err(),
+            "expected Err for overflowing NB deviance, got {overflow:?}"
+        );
     }
 
     #[test]

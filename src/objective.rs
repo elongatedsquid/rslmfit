@@ -88,9 +88,9 @@ impl Objective {
                 Ok(())
             }
             Self::NegativeBinomial { alpha } => {
-                if !alpha.is_finite() || *alpha <= 0.0 {
+                if !alpha.is_finite() || *alpha <= 0.0 || !(1.0 / *alpha).is_finite() {
                     return Err(FitError::InvalidConfig(
-                        "Objective::NegativeBinomial requires finite alpha > 0",
+                        "Objective::NegativeBinomial requires finite alpha > 0 with finite 1/alpha",
                     ));
                 }
                 Ok(())
