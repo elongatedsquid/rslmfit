@@ -487,9 +487,29 @@ fn build_tree<X: Copy + Send + Sync + 'static>(
     }
 
     let second = if dir < 0.0 {
-        build_tree(post, &first.minus, dir, depth - 1, eps, h0, rng, scratch, work)
+        build_tree(
+            post,
+            &first.minus,
+            dir,
+            depth - 1,
+            eps,
+            h0,
+            rng,
+            scratch,
+            work,
+        )
     } else {
-        build_tree(post, &first.plus, dir, depth - 1, eps, h0, rng, scratch, work)
+        build_tree(
+            post,
+            &first.plus,
+            dir,
+            depth - 1,
+            eps,
+            h0,
+            rng,
+            scratch,
+            work,
+        )
     };
 
     let combined_lw = log_sum_exp(first.log_weight, second.log_weight);
@@ -508,12 +528,7 @@ fn build_tree<X: Copy + Send + Sync + 'static>(
         first.plus = second.plus;
     }
 
-    let uturn = is_uturn(
-        &first.minus.u,
-        &first.minus.r,
-        &first.plus.u,
-        &first.plus.r,
-    );
+    let uturn = is_uturn(&first.minus.u, &first.minus.r, &first.plus.u, &first.plus.r);
     first.log_weight = combined_lw;
     first.divergent = first.divergent || second.divergent;
     first.stop = first.stop || second.stop || uturn;
@@ -615,14 +630,15 @@ impl NutsSampler {
     }
 
     /// Sample the Bayesian posterior of a converged [`FitReport`], automatically inheriting
-    /// `report`'s `loss` and `priors` with `Weights::Unweighted`.
+    /// `report`'s `loss` and `priors` with the supplied `weights`.
     pub fn sample_report<X: Copy + Send + Sync + 'static>(
         &self,
         report: &FitReport<X>,
         x: &[X],
         y: &[f64],
+        weights: &Weights,
     ) -> Result<McmcChain> {
-        self.sample_with_diagnostics(report, x, y, &Weights::Unweighted, report.loss, &report.priors)
+        self.sample_with_diagnostics(report, x, y, weights, report.loss, &report.priors)
             .map(|(chain, _)| chain)
     }
 
@@ -808,7 +824,8 @@ impl NutsSampler {
                 grad: grad_cur.clone(),
                 lp: lp_cur,
             };
-            let eps0 = find_reasonable_epsilon(&post, &init_state, &mut rng, &mut scratch, &mut work);
+            let eps0 =
+                find_reasonable_epsilon(&post, &init_state, &mut rng, &mut scratch, &mut work);
 
             // Hoffman & Gelman (2014) Algorithm 5 dual-averaging state
             let mu_da = (10.0 * eps0).ln();
@@ -1014,8 +1031,7 @@ impl NutsSampler {
             let mut col: Vec<f64> = samples.iter().map(|s| s[j]).collect();
             let mean = col.iter().sum::<f64>() / (col.len().max(1) as f64);
             let var = if col.len() > 1 {
-                col.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>()
-                    / ((col.len() - 1) as f64)
+                col.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / ((col.len() - 1) as f64)
             } else {
                 0.0
             };
@@ -1120,7 +1136,8 @@ fn build_metric_cholesky<X: Copy + Send + Sync + 'static>(
                     }
                 }),
             );
-            sym = &eig.eigenvectors * DMatrix::from_diagonal(&reg_ev) * eig.eigenvectors.transpose();
+            sym =
+                &eig.eigenvectors * DMatrix::from_diagonal(&reg_ev) * eig.eigenvectors.transpose();
             sym = (&sym + sym.transpose()) * 0.5;
             if let Some(chol) = sym.cholesky() {
                 return chol.l();
@@ -1184,7 +1201,7 @@ mod tests {
             .with_n_warmup(1)
             .with_n_draws(2);
         assert!(matches!(
-            NutsSampler::new(cfg).sample_report(&rep, &x, &y),
+            NutsSampler::new(cfg).sample_report(&rep, &x, &y, &Weights::Unweighted),
             Err(FitError::NonFiniteEvaluation)
         ));
     }

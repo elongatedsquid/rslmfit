@@ -385,7 +385,7 @@ fn cancellation_callbacks_stop_bootstrap_mcmc_and_nuts_cleanly() {
                 CallbackAction::Continue
             }
         })
-        .sample_report(&rep, &x, &y)
+        .sample_report(&rep, &x, &y, &Weights::Unweighted)
         .unwrap();
     assert!(nuts_chain.stopped_early);
     assert!(!nuts_chain.samples.is_empty());

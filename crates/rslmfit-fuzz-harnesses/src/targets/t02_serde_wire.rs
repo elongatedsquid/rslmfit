@@ -749,7 +749,9 @@ mod imp {
                             [u.int_in_range(0..=ADVERSARIAL_TREE_DEPTHS.len() - 1)?];
                     }
                     nuts_cfg = roundtrip_config(nuts_cfg, regime);
-                    if let Ok(chain) = NutsSampler::new(nuts_cfg).sample_report(&report, &x, &y) {
+                    if let Ok(chain) =
+                        NutsSampler::new(nuts_cfg).sample_report(&report, &x, &y, &weights)
+                    {
                         assert_mcmc_chain_invariants(&chain);
                     }
                 }
