@@ -32,10 +32,45 @@ pub(crate) fn coeff_name(k: usize) -> &'static str {
         .or_insert_with(|| Box::leak(format!("c{k}").into_boxed_str()))
 }
 
-/// Solve an unweighted linear least-squares design `A * c = y` via SVD for `.guess()`.
+/// Solve an unweighted linear least-squares design `A * c = y` via scale-safe SVD for `.guess()`.
+///
+/// Returns `None` if `A` or `y` contains non-finite entries, `A` is identically zero, or the
+/// rescaled solution overflows `f64`, preventing `nalgebra` SVD panics on extreme coordinates.
 pub(crate) fn ols_svd_solve(a: DMatrix<f64>, y: &[f64]) -> Option<DVector<f64>> {
-    let rhs = DVector::from_column_slice(y);
-    a.svd(true, true).solve(&rhs, 1e-12).ok()
+    if a.nrows() != y.len()
+        || a.nrows() == 0
+        || a.ncols() == 0
+        || !a.iter().all(|v| v.is_finite())
+        || !y.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let a_scale = a.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if !a_scale.is_finite() || a_scale == 0.0 {
+        return None;
+    }
+    let y_scale = y.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if !y_scale.is_finite() {
+        return None;
+    }
+    if y_scale == 0.0 {
+        return Some(DVector::zeros(a.ncols()));
+    }
+    let a_scaled = a / a_scale;
+    let rhs_scaled = DVector::from_iterator(y.len(), y.iter().map(|&v| v / y_scale));
+    if !a_scaled.iter().all(|v| v.is_finite()) || !rhs_scaled.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut sol = a_scaled.svd(true, true).solve(&rhs_scaled, 1e-12).ok()?;
+    let ratio = y_scale / a_scale;
+    if !ratio.is_finite() {
+        return None;
+    }
+    sol *= ratio;
+    if !sol.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(sol)
 }
 
 // ===========================================================================
@@ -689,3 +724,27 @@ impl Component<f64> for Chebyshev {
 }
 
 impl_model_ops!(Chebyshev);
+
+#[cfg(test)]
+mod tests {
+    use crate::expr::Model;
+
+    use super::Polynomial;
+
+    #[test]
+    fn polynomial_guess_handles_overflowing_and_near_max_vandermonde_without_panicking() {
+        let y = [1.0_f64, 2.0, 3.0, 4.0];
+        for x in [
+            [1e155_f64, 2e155, 3e155, 4e155],
+            [1e150_f64, 2e150, 3e150, 4e150],
+        ] {
+            let x0 = f64::midpoint(x[0], x[3]);
+            let model = Model::leaf(Polynomial::new("p_", 2).with_pivot(x0));
+            let mut params = model.make_params().expect("make_params");
+            model.guess(&x, &y, &mut params);
+            for (_, p) in params.iter() {
+                assert!(p.value.is_finite(), "non-finite guessed param: {:?}", p.value);
+            }
+        }
+    }
+}
