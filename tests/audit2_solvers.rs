@@ -5,8 +5,8 @@ use rslmfit::bootstrap::{BootstrapConfig, BootstrapMethod};
 use rslmfit::mcmc::{EnsembleSampler, McmcConfig};
 use rslmfit::models::{BSpline, Constant, Exponential, Gaussian, Linear, Lorentzian};
 use rslmfit::{
-    DifferentialEvolution, FitBuilder, FitError, Lbfgs, LbfgsB, Loss, Model, NelderMead, Objective,
-    Prior, Trf, TrustRegionLm, VarPro, Weights,
+    CovarianceMode, DifferentialEvolution, FitBuilder, FitError, Lbfgs, LbfgsB, Loss, Model,
+    NelderMead, Objective, Prior, Trf, TrustRegionLm, VarPro, Weights,
 };
 
 /// B5 (T12): Trf and LbfgsB active-bound covariance zeroing and bound preservation
@@ -30,6 +30,7 @@ fn b5_trf_and_lbfgsb_active_bound_covariance_and_downstream_bounds() {
             "Trf",
             FitBuilder::new(model.clone(), &params, &x, &y)
                 .solver(Trf::default())
+                .covariance_mode(CovarianceMode::Conditional)
                 .run()
                 .unwrap(),
         ),
@@ -37,6 +38,7 @@ fn b5_trf_and_lbfgsb_active_bound_covariance_and_downstream_bounds() {
             "LbfgsB",
             FitBuilder::new(model, &params, &x, &y)
                 .solver(LbfgsB::default())
+                .covariance_mode(CovarianceMode::Conditional)
                 .run()
                 .unwrap(),
         ),
@@ -109,7 +111,9 @@ fn b5_trf_and_lbfgsb_active_bound_covariance_and_downstream_bounds() {
 /// GLS `Weights::Covariance`, quadratic `Prior`s, and linear param starting at bound.
 #[test]
 fn w1_f5_varpro_subtree_gls_priors_and_bound_start() {
-    let x: Vec<f64> = (0..80).map(|i| 0.1_f64.mul_add(f64::from(i), -4.0)).collect();
+    let x: Vec<f64> = (0..80)
+        .map(|i| 0.1_f64.mul_add(f64::from(i), -4.0))
+        .collect();
 
     // 1. Subtree separability: (exp * lorentzian) + constant (identifiable!)
     let env = Exponential::new("e_");
@@ -136,7 +140,10 @@ fn w1_f5_varpro_subtree_gls_priors_and_bound_start() {
     p0.set(env.decay(), 0.1).unwrap();
 
     let compiled = model.compile(&p0).unwrap();
-    let peak_amp_idx = compiled.mapping().index_of(peak.amplitude().as_str()).unwrap();
+    let peak_amp_idx = compiled
+        .mapping()
+        .index_of(peak.amplitude().as_str())
+        .unwrap();
     let bkg_c_idx = compiled.mapping().index_of(bkg.c0().as_str()).unwrap();
     assert!(
         compiled.is_linear_param(peak_amp_idx),
@@ -211,7 +218,11 @@ fn w1_f5_varpro_subtree_gls_priors_and_bound_start() {
         p2_init.set(cid, 50.0).unwrap();
     }
     p2_init.set(peak2.amplitude(), 0.01).unwrap();
-    p2_init.get_mut(peak2.amplitude()).unwrap().min(0.0).unwrap();
+    p2_init
+        .get_mut(peak2.amplitude())
+        .unwrap()
+        .min(0.0)
+        .unwrap();
     p2_init.set(peak2.center(), 0.0).unwrap();
     p2_init.set(peak2.sigma(), 1.0).unwrap();
 
@@ -350,4 +361,84 @@ fn m9_diff_evol_validates_hyperparameters() {
         .run()
         .unwrap_err();
     assert!(matches!(err, FitError::InvalidConfig(_)));
+}
+
+#[test]
+fn covariance_mode_unconstrained_vs_conditional_at_and_away_from_bounds() {
+    let x: Vec<f64> = (0..30).map(|i| f64::from(i) * 0.2).collect();
+    // True slope is -0.5, bounded >= 0.0 -> pins at 0.0.
+    let y: Vec<f64> = x.iter().map(|&xi| (-0.5_f64).mul_add(xi, 2.0)).collect();
+
+    let line = Linear::new("l_");
+    let model = Model::leaf(line.clone());
+    let mut params = model.make_params().unwrap();
+    params.set(line.slope(), 0.5).unwrap().min(0.0).unwrap();
+    params.set(line.intercept(), 1.0).unwrap();
+
+    let rep_unc = FitBuilder::new(model.clone(), &params, &x, &y)
+        .solver(Trf::default())
+        .run()
+        .unwrap();
+    let rep_cond = FitBuilder::new(model.clone(), &params, &x, &y)
+        .solver(Trf::default())
+        .covariance_mode(CovarianceMode::Conditional)
+        .run()
+        .unwrap();
+
+    assert_eq!(rep_unc.covariance_mode(), CovarianceMode::Unconstrained);
+    assert_eq!(rep_cond.covariance_mode(), CovarianceMode::Conditional);
+    assert!(
+        rep_unc
+            .at_boundary
+            .iter()
+            .any(|n| n == line.slope().as_str())
+    );
+    assert_eq!(rep_unc.params.get(line.slope()).unwrap().min, 0.0);
+    assert!(rep_unc.stderr(line.slope()).unwrap() > 1e-3);
+    assert!(rep_cond.stderr(line.slope()).unwrap() <= 1e-12);
+    assert!(
+        rep_unc.stderr(line.intercept()).unwrap() > rep_cond.stderr(line.intercept()).unwrap(),
+        "unconstrained mode should widen correlated intercept stderr"
+    );
+
+    // Downstream MCMC on an unconstrained-covariance report still respects original bounds.
+    let chain = EnsembleSampler::new(
+        McmcConfig::default()
+            .with_n_walkers(12)
+            .with_burn_in(20)
+            .with_n_steps(40)
+            .with_seed(42),
+    )
+    .sample(&rep_unc, &x, &y, &Weights::Unweighted, Loss::Linear, &[])
+    .unwrap();
+    let slope_idx = chain
+        .param_names
+        .iter()
+        .position(|n| n == line.slope().as_str())
+        .unwrap();
+    assert!(chain.samples.iter().all(|row| row[slope_idx] >= 0.0));
+
+    // Away from bounds, Unconstrained and Conditional agree.
+    let y_pos: Vec<f64> = x
+        .iter()
+        .enumerate()
+        .map(|(i, &xi)| 0.8_f64.mul_add(xi, 1.5) + if i % 2 == 0 { 0.05 } else { -0.05 })
+        .collect();
+    let rep_int_unc = FitBuilder::new(model.clone(), &params, &x, &y_pos)
+        .solver(TrustRegionLm::default())
+        .run()
+        .unwrap();
+    let rep_int_cond = FitBuilder::new(model, &params, &x, &y_pos)
+        .solver(TrustRegionLm::default())
+        .covariance_mode(CovarianceMode::Conditional)
+        .run()
+        .unwrap();
+    for id in [line.slope(), line.intercept()] {
+        let a = rep_int_unc.stderr(&id).unwrap();
+        let b = rep_int_cond.stderr(&id).unwrap();
+        assert!(
+            (a - b).abs() <= 1e-10 * a.max(1.0),
+            "interior mismatch: {a} vs {b}"
+        );
+    }
 }

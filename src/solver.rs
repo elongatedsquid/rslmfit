@@ -89,6 +89,26 @@ impl<X: Copy + Send + Sync + 'static + fmt::Debug> fmt::Debug for FitProblem<'_,
     }
 }
 
+/// How parameter uncertainties treat box bounds (`min`/`max`) on free parameters.
+///
+/// Both modes give identical results when no free parameter has a finite bound, and
+/// differ only for parameters that end at (or very close to) a bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CovarianceMode {
+    /// Invert the information matrix in physical parameter units, ignoring bounds
+    /// (what `scipy.optimize.curve_fit` and lmfit report). A parameter pinned at a bound
+    /// keeps a non-zero standard error, and parameters correlated with it are widened
+    /// accordingly. The report's tape is replaced by a bound-free tape at the solution,
+    /// so prediction bands use the same covariance.
+    #[default]
+    Unconstrained,
+    /// Invert the information matrix in the solver's latent (bound-transformed)
+    /// coordinates. At a bound the transform derivative vanishes, so the pinned parameter
+    /// reports `0` and every other uncertainty is conditional on it being fixed there.
+    Conditional,
+}
+
 /// Pluggable optimization backend operating on a [`CompiledModel<X>`] and
 /// reusable [`EvalScratch`].
 pub trait Solver<X: Copy + Send + Sync + 'static>: std::fmt::Debug + Send + Sync {
@@ -100,6 +120,38 @@ pub trait Solver<X: Copy + Send + Sync + 'static>: std::fmt::Debug + Send + Sync
         problem: &FitProblem<'_, X>,
         scratch: &mut EvalScratch,
     ) -> Result<FitReport<X>>;
+
+    /// Whether [`CovarianceMode::Unconstrained`] may recompute this solver's covariance
+    /// from a bound-free tape at the solution (default `true`).
+    ///
+    /// Return `false` when the solver's report carries covariance structure that a plain
+    /// recompute would discard (e.g. projection onto equality-constraint nullspaces), or
+    /// when a dense $m \times p$ Jacobian must be avoided. Such reports keep
+    /// [`CovarianceMode::Conditional`], visible via [`FitReport::covariance_mode`].
+    fn supports_unconstrained_covariance(&self) -> bool {
+        true
+    }
+}
+
+/// Apply `mode` to a freshly solved `report`: under [`CovarianceMode::Unconstrained`]
+/// (and when `solver` supports it) recompute the covariance on a bound-free tape.
+///
+/// A failed recompute (e.g. a non-finite Jacobian exactly at a bound) keeps the
+/// conditional covariance; the outcome is recorded in [`FitReport::covariance_mode`].
+pub(crate) fn apply_covariance_mode<X: Copy + Send + Sync + 'static, S: Solver<X> + ?Sized>(
+    solver: &S,
+    mut report: FitReport<X>,
+    problem: &FitProblem<'_, X>,
+    mode: CovarianceMode,
+) -> FitReport<X> {
+    if mode == CovarianceMode::Unconstrained && solver.supports_unconstrained_covariance() {
+        match crate::solvers::common::unconstrained_covariance_report(&report, problem) {
+            Ok(Some(raw)) => report = raw,
+            Ok(None) => report.covariance_mode = CovarianceMode::Unconstrained,
+            Err(_) => {}
+        }
+    }
+    report
 }
 
 /// Fluent builder returned by [`Model::fit`].
@@ -116,6 +168,7 @@ pub struct FitBuilder<'a, X: Copy + Send + Sync + 'static = f64> {
     pub(crate) solver: Option<Box<dyn Solver<X>>>,
     pub(crate) callback: Option<IterationCallback>,
     pub(crate) record_history: bool,
+    pub(crate) covariance_mode: CovarianceMode,
 }
 
 impl<X: Copy + Send + Sync + 'static + fmt::Debug> fmt::Debug for FitBuilder<'_, X> {
@@ -133,6 +186,7 @@ impl<X: Copy + Send + Sync + 'static + fmt::Debug> fmt::Debug for FitBuilder<'_,
             .field("solver", &self.solver)
             .field("has_callback", &self.callback.is_some())
             .field("record_history", &self.record_history)
+            .field("covariance_mode", &self.covariance_mode)
             .finish()
     }
 }
@@ -153,6 +207,7 @@ impl<'a, X: Copy + Send + Sync + 'static> FitBuilder<'a, X> {
             solver: None,
             callback: None,
             record_history: false,
+            covariance_mode: CovarianceMode::default(),
         }
     }
 
@@ -212,6 +267,13 @@ impl<'a, X: Copy + Send + Sync + 'static> FitBuilder<'a, X> {
     /// [`FitReport::cost_history`] regardless of which [`Solver`] is selected.
     pub const fn record_history(mut self, enabled: bool) -> Self {
         self.record_history = enabled;
+        self
+    }
+
+    /// Choose how uncertainties treat parameters at a box bound
+    /// (default: [`CovarianceMode::Unconstrained`]).
+    pub const fn covariance_mode(mut self, mode: CovarianceMode) -> Self {
+        self.covariance_mode = mode;
         self
     }
 
@@ -294,7 +356,13 @@ impl<'a, X: Copy + Send + Sync + 'static> FitBuilder<'a, X> {
             }
             _ => Box::new(TrustRegionLm::default()),
         });
-        solver.solve(&compiled, &problem, &mut scratch)
+        let report = solver.solve(&compiled, &problem, &mut scratch)?;
+        Ok(apply_covariance_mode(
+            solver.as_ref(),
+            report,
+            &problem,
+            self.covariance_mode,
+        ))
     }
 
     /// Automatically optimize all attached [`Prior::SmoothnessL2`] penalty weights $\lambda_k > 0$

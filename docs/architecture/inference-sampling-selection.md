@@ -5,7 +5,7 @@ Covers `report.rs`, `confidence.rs`, `bootstrap.rs`, `mcmc.rs`, `nuts.rs`, and `
 ```mermaid
 flowchart TD
     subgraph REPORT["Fit Report & Diagnostics (report.rs)"]
-        REP["FitReport (compiled · phi · cov_phi · params · covariance · penalized effective_dof · at_boundary · cost_history · derived · GOF)"]
+        REP["FitReport (compiled · phi · cov_phi · params · covariance · covariance_mode · penalized effective_dof · at_boundary · cost_history · derived · GOF)"]
         STATS["FitSummary · DerivedValue · penalized SandwichKind (HC0-HC3) · FTestResult · LrtResult · Bonamente KaastraGof · FitDiagnostics"]
         BANDS["prediction / confidence bands · sandwich_covariance_hc · f_test · likelihood_ratio_test · kaastra_gof & kaastra_gof_weighted"]
     end

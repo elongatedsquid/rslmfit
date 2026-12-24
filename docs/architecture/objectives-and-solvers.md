@@ -12,15 +12,15 @@ flowchart TD
 
     subgraph FRONT["Solver Contract, Builder & Auto-Smoothing (solver.rs · smoothing.rs)"]
         PROB["FitProblem (x · y · sqrt_weights · cov_cholesky · loss · objective · priors · scale_covar · callback · record_history)"]
-        BLD["FitBuilder::run() (validates · resolves whitening · picks PoissonFisher for Cash/WStat else TrustRegionLm)"]
+        BLD["FitBuilder::run() (validates · resolves whitening · picks PoissonFisher for Cash/WStat else TrustRegionLm · applies CovarianceMode)"]
         SMOOTH["smoothing.rs :: FitBuilder::fit_auto_smooth (RemlFellnerSchall · Gcv · Aicc -> AutoSmoothReport)"]
-        TRAIT["Solver trait (solve(&CompiledModel, &FitProblem, &mut EvalScratch) -> FitReport)"]
+        TRAIT["Solver trait (solve(&CompiledModel, &FitProblem, &mut EvalScratch) -> FitReport · supports_unconstrained_covariance)"]
     end
 
     subgraph COMMON["Shared Assembly & Diagnostics (solvers/common.rs)"]
         COST["eval_scalar_cost & _gls · eval_problem_cost & _and_grad · cash_deviance · wstat_deviance"]
         ASM["assemble_problem_weighted_system · assemble_normal_equations · assemble_poisson_fisher (Cash & Schur WStat) · prior normal eqs"]
-        STOP["scaled_gradient_cos_norm · is_step_converged · project_active_free_columns_covariance · build_report & _with_gram (penalized EDF · AIC/AICc/BIC)"]
+        STOP["scaled_gradient_cos_norm · is_step_converged · project_active_free_columns_covariance · unconstrained_covariance_report · build_report & _with_gram (penalized EDF · AIC/AICc/BIC)"]
     end
 
     subgraph LOCAL["Local & Structured Solvers"]

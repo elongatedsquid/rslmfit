@@ -10,8 +10,8 @@
 use rslmfit::models::{Constant, Gaussian};
 use rslmfit::solvers::{NnlsLasso, Trf, TrustRegionLm, VarPro};
 use rslmfit::{
-    ChannelPoint, Component, Extrapolation, FixedCurve, Model, Objective, OdeConfig,
-    ParamLinearity, ParamSpec, Weights, ode_component,
+    ChannelPoint, Component, CovarianceMode, Extrapolation, FixedCurve, Model, Objective,
+    OdeConfig, ParamLinearity, ParamSpec, Weights, ode_component,
 };
 
 fn det_normal(seed: &mut u64) -> f64 {
@@ -87,7 +87,8 @@ fn ode_component_dopri5_matches_bateman_analytical_and_fits_multichannel_lotka_v
     ));
 
     for (i, &t) in t_unsorted.iter().enumerate() {
-        let b_exact = p_true[0] * (p_true[1] / (p_true[2] - p_true[1]))
+        let b_exact = p_true[0]
+            * (p_true[1] / (p_true[2] - p_true[1]))
             * ((-p_true[1] * t).exp() - (-p_true[2] * t).exp());
         assert!(
             (b_num[i] - b_exact).abs() < 1e-8,
@@ -203,8 +204,8 @@ fn nnls_lasso_recovers_exact_sparse_isotope_dictionary_and_poisson_unfolding() {
             .map(|&xi| (-0.5 * ((xi - center) / 3.0).powi(2)).exp())
             .collect();
         let amp = Constant::new(format!("iso{k:02}_"));
-        let fc = FixedCurve::from_xy(format!("tpl{k:02}_"), &x, &curve, Extrapolation::Clamp)
-            .unwrap();
+        let fc =
+            FixedCurve::from_xy(format!("tpl{k:02}_"), &x, &curve, Extrapolation::Clamp).unwrap();
         amp_ids.push(amp.c0());
         model += Model::leaf(amp) * Model::leaf(fc);
     }
@@ -316,12 +317,14 @@ fn oleary_rust_bounded_varpro_records_active_bounds_and_projects_covariance() {
         .fit(&params, &x, &y)
         .weights(weights.clone())
         .solver(VarPro::default())
+        .covariance_mode(CovarianceMode::Conditional)
         .run()
         .unwrap();
     let rep_trf = model
         .fit(&params, &x, &y)
         .weights(weights.clone())
         .solver(Trf::default())
+        .covariance_mode(CovarianceMode::Conditional)
         .run()
         .unwrap();
 
@@ -357,10 +360,26 @@ fn oleary_rust_bounded_varpro_records_active_bounds_and_projects_covariance() {
 
     // O'Leary & Rust (2013) Schur-projected active-subspace covariance matches the reduced
     // 1-peak model (J_1^T W J_1)^{-1} and Trf!
-    assert!((rep_vp.value(g1.amplitude()).unwrap() - rep_sub.value(g1.amplitude()).unwrap()).abs() < 1e-4);
-    assert!((rep_vp.stderr(g1.amplitude()).unwrap() - rep_sub.stderr(g1.amplitude()).unwrap()).abs() < 1e-6);
-    assert!((rep_vp.stderr(g1.center()).unwrap() - rep_sub.stderr(g1.center()).unwrap()).abs() < 1e-6);
-    assert!((rep_vp.stderr(g1.sigma()).unwrap() - rep_sub.stderr(g1.sigma()).unwrap()).abs() < 1e-6);
-    assert!((rep_vp.value(g1.amplitude()).unwrap() - rep_trf.value(g1.amplitude()).unwrap()).abs() < 1e-3);
-    assert!((rep_vp.stderr(g1.amplitude()).unwrap() - rep_trf.stderr(g1.amplitude()).unwrap()).abs() < 1e-5);
+    assert!(
+        (rep_vp.value(g1.amplitude()).unwrap() - rep_sub.value(g1.amplitude()).unwrap()).abs()
+            < 1e-4
+    );
+    assert!(
+        (rep_vp.stderr(g1.amplitude()).unwrap() - rep_sub.stderr(g1.amplitude()).unwrap()).abs()
+            < 1e-6
+    );
+    assert!(
+        (rep_vp.stderr(g1.center()).unwrap() - rep_sub.stderr(g1.center()).unwrap()).abs() < 1e-6
+    );
+    assert!(
+        (rep_vp.stderr(g1.sigma()).unwrap() - rep_sub.stderr(g1.sigma()).unwrap()).abs() < 1e-6
+    );
+    assert!(
+        (rep_vp.value(g1.amplitude()).unwrap() - rep_trf.value(g1.amplitude()).unwrap()).abs()
+            < 1e-3
+    );
+    assert!(
+        (rep_vp.stderr(g1.amplitude()).unwrap() - rep_trf.stderr(g1.amplitude()).unwrap()).abs()
+            < 1e-5
+    );
 }

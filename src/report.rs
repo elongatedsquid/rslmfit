@@ -284,9 +284,20 @@ where
     pub at_boundary: Vec<String>,
     /// Per-iteration total objective cost recorded when history recording is enabled.
     pub cost_history: Vec<f64>,
+    /// How the reported covariance treated box bounds.
+    pub(crate) covariance_mode: crate::solver::CovarianceMode,
 }
 
 impl<X: Copy + Send + Sync + 'static> FitReport<X> {
+    /// How `covariance`, `uncertainties` and derived standard errors treated parameters at
+    /// a box bound (see [`CovarianceMode`](crate::solver::CovarianceMode)). Reports produced
+    /// directly by a [`Solver`](crate::solver::Solver) are `Conditional` until the
+    /// [`FitBuilder`](crate::solver::FitBuilder) applies the requested mode.
+    #[inline]
+    pub const fn covariance_mode(&self) -> crate::solver::CovarianceMode {
+        self.covariance_mode
+    }
+
     /// Return `true` if the solver terminated by meeting a convergence tolerance.
     #[inline]
     pub const fn converged(&self) -> bool {
@@ -376,7 +387,10 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             });
         }
         let fitted = self.eval(x)?;
-        Ok(y.iter().zip(fitted.iter()).map(|(&yi, &fi)| yi - fi).collect())
+        Ok(y.iter()
+            .zip(fitted.iter())
+            .map(|(&yi, &fi)| yi - fi)
+            .collect())
     }
 
     /// Compute weighted (or GLS-whitened $L^{-1} r$) residuals.
@@ -434,11 +448,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
     /// Compute the pointwise `sigma_level`-$\sigma$ prediction uncertainty band
     /// `(lower, upper)` around the fitted curve at `x` via
     /// $\sigma_f(x_i) = \sqrt{(\mathbf{J}_\phi \mathbf{\Sigma}_\phi \mathbf{J}_\phi^T)_{ii}}$.
-    pub fn eval_uncertainty_band(
-        &self,
-        x: &[X],
-        sigma_level: f64,
-    ) -> Result<(Vec<f64>, Vec<f64>)> {
+    pub fn eval_uncertainty_band(&self, x: &[X], sigma_level: f64) -> Result<(Vec<f64>, Vec<f64>)> {
         if !sigma_level.is_finite() || sigma_level < 0.0 {
             return Err(FitError::InvalidConfig(
                 "sigma_level must be finite and non-negative",
@@ -561,11 +571,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
     /// Automatically uses the exact small-sample Student-$t_{\text{dof}}$ quantile when
     /// residual variance was estimated (`scale_covar == true` under `Objective::LeastSquares`),
     /// and the standard Normal quantile when variances are known or under `Objective::PoissonCash`.
-    pub fn confidence_interval(
-        &self,
-        key: impl ParamKey,
-        confidence: f64,
-    ) -> Result<(f64, f64)> {
+    pub fn confidence_interval(&self, key: impl ParamKey, confidence: f64) -> Result<(f64, f64)> {
         let name = key.as_param_name();
         let val = self.value(name)?;
         let se = self.stderr(name)?;
@@ -585,11 +591,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
 
     /// Pointwise confidence band `(lower, upper)` around the fitted mean curve at coverage
     /// `confidence` $\in (0, 1)$, using the Student-$t_{\text{dof}}$ or Normal critical multiplier.
-    pub fn eval_confidence_band(
-        &self,
-        x: &[X],
-        confidence: f64,
-    ) -> Result<(Vec<f64>, Vec<f64>)> {
+    pub fn eval_confidence_band(&self, x: &[X], confidence: f64) -> Result<(Vec<f64>, Vec<f64>)> {
         let crit = self.critical_multiplier(confidence)?;
         self.eval_uncertainty_band(x, crit)
     }
@@ -604,11 +606,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
     /// standard deviations $\sigma_{\text{new}}(x_i)$ explicitly.
     ///
     /// Returns [`FitError::IncompatibleObjective`] for non-`LeastSquares` objectives.
-    pub fn eval_prediction_band(
-        &self,
-        x: &[X],
-        confidence: f64,
-    ) -> Result<(Vec<f64>, Vec<f64>)> {
+    pub fn eval_prediction_band(&self, x: &[X], confidence: f64) -> Result<(Vec<f64>, Vec<f64>)> {
         if self.objective != Objective::LeastSquares {
             return Err(FitError::IncompatibleObjective {
                 solver: "eval_prediction_band",
@@ -876,8 +874,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 if !val.is_finite() {
                     return Err(FitError::NonFiniteEvaluation);
                 }
-                let mut dual_inputs: Vec<Dual> =
-                    vals.iter().map(|&v| Dual::constant(v)).collect();
+                let mut dual_inputs: Vec<Dual> = vals.iter().map(|&v| Dual::constant(v)).collect();
                 for j in 0..k {
                     dual_inputs[j] = Dual::variable(vals[j]);
                     let out = nl.kernel.eval_dual(&dual_inputs);
@@ -969,7 +966,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         }
 
         let mut scratch = EvalScratch::new(&self.compiled, m);
-        let _ = self.compiled.eval_and_jacobian(&mut scratch, x, &self.phi)?;
+        let _ = self
+            .compiled
+            .eval_and_jacobian(&mut scratch, x, &self.phi)?;
         let vals = &scratch.reg_vals[..m];
         let jac_phi = &scratch.reg_jacs[..m * p];
 
@@ -979,10 +978,8 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         let mut n_act = 0_usize;
         match weights.resolve_whitening(y)? {
             ResolvedWeights::Cholesky(l) => {
-                let diff = DVector::from_iterator(
-                    m,
-                    y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi),
-                );
+                let diff =
+                    DVector::from_iterator(m, y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi));
                 let z = l
                     .solve_lower_triangular(&diff)
                     .ok_or(FitError::SingularCovariance)?;
@@ -1077,7 +1074,8 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         // - Unpenalized: thin SVD of J_w (avoids squaring condition number).
         // - Penalized (including p >= N P-splines): penalized hat-matrix diagonal
         //   h_ii = w_{bread,i} * j_{w,i}^T H_{bread}^+ j_{w,i} in [0, 1).
-        let leverages: Vec<f64> = if matches!(kind, SandwichKind::Hc2 | SandwichKind::Hc3) && m > 0 {
+        let leverages: Vec<f64> = if matches!(kind, SandwichKind::Hc2 | SandwichKind::Hc3) && m > 0
+        {
             let mut h = vec![0.0_f64; m];
             if self.priors.is_empty() {
                 let svd = j_w.clone().svd(true, false);
@@ -1328,12 +1326,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
     /// Compute residual and influence diagnostics (hat-matrix leverage $h_{ii}$,
     /// Studentized residuals, Cook's distance $D_i$, Durbin–Watson statistic,
     /// Wald–Wolfowitz runs test, and Stephens-adjusted Anderson–Darling $A^{*2}$).
-    pub fn diagnostics(
-        &self,
-        x: &[X],
-        y: &[f64],
-        weights: &Weights,
-    ) -> Result<FitDiagnostics> {
+    pub fn diagnostics(&self, x: &[X], y: &[f64], weights: &Weights) -> Result<FitDiagnostics> {
         if x.len() != y.len() {
             return Err(FitError::LengthMismatch {
                 field: "y",
@@ -1344,7 +1337,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         let m = x.len();
         let p = self.compiled.n_free();
         let mut scratch = EvalScratch::new(&self.compiled, m);
-        let _ = self.compiled.eval_and_jacobian(&mut scratch, x, &self.phi)?;
+        let _ = self
+            .compiled
+            .eval_and_jacobian(&mut scratch, x, &self.phi)?;
         let vals = &scratch.reg_vals[..m];
         let jac_phi = &scratch.reg_jacs[..m * p];
 
@@ -1353,10 +1348,8 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         let mut j_w = DMatrix::<f64>::zeros(m, p);
         match weights.resolve_whitening(y)? {
             ResolvedWeights::Cholesky(l) => {
-                let diff = DVector::from_iterator(
-                    m,
-                    y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi),
-                );
+                let diff =
+                    DVector::from_iterator(m, y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi));
                 let z = l
                     .solve_lower_triangular(&diff)
                     .ok_or(FitError::SingularCovariance)?;
@@ -1481,11 +1474,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             if self.priors.is_empty() {
                 let svd = j_w.svd(true, false);
                 if let Some(u) = &svd.u {
-                    let s_max = svd
-                        .singular_values
-                        .iter()
-                        .copied()
-                        .fold(0.0_f64, f64::max);
+                    let s_max = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
                     let tol = s_max * 1e-13;
                     let k = svd.singular_values.len();
                     for i in 0..m {
@@ -1593,11 +1582,7 @@ impl<X: Copy + Send + Sync + 'static> std::fmt::Display for FitReport<X> {
             self.termination,
             self.converged()
         )?;
-        writeln!(
-            f,
-            "    objective          = {:?}",
-            self.objective
-        )?;
+        writeln!(f, "    objective          = {:?}", self.objective)?;
         if self.priors.is_empty() {
             writeln!(
                 f,
@@ -1640,11 +1625,7 @@ impl<X: Copy + Send + Sync + 'static> std::fmt::Display for FitReport<X> {
             "    AIC / BIC          = {:.4} / {:.4}",
             self.aic, self.bic
         )?;
-        writeln!(
-            f,
-            "    condition number   = {:.3e}",
-            self.condition_number
-        )?;
+        writeln!(f, "    condition number   = {:.3e}", self.condition_number)?;
 
         writeln!(f, "[[Variables]]")?;
         for name in &self.param_names {
@@ -1670,10 +1651,7 @@ impl<X: Copy + Send + Sync + 'static> std::fmt::Display for FitReport<X> {
                     "    {name:<20}: {val_str:>13} +/- {se_str:<13} ({pct:>6.2}%){status}"
                 )?;
             } else {
-                writeln!(
-                    f,
-                    "    {name:<20}: {val_str:>13} +/- {se_str:<13}{status}"
-                )?;
+                writeln!(f, "    {name:<20}: {val_str:>13} +/- {se_str:<13}{status}")?;
             }
         }
 
@@ -1814,10 +1792,7 @@ pub(crate) fn kaastra_bin_moments(mu: f64) -> (f64, f64) {
             ),
             1.0,
         );
-        let cv = inv.mul_add(
-            inv.mul_add(inv.mul_add(4.0, 4.0 / 3.0), 2.0 / 3.0),
-            2.0,
-        );
+        let cv = inv.mul_add(inv.mul_add(inv.mul_add(4.0, 4.0 / 3.0), 2.0 / 3.0), 2.0);
         (ce, cv)
     }
 }
@@ -1903,8 +1878,14 @@ mod tests {
         use crate::objective::{Loss, Objective};
         for chisq in [5e-324, -5e-324, f64::MIN_POSITIVE, 1e-310, 0.0, f64::MAX] {
             for dof in [1_usize, 3, 1000] {
-                let p = super::compute_gof_p_value(chisq, dof, false, &Objective::PoissonCash, Loss::Linear)
-                    .expect("p-value defined");
+                let p = super::compute_gof_p_value(
+                    chisq,
+                    dof,
+                    false,
+                    &Objective::PoissonCash,
+                    Loss::Linear,
+                )
+                .expect("p-value defined");
                 assert!((0.0..=1.0).contains(&p), "chisq={chisq:e} dof={dof}: p={p}");
                 if chisq < 1e-300 {
                     assert!((p - 1.0).abs() < 1e-12, "chisq={chisq:e} dof={dof}: p={p}");

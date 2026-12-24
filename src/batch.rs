@@ -10,7 +10,7 @@ use crate::objective::{Loss, Objective, ResolvedWeights, Weights};
 use crate::params::Parameters;
 use crate::prior::Prior;
 use crate::report::FitReport;
-use crate::solver::{FitProblem, Solver};
+use crate::solver::{CovarianceMode, FitProblem, Solver, apply_covariance_mode};
 use crate::tape::{CompiledModel, EvalScratch};
 
 /// Configuration for batch-fitting many `y` slices sharing a common `x` grid.
@@ -30,6 +30,11 @@ pub struct BatchConfig {
     /// Whether to record per-iteration total objective cost in each [`FitReport::cost_history`].
     #[cfg_attr(feature = "serde", serde(default))]
     pub record_history: bool,
+    /// How uncertainties treat parameters at a box bound (see [`CovarianceMode`]).
+    /// [`CovarianceMode::Unconstrained`] rebuilds a bound-free tape per fit, which
+    /// allocates; use [`CovarianceMode::Conditional`] for allocation-free batches.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub covariance_mode: CovarianceMode,
 }
 
 impl Default for BatchConfig {
@@ -40,6 +45,7 @@ impl Default for BatchConfig {
             priors: Vec::new(),
             scale_covar: None,
             record_history: false,
+            covariance_mode: CovarianceMode::default(),
         }
     }
 }
@@ -119,31 +125,38 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
         datasets: &[(&[f64], Weights)],
         config: &BatchConfig,
     ) -> Vec<Result<FitReport<X>>> {
-        let solve_one = |scratch: &mut EvalScratch, (y, weights): &(&[f64], Weights)| -> Result<FitReport<X>> {
-            validate_batch_item(self, x.len(), y, weights, config)?;
-            let resolved_w = weights.resolve_whitening(y)?;
-            let (sqrt_weights, cov_cholesky) = match &resolved_w {
-                ResolvedWeights::Unweighted => (None, None),
-                ResolvedWeights::Diag(sw) => (Some(sw.as_slice()), None),
-                ResolvedWeights::Cholesky(l) => (None, Some(l)),
+        let solve_one =
+            |scratch: &mut EvalScratch, (y, weights): &(&[f64], Weights)| -> Result<FitReport<X>> {
+                validate_batch_item(self, x.len(), y, weights, config)?;
+                let resolved_w = weights.resolve_whitening(y)?;
+                let (sqrt_weights, cov_cholesky) = match &resolved_w {
+                    ResolvedWeights::Unweighted => (None, None),
+                    ResolvedWeights::Diag(sw) => (Some(sw.as_slice()), None),
+                    ResolvedWeights::Cholesky(l) => (None, Some(l)),
+                };
+                let scale_covar = config.scale_covar.unwrap_or_else(|| {
+                    config.objective == Objective::LeastSquares && weights.default_scale_covar()
+                });
+                let problem = FitProblem {
+                    x,
+                    y,
+                    sqrt_weights,
+                    cov_cholesky,
+                    loss: config.loss,
+                    objective: config.objective.clone(),
+                    priors: &config.priors,
+                    scale_covar,
+                    callback: None,
+                    record_history: config.record_history,
+                };
+                let report = solver.solve(self, &problem, scratch)?;
+                Ok(apply_covariance_mode(
+                    solver,
+                    report,
+                    &problem,
+                    config.covariance_mode,
+                ))
             };
-            let scale_covar = config.scale_covar.unwrap_or_else(|| {
-                config.objective == Objective::LeastSquares && weights.default_scale_covar()
-            });
-            let problem = FitProblem {
-                x,
-                y,
-                sqrt_weights,
-                cov_cholesky,
-                loss: config.loss,
-                objective: config.objective.clone(),
-                priors: &config.priors,
-                scale_covar,
-                callback: None,
-                record_history: config.record_history,
-            };
-            solver.solve(self, &problem, scratch)
-        };
 
         #[cfg(feature = "parallel")]
         {
@@ -172,7 +185,11 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
         datasets: &[(&[X], &[f64], Weights)],
         config: &BatchConfig,
     ) -> Vec<Result<FitReport<X>>> {
-        let max_len = datasets.iter().map(|(xk, _, _)| xk.len()).max().unwrap_or(0);
+        let max_len = datasets
+            .iter()
+            .map(|(xk, _, _)| xk.len())
+            .max()
+            .unwrap_or(0);
         let solve_one = |scratch: &mut EvalScratch,
                          (xk, yk, weights): &(&[X], &[f64], Weights)|
          -> Result<FitReport<X>> {
@@ -198,7 +215,13 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                 callback: None,
                 record_history: config.record_history,
             };
-            solver.solve(self, &problem, scratch)
+            let report = solver.solve(self, &problem, scratch)?;
+            Ok(apply_covariance_mode(
+                solver,
+                report,
+                &problem,
+                config.covariance_mode,
+            ))
         };
 
         #[cfg(feature = "parallel")]
@@ -255,7 +278,8 @@ impl<X: Copy + Send + Sync + 'static> Model<X> {
                 callback: None,
                 record_history: config.record_history,
             };
-            solver.solve(&compiled, &problem, &mut scratch)
+            let report = solver.solve(&compiled, &problem, &mut scratch)?;
+            Ok(apply_covariance_mode(solver, report, &problem, config.covariance_mode))
         };
 
         #[cfg(feature = "parallel")]

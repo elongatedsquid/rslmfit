@@ -149,8 +149,8 @@ impl SplitMix64 {
 
 /// First 32 primes for radical-inverse Halton / Sobol-style low-discrepancy sequences.
 const PRIMES: [u64; 32] = [
-    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89,
-    97, 101, 103, 107, 109, 113, 127, 131,
+    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
+    101, 103, 107, 109, 113, 127, 131,
 ];
 
 fn van_der_corput(mut n: u64, base: u64) -> f64 {
@@ -180,9 +180,10 @@ fn generate_unit_samples(
             for i in 0..n_points {
                 let mut pt = Vec::with_capacity(dim);
                 for d in 0..dim {
-                    let u = PRIMES
-                        .get(d)
-                        .map_or_else(|| rng.next_f64(), |&base| van_der_corput((i + 1) as u64, base));
+                    let u = PRIMES.get(d).map_or_else(
+                        || rng.next_f64(),
+                        |&base| van_der_corput((i + 1) as u64, base),
+                    );
                     pt.push(u);
                 }
                 pts.push(pt);
@@ -235,6 +236,10 @@ fn map_unit_to_latent<X: Copy + Send + Sync + 'static>(
 }
 
 impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for MultiStart<S> {
+    fn supports_unconstrained_covariance(&self) -> bool {
+        self.inner.supports_unconstrained_covariance()
+    }
+
     fn solve(
         &self,
         compiled: &CompiledModel<X>,
@@ -278,10 +283,8 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for MultiStart<S> 
         };
 
         #[cfg(not(feature = "parallel"))]
-        let results: Vec<Result<FitReport<X>>> = starts
-            .iter()
-            .map(|phi_s| run_one(scratch, phi_s))
-            .collect();
+        let results: Vec<Result<FitReport<X>>> =
+            starts.iter().map(|phi_s| run_one(scratch, phi_s)).collect();
 
         let mut best: Option<FitReport<X>> = None;
         let mut last_err: Option<FitError> = None;
@@ -320,6 +323,10 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for MultiStart<S> 
 }
 
 impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for BasinHopping<S> {
+    fn supports_unconstrained_covariance(&self) -> bool {
+        self.inner.supports_unconstrained_covariance()
+    }
+
     fn solve(
         &self,
         compiled: &CompiledModel<X>,

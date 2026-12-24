@@ -23,11 +23,7 @@ pub const POISSON_MODEL_FLOOR: f64 = 1e-12;
 
 /// Compute Poisson Cash deviance, skipping any bin masked with `sw[i] <= 0.0`.
 #[inline]
-pub fn cash_deviance_masked(
-    vals: &[f64],
-    y: &[f64],
-    sqrt_weights: Option<&[f64]>,
-) -> Result<f64> {
+pub fn cash_deviance_masked(vals: &[f64], y: &[f64], sqrt_weights: Option<&[f64]>) -> Result<f64> {
     let mut c = 0.0_f64;
     for i in 0..y.len() {
         if let Some(sw) = sqrt_weights
@@ -256,7 +252,9 @@ pub fn eval_scalar_cost_gls(
                 let f = vals[i];
                 let yi = y[i];
                 if yi < 0.0 {
-                    return Err(FitError::NonFiniteInput("negative count in NegativeBinomial"));
+                    return Err(FitError::NonFiniteInput(
+                        "negative count in NegativeBinomial",
+                    ));
                 }
                 if !f.is_finite() || f <= 0.0 {
                     return Err(FitError::NonFiniteEvaluation);
@@ -281,7 +279,9 @@ pub fn eval_scalar_cost_gls(
                 let yi = y[i];
                 let fi = vals[i];
                 if !(0.0..=1.0).contains(&yi) {
-                    return Err(FitError::NonFiniteInput("proportion outside [0, 1] in Binomial"));
+                    return Err(FitError::NonFiniteInput(
+                        "proportion outside [0, 1] in Binomial",
+                    ));
                 }
                 if !fi.is_finite() || fi <= 0.0 || fi >= 1.0 {
                     return Err(FitError::NonFiniteEvaluation);
@@ -308,14 +308,18 @@ pub fn eval_scalar_cost_gls(
                 let yi = y[i];
                 let fi = vals[i];
                 if yi < 0.0 {
-                    return Err(FitError::NonFiniteInput("negative count in PoissonGaussianBg"));
+                    return Err(FitError::NonFiniteInput(
+                        "negative count in PoissonGaussianBg",
+                    ));
                 }
                 if !fi.is_finite() || fi <= 0.0 {
                     return Err(FitError::NonFiniteEvaluation);
                 }
                 let s2 = bg_sigma[i] * bg_sigma[i];
                 let d = bg[i] - s2 - fi;
-                let disc = d.mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2))).max(0.0);
+                let disc = d
+                    .mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2)))
+                    .max(0.0);
                 let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
                 let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
                 let pois = if yi > 0.0 {
@@ -407,10 +411,8 @@ pub fn eval_scalar_cost_and_grad_gls(
         }
         Objective::LeastSquares => {
             if let Some(l) = cov_cholesky {
-                let diff = DVector::from_iterator(
-                    m,
-                    y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi),
-                );
+                let diff =
+                    DVector::from_iterator(m, y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi));
                 let z = l
                     .solve_lower_triangular(&diff)
                     .ok_or(FitError::SingularCovariance)?;
@@ -468,10 +470,8 @@ pub fn eval_scalar_cost_and_grad_gls(
         }
         Objective::StudentT { nu } => {
             if let Some(l) = cov_cholesky {
-                let diff = DVector::from_iterator(
-                    m,
-                    y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi),
-                );
+                let diff =
+                    DVector::from_iterator(m, y.iter().zip(vals.iter()).map(|(&yi, &fi)| yi - fi));
                 let z = l
                     .solve_lower_triangular(&diff)
                     .ok_or(FitError::SingularCovariance)?;
@@ -546,7 +546,9 @@ pub fn eval_scalar_cost_and_grad_gls(
                 let fi = vals[i];
                 let s2 = bg_sigma[i] * bg_sigma[i];
                 let d = bg[i] - s2 - fi;
-                let disc = d.mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2))).max(0.0);
+                let disc = d
+                    .mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2)))
+                    .max(0.0);
                 let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
                 let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
                 let factor = 1.0 - yi / mu;
@@ -623,7 +625,8 @@ pub fn eval_problem_cost_and_grad<X: Copy + Send + Sync + 'static>(
         &problem.objective,
         grad_out,
     )?;
-    let prior_cost = add_priors_cost_and_grad(problem.priors, compiled.mapping(), scratch, grad_out)?;
+    let prior_cost =
+        add_priors_cost_and_grad(problem.priors, compiled.mapping(), scratch, grad_out)?;
     Ok(data_cost + prior_cost)
 }
 
@@ -822,7 +825,9 @@ pub fn assemble_problem_weighted_system<X: Copy + Send + Sync + 'static>(
                 let fi = vals[i];
                 let s2 = bg_sigma[i] * bg_sigma[i];
                 let d = bg[i] - s2 - fi;
-                let disc = d.mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2))).max(0.0);
+                let disc = d
+                    .mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2)))
+                    .max(0.0);
                 let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
                 let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
                 let eff_var = if b_hat > 0.0 { mu + s2 } else { mu };
@@ -852,8 +857,7 @@ pub fn assemble_problem_weighted_system<X: Copy + Send + Sync + 'static>(
                     continue;
                 }
                 let yi = problem.y[i];
-                let (cost_i, mu_s, b_hat) =
-                    wstat_bin_profile(vals[i], yi, bg_counts[i], alpha)?;
+                let (cost_i, mu_s, b_hat) = wstat_bin_profile(vals[i], yi, bg_counts[i], alpha)?;
                 cost += cost_i;
                 // Schur-complement profile expected Fisher weight: 1 / (mu_s + alpha^2 * b_hat).
                 let eff_var = a2.mul_add(b_hat, mu_s).max(POISSON_MODEL_FLOOR);
@@ -910,7 +914,14 @@ pub fn assemble_problem_weighted_system<X: Copy + Send + Sync + 'static>(
     let prior_cost = if problem.priors.is_empty() {
         0.0
     } else {
-        append_quadratic_prior_rows(problem.priors, compiled.mapping(), scratch, m, jw_mat, rw_vec)?
+        append_quadratic_prior_rows(
+            problem.priors,
+            compiled.mapping(),
+            scratch,
+            m,
+            jw_mat,
+            rw_vec,
+        )?
     };
     Ok(data_cost + prior_cost)
 }
@@ -1686,7 +1697,13 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
         let s2 = if problem.loss.is_linear() {
             primary_stat / eff_resid_dof
         } else {
-            robust_variance_scale(vals, problem.y, problem.sqrt_weights, data_cost, eff_resid_dof)
+            robust_variance_scale(
+                vals,
+                problem.y,
+                problem.sqrt_weights,
+                data_cost,
+                eff_resid_dof,
+            )
         };
         var_scale = s2;
         cov_phi *= s2;
@@ -1880,7 +1897,103 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
         termination,
         at_boundary,
         cost_history: Vec::new(),
+        covariance_mode: crate::solver::CovarianceMode::Conditional,
     })
+}
+
+/// Relative distance to a bound below which [`unconstrained_covariance_report`] treats a
+/// parameter as sitting exactly on it.
+const BOUND_SNAP_RTOL: f64 = 1e-10;
+
+/// Rebuild `report` on a bound-free tape at the same solution, so the covariance is the
+/// inverse information matrix in physical parameter units (bounds ignored).
+///
+/// Returns `Ok(None)` when no free parameter has a finite bound (both modes coincide).
+/// The returned report keeps the original `params` (with bounds), `at_boundary`,
+/// iteration counts, termination reason and cost history; its tape, latent vector and
+/// `cov_phi` are those of the bound-free tape, so prediction bands stay consistent.
+pub fn unconstrained_covariance_report<X: Copy + Send + Sync + 'static>(
+    report: &FitReport<X>,
+    problem: &FitProblem<'_, X>,
+) -> Result<Option<FitReport<X>>> {
+    let mapping = &report.compiled.mapping;
+    let mut raw_params = report.params.clone();
+    let mut any_bound = false;
+    for &param_idx in &mapping.free_to_param {
+        let name = &mapping.names[param_idx];
+        let entry = raw_params
+            .get_mut(name.as_str())
+            .map_err(|_| FitError::UnknownParameter(name.clone()))?;
+        any_bound |= entry.min.is_finite() || entry.max.is_finite();
+        entry.min = f64::NEG_INFINITY;
+        entry.max = f64::INFINITY;
+    }
+    if !any_bound {
+        return Ok(None);
+    }
+
+    let raw_compiled = report.compiled.source_model.compile(&raw_params)?;
+    if raw_compiled.n_free() != report.compiled.n_free()
+        || raw_compiled.mapping.names != mapping.names
+    {
+        return Err(FitError::InvalidConfig(
+            "bound-free tape does not match the fitted parameter layout",
+        ));
+    }
+    let mut phi = Vec::with_capacity(raw_compiled.n_free());
+    for &param_idx in &raw_compiled.mapping.free_to_param {
+        let name = &raw_compiled.mapping.names[param_idx];
+        let mut value = raw_params.value(name.as_str())?;
+        // Latent solvers approach a bound asymptotically (e.g. a tail fraction of 1e-30
+        // for a bound at 0). Evaluate the information matrix exactly at the bound so that
+        // parameters made unidentifiable by it (e.g. a tail slope when the tail fraction is
+        // 0) give exactly-zero Jacobian columns and drop out of the pseudo-inverse instead
+        // of being amplified from round-off-sized columns.
+        let entry = report
+            .params
+            .get(name.as_str())
+            .ok_or_else(|| FitError::UnknownParameter(name.clone()))?;
+        for bound in [entry.min, entry.max] {
+            if bound.is_finite() && (value - bound).abs() <= BOUND_SNAP_RTOL * bound.abs().max(1.0)
+            {
+                value = bound;
+            }
+        }
+        if let crate::params::ParamRole::Free { transform, .. } =
+            raw_compiled.mapping.roles[param_idx]
+        {
+            phi.push(transform.to_latent(value));
+        }
+    }
+    if phi.len() != raw_compiled.n_free() {
+        return Err(FitError::InvalidConfig(
+            "bound-free tape has non-free entries in free_to_param",
+        ));
+    }
+
+    let mut cov_problem = problem.clone();
+    cov_problem.scale_covar = report.scale_covar;
+    cov_problem.callback = None;
+    cov_problem.record_history = false;
+    let mut scratch = EvalScratch::new(&raw_compiled, problem.x.len());
+    let mut raw = build_report(
+        &raw_compiled,
+        &cov_problem,
+        &mut scratch,
+        phi,
+        report.niter,
+        report.nfev,
+        report.njev,
+        report.termination,
+    )?;
+    raw.params = report.params.clone();
+    raw.compiled.source_params = raw.params.clone();
+    raw.nfev = report.nfev;
+    raw.njev = report.njev;
+    raw.at_boundary.clone_from(&report.at_boundary);
+    raw.cost_history.clone_from(&report.cost_history);
+    raw.covariance_mode = crate::solver::CovarianceMode::Unconstrained;
+    Ok(Some(raw))
 }
 
 /// Finalize a [`FitReport`] produced by a physical-space box-constrained solver
@@ -2043,7 +2156,15 @@ mod tests {
         let y = [0.468_75, 0.0, 3.0, 4.0];
         let cash = super::eval_scalar_cost(&vals, &y, None, Loss::Linear, &Objective::PoissonCash)
             .expect("cash");
-        for alpha in [2.252_526_342_575_774e-23, 1e-300, 1e-16, 1e-8, 1e-3, 1.0, 1e6] {
+        for alpha in [
+            2.252_526_342_575_774e-23,
+            1e-300,
+            1e-16,
+            1e-8,
+            1e-3,
+            1.0,
+            1e6,
+        ] {
             let nb = super::eval_scalar_cost(
                 &vals,
                 &y,

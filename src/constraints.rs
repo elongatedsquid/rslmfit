@@ -171,10 +171,7 @@ impl Constraint {
     }
 
     /// Convenience linear inequality: $\sum c_i \theta_i + \text{offset} \le 0$.
-    pub fn linear_leq<K: ParamKey>(
-        terms: impl IntoIterator<Item = (K, f64)>,
-        offset: f64,
-    ) -> Self {
+    pub fn linear_leq<K: ParamKey>(terms: impl IntoIterator<Item = (K, f64)>, offset: f64) -> Self {
         let (inputs, coeffs): (Vec<String>, Vec<f64>) = terms
             .into_iter()
             .map(|(k, c)| (k.as_param_name().to_owned(), c))
@@ -186,10 +183,7 @@ impl Constraint {
     }
 
     /// Convenience linear equality: $\sum c_i \theta_i + \text{offset} = 0$.
-    pub fn linear_eq<K: ParamKey>(
-        terms: impl IntoIterator<Item = (K, f64)>,
-        offset: f64,
-    ) -> Self {
+    pub fn linear_eq<K: ParamKey>(terms: impl IntoIterator<Item = (K, f64)>, offset: f64) -> Self {
         let (inputs, coeffs): (Vec<String>, Vec<f64>) = terms
             .into_iter()
             .map(|(k, c)| (k.as_param_name().to_owned(), c))
@@ -338,6 +332,12 @@ impl<S> AugmentedLagrangian<S> {
 }
 
 impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagrangian<S> {
+    /// The covariance is projected onto the active-constraint nullspace in latent
+    /// coordinates, which a bound-free recompute would discard.
+    fn supports_unconstrained_covariance(&self) -> bool {
+        false
+    }
+
     fn solve(
         &self,
         compiled: &CompiledModel<X>,
@@ -627,10 +627,8 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
                 return Err(FitError::NonFiniteEvaluation);
             }
             let eig_con = cov_con.symmetric_eigen();
-            let pos_ev_con = DVector::from_iterator(
-                p,
-                eig_con.eigenvalues.iter().map(|&ev| ev.max(0.0)),
-            );
+            let pos_ev_con =
+                DVector::from_iterator(p, eig_con.eigenvalues.iter().map(|&ev| ev.max(0.0)));
             let mut cov_psd = &eig_con.eigenvectors
                 * DMatrix::from_diagonal(&pos_ev_con)
                 * eig_con.eigenvectors.transpose();
@@ -677,7 +675,8 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
                 }
             }
             // Recompute leaf & nested composite derived standard errors against constrained covariance
-            final_rep.derived = compiled.compute_derived_values(&scratch.theta, &final_rep.covariance);
+            final_rep.derived =
+                compiled.compute_derived_values(&scratch.theta, &final_rep.covariance);
             if !final_rep.var_scale.is_finite()
                 || final_rep.reduced_chisq.is_some_and(|v| !v.is_finite())
                 || final_rep.p_value.is_some_and(|v| !v.is_finite())
@@ -741,7 +740,8 @@ mod tests {
         params.tie(&n1, Tie::scale(&n0, -3.5)).unwrap();
 
         let con = Constraint::linear_eq([(&n0, 1.0)], -2.0);
-        let mut al = AugmentedLagrangian::new(TrustRegionLm::default().with_max_iter(10), vec![con]);
+        let mut al =
+            AugmentedLagrangian::new(TrustRegionLm::default().with_max_iter(10), vec![con]);
         al.max_outer_iter = 4;
         let x = [0.0_f64, 1.0, 2.0, 3.0];
         let y = [100.0_f64, 105.0, 95.0, 100.0];

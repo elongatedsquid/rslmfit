@@ -149,9 +149,7 @@ pub use component::{
     AnalyticKernel, BoundDerivedSpec, Component, DerivedSpec, DualComponent, Extrapolation,
     FdComponent, FdMode, FixedCurve, MapDomain, ParamLinearity, ParamSpec,
 };
-pub use confidence::{
-    ConfidenceContour2D, ProfileContourGrid2D, ProfileInterval, ProfileOptions,
-};
+pub use confidence::{ConfidenceContour2D, ProfileContourGrid2D, ProfileInterval, ProfileOptions};
 pub use constraints::{AugmentedLagrangian, Constraint};
 pub use deconv2d::{
     Deconv2DReport, EdgePadding, FistaDeconvConfig, RlDeconvConfig, fista_deconv_2d,
@@ -175,8 +173,7 @@ pub use ode::{OdeComponent, OdeConfig, OdeMethod, OdeSystem};
 pub use odr::{OdrBuilder, OdrMethod, OdrReport};
 pub use params::{DerivedId, ParamId, ParamKey, ParamMapping, Parameter, Parameters, Tie};
 pub use pde::{
-    Pde1DComponent, Pde1DConfig, Pde1DSystem, Pde2DComponent, Pde2DConfig, Pde2DSystem,
-    PdeBoundary,
+    Pde1DComponent, Pde1DConfig, Pde1DSystem, Pde2DComponent, Pde2DConfig, Pde2DSystem, PdeBoundary,
 };
 pub use prior::{GridAxis, Prior};
 pub use report::{
@@ -185,8 +182,8 @@ pub use report::{
 };
 pub use smoothing::{AutoSmoothConfig, AutoSmoothReport, SmoothCriterion};
 pub use solver::{
-    CallbackAction, FitBuilder, FitProblem, IterationCallback, IterationInfo, ProgressCallback,
-    Solver,
+    CallbackAction, CovarianceMode, FitBuilder, FitProblem, IterationCallback, IterationInfo,
+    ProgressCallback, Solver,
 };
 pub use solvers::{
     BasinHopping, DifferentialEvolution, Lbfgs, LbfgsB, MultiStart, NelderMead, NnlsLasso,

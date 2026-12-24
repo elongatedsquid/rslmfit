@@ -394,7 +394,10 @@ impl SparseLm {
                     };
                     phi_probe[j] = (scale * sign).mul_add(phi0[j].abs().max(1.0), phi0[j]);
                 }
-                if compiled.eval_and_jacobian(&mut scratch, x, &phi_probe).is_ok() {
+                if compiled
+                    .eval_and_jacobian(&mut scratch, x, &phi_probe)
+                    .is_ok()
+                {
                     let p_jac = &scratch.reg_jacs[..m * p];
                     for (i, row_cols) in nz_cols_per_row.iter_mut().enumerate() {
                         for j in 0..p {
@@ -642,7 +645,9 @@ fn compute_sparse_data_weights_and_residuals<X: Copy + Send + Sync + 'static>(
                 let fi = vals[i];
                 let s2 = bg_sigma[i] * bg_sigma[i];
                 let d = bg[i] - s2 - fi;
-                let disc = d.mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2))).max(0.0);
+                let disc = d
+                    .mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2)))
+                    .max(0.0);
                 let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
                 let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
                 let eff_var = if b_hat > 0.0 { mu + s2 } else { mu };
@@ -716,10 +721,7 @@ fn compute_sparse_data_weights_and_residuals<X: Copy + Send + Sync + 'static>(
 }
 
 /// Append `n_prior_rows` quadratic prior pseudo-residual rows onto an `m`-row CSR [`SparseJacobian`].
-fn append_prior_rows_to_csr(
-    j_csr: &mut SparseJacobian,
-    prior_jw: &DMatrix<f64>,
-) {
+fn append_prior_rows_to_csr(j_csr: &mut SparseJacobian, prior_jw: &DMatrix<f64>) {
     let n_prior = prior_jw.nrows();
     let p = prior_jw.ncols();
     for r in 0..n_prior {
@@ -736,6 +738,11 @@ fn append_prior_rows_to_csr(
 }
 
 impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
+    /// A bound-free recompute would materialize the dense m x p Jacobian SparseLm avoids.
+    fn supports_unconstrained_covariance(&self) -> bool {
+        false
+    }
+
     fn solve(
         &self,
         compiled: &CompiledModel<X>,
@@ -825,18 +832,13 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
                     &mut rw_vec.as_mut_slice()[..m],
                 )?;
                 let mut fd_evals = 0_usize;
-                let mut j_csr = pattern.eval_colored_fd(
-                    &phi,
-                    &f0_buf,
-                    n_colors,
-                    colors,
-                    |phi_pert, out| {
+                let mut j_csr =
+                    pattern.eval_colored_fd(&phi, &f0_buf, n_colors, colors, |phi_pert, out| {
                         fd_evals += 1;
                         let v_p = compiled.eval(scratch, problem.x, phi_pert)?;
                         out.copy_from_slice(v_p);
                         Ok(())
-                    },
-                )?;
+                    })?;
                 nfev += fd_evals;
                 njev += 1;
                 for row in 0..m {
@@ -927,7 +929,11 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
             j_sparse.col_norms(&mut col_norms);
             j_sparse.t_matvec(rw_vec.as_slice(), &mut grad);
 
-            let r_norm = if cost > 1e-300 { (2.0 * cost).sqrt() } else { 0.0 };
+            let r_norm = if cost > 1e-300 {
+                (2.0 * cost).sqrt()
+            } else {
+                0.0
+            };
             let mut max_cos = 0.0_f64;
             for j in 0..p {
                 let cn = col_norms[j];
@@ -1064,18 +1070,13 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
                     &mut rw_vec.as_mut_slice()[..m],
                 )?;
                 let mut fd_evals = 0_usize;
-                let j_raw = pattern.eval_colored_fd(
-                    &phi,
-                    &f0_buf,
-                    n_colors,
-                    colors,
-                    |phi_pert, out| {
+                let j_raw =
+                    pattern.eval_colored_fd(&phi, &f0_buf, n_colors, colors, |phi_pert, out| {
                         fd_evals += 1;
                         let v_p = compiled.eval(scratch, problem.x, phi_pert)?;
                         out.copy_from_slice(v_p);
                         Ok(())
-                    },
-                )?;
+                    })?;
                 nfev += fd_evals;
                 j_raw
             } else {
@@ -1117,8 +1118,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
                 &mut scratch.m_jac[..n_total * p],
                 &mut scratch.tie_dual[..compiled.mapping.max_tie_arity.max(1)],
             );
-            let total_cost =
-                eval_problem_cost(&scratch.reg_vals[..m], problem, compiled, scratch)?;
+            let total_cost = eval_problem_cost(&scratch.reg_vals[..m], problem, compiled, scratch)?;
 
             // Apply covariance row weights (using expected Fisher factor for StudentT { nu }).
             if let Objective::StudentT { nu } = problem.objective {
