@@ -754,8 +754,8 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         }
         let df_num = restricted.dof - self.dof;
         let df_den = self.dof;
-        if self.chisq <= 0.0 {
-            let (f_stat, p_value) = if restricted.chisq <= 0.0 {
+        if self.chisq < f64::MIN_POSITIVE {
+            let (f_stat, p_value) = if restricted.chisq < f64::MIN_POSITIVE {
                 (0.0, 1.0)
             } else {
                 (f64::INFINITY, 0.0)
@@ -768,10 +768,21 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             });
         }
         let delta = (restricted.chisq - self.chisq).max(0.0);
-        let f_stat = (delta / (df_num as f64)) / (self.chisq / (df_den as f64));
+        let denom = self.chisq / (df_den as f64);
+        let f_stat = if denom <= 0.0 {
+            if delta <= 0.0 { 0.0 } else { f64::INFINITY }
+        } else {
+            (delta / (df_num as f64)) / denom
+        };
         let dist = FisherSnedecor::new(df_num as f64, df_den as f64)
             .map_err(|_| FitError::InvalidConfig("invalid F-distribution degrees of freedom"))?;
-        let p_value = dist.sf(f_stat).clamp(0.0, 1.0);
+        let p_value = if !f_stat.is_finite() {
+            0.0
+        } else if f_stat < f64::MIN_POSITIVE {
+            1.0
+        } else {
+            dist.sf(f_stat).clamp(0.0, 1.0)
+        };
         Ok(FTestResult {
             f_stat,
             p_value,
@@ -1891,6 +1902,42 @@ mod tests {
                     assert!((p - 1.0).abs() < 1e-12, "chisq={chisq:e} dof={dof}: p={p}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn f_test_subnormal_chisq_never_produces_nan() {
+        use crate::models::{Constant, Linear};
+        use crate::Model;
+
+        let x = [0.0, 1.0, 2.0, 3.0, 4.0];
+        let y = [1.0, 2.0, 3.0, 4.0, 5.0];
+        let full_model = Model::leaf(Linear::new("l_"));
+        let full_params = full_model.make_params().expect("full params");
+        let mut full = full_model.fit(&full_params, &x, &y).run().expect("full fit");
+
+        let restr_model = Model::leaf(Constant::new("c_"));
+        let restr_params = restr_model.make_params().expect("restr params");
+        let mut restr = restr_model
+            .fit(&restr_params, &x, &y)
+            .run()
+            .expect("restr fit");
+
+        for (full_chi, restr_chi, expected_p) in [
+            (5e-324, 5e-324, 1.0),
+            (1e-310, 1e-310, 1.0),
+            (5e-324, 1.0, 0.0),
+            (1e-310, 1.0, 0.0),
+        ] {
+            full.chisq = full_chi;
+            restr.chisq = restr_chi;
+            let res = full.f_test(&restr).expect("f_test");
+            assert!(
+                res.p_value.is_finite() && (res.p_value - expected_p).abs() < 1e-12,
+                "full={full_chi:e} restr={restr_chi:e}: got {:?}",
+                res
+            );
+            assert!(!res.f_stat.is_nan(), "f_stat must not be NaN");
         }
     }
 
