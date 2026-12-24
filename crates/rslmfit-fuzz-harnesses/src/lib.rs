@@ -18,6 +18,9 @@ pub use targets::t05_dag_tape_operators::fuzz_dag_tape_and_operators;
 pub use targets::t06_tape_zero_alloc::fuzz_tape_zero_alloc;
 pub use targets::t07_objectives_common::fuzz_objectives_and_common;
 pub use targets::t08_solvers_smoothing::fuzz_solvers_and_smoothing;
+pub use targets::t09_ode_pde::fuzz_ode_and_pde;
+pub use targets::t10_deconv2d_baseline::fuzz_deconv2d_and_baseline;
+pub use targets::t11_gaussian_process::fuzz_gaussian_process;
 
 /// Return the per-target `arbtest` execution budget from `ARBTEST_BUDGET_MS`
 /// (defaulting to `200 ms` when unset or invalid).

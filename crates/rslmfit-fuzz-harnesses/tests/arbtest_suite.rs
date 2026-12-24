@@ -9,9 +9,10 @@ use rslmfit::{FitError, Model};
 #[cfg(feature = "serde")]
 use rslmfit::{ParamMapping, Parameter, Parameters};
 use rslmfit_fuzz_harnesses::{
-    arbtest_budget, fuzz_dag_tape_and_operators, fuzz_models_and_components,
-    fuzz_objectives_and_common, fuzz_params_ties_priors_constraints, fuzz_serde_wire,
-    fuzz_solvers_and_smoothing, fuzz_special_and_autodiff,
+    arbtest_budget, fuzz_dag_tape_and_operators, fuzz_deconv2d_and_baseline, fuzz_gaussian_process,
+    fuzz_models_and_components, fuzz_objectives_and_common, fuzz_ode_and_pde,
+    fuzz_params_ties_priors_constraints, fuzz_serde_wire, fuzz_solvers_and_smoothing,
+    fuzz_special_and_autodiff,
 };
 
 #[test]
@@ -588,6 +589,164 @@ fn arbtest_t07_objectives_and_common() {
 #[test]
 fn arbtest_t08_solvers_and_smoothing() {
     arbtest::arbtest(fuzz_solvers_and_smoothing).budget(arbtest_budget());
+}
+
+#[test]
+fn test_target09_empty_and_short_slices() {
+    for slice in [&[][..], &[0_u8][..], &[0xFF_u8; 3][..]] {
+        let mut u = Unstructured::new(slice);
+        let _ = fuzz_ode_and_pde(&mut u);
+    }
+}
+
+#[test]
+fn test_target10_empty_and_short_slices() {
+    for slice in [&[][..], &[0_u8][..], &[0xFF_u8; 3][..]] {
+        let mut u = Unstructured::new(slice);
+        let _ = fuzz_deconv2d_and_baseline(&mut u);
+    }
+}
+
+#[test]
+fn test_target11_empty_and_short_slices() {
+    for slice in [&[][..], &[0_u8][..], &[0xFF_u8; 3][..]] {
+        let mut u = Unstructured::new(slice);
+        let _ = fuzz_gaussian_process(&mut u);
+    }
+}
+
+#[test]
+fn test_target09_ode_invalid_config_edge() {
+    use rslmfit::{Component, OdeComponent, OdeConfig, OdeMethod, ParamLinearity, ParamSpec};
+
+    let base = rslmfit::ode_component!(
+        prefix: "ode_",
+        name: "Decay",
+        states: 1,
+        t0: 0.0,
+        params: [ParamSpec::new("k", 0.5, ParamLinearity::Nonlinear)],
+        init: |_p| [S::constant(1.0)],
+        rhs: |_t, y, p| [-p[0] * y[0]],
+    );
+
+    for method in [OdeMethod::Dopri5, OdeMethod::StiffTrBdf2] {
+        let cfg = OdeConfig {
+            method,
+            max_steps: 0,
+            rtol: -1.0,
+            atol: 0.0,
+            initial_step: None,
+        };
+        let comp = base.clone().with_config(cfg);
+        let mut out = [0.0_f64; 3];
+        <OdeComponent<1, _> as Component<f64>>::eval_into(
+            &comp,
+            &[0.0, 0.5, 1.0],
+            &[0.5],
+            &mut out,
+        );
+        assert!(
+            out.iter().all(|v| v.is_nan()),
+            "{method:?}: invalid OdeConfig should produce NaN sentinel without panicking, got {out:?}"
+        );
+    }
+}
+
+#[test]
+fn test_target10_prime_7x11_rl_flux_conservation() {
+    use rslmfit::deconv2d::{EdgePadding, RlDeconvConfig, richardson_lucy_2d};
+
+    let ny = 7_usize;
+    let nx = 11_usize;
+    let mut image = vec![0.0_f64; ny * nx];
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let dy = (iy as f64) - 3.0;
+            let dx = (ix as f64) - 5.0;
+            image[iy * nx + ix] = 40.0_f64.mul_add((-0.3 * dy.mul_add(dy, dx * dx)).exp(), 10.0);
+        }
+    }
+    let obs_sum: f64 = image.iter().sum();
+
+    let ky = 3_usize;
+    let kx = 3_usize;
+    let mut psf = vec![0.0_f64; ky * kx];
+    for qy in 0..ky {
+        for qx in 0..kx {
+            let dy = (qy as f64) - 1.0;
+            let dx = (qx as f64) - 1.0;
+            psf[qy * kx + qx] = (-0.5 * dy.mul_add(dy, dx * dx)).exp();
+        }
+    }
+    let psf_sum: f64 = psf.iter().sum();
+    for v in &mut psf {
+        *v /= psf_sum;
+    }
+
+    for padding in [EdgePadding::Clamp, EdgePadding::Zero] {
+        for accelerate in [false, true] {
+            let cfg = RlDeconvConfig::default()
+                .with_max_iter(15)
+                .with_tv(0.0, 1e-3)
+                .with_acceleration(accelerate)
+                .with_padding(padding);
+            let rep = richardson_lucy_2d(&image, ny, nx, &psf, ky, kx, &cfg)
+                .expect("valid prime 7x11 RL deconvolution");
+            assert_eq!(rep.ny, ny);
+            assert_eq!(rep.nx, nx);
+            assert!(
+                rep.image.iter().all(|&v| v.is_finite() && v >= 0.0),
+                "non-negative pixels violated ({padding:?}, accel={accelerate})"
+            );
+            let reblur_sum: f64 = rep.reblurred.iter().sum();
+            assert!(
+                (reblur_sum - obs_sum).abs() <= 1e-9 * obs_sum,
+                "prime 7x11 RL flux conservation violated ({padding:?}, accel={accelerate}): reblurred={reblur_sum} vs obs={obs_sum}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_target11_gp_duplicate_coordinates() {
+    use rslmfit::gp::{GaussianProcess, GpKernel, GpMean};
+
+    let x_dup = [1.0_f64, 1.0, 1.0, 2.0, 2.0, 2.0];
+    let y_dup = [0.5, 0.7, 0.6, 1.2, 1.1, 1.3];
+
+    for mean in [GpMean::Zero, GpMean::Constant, GpMean::LinearTrend] {
+        let gp = GaussianProcess::<1>::new(GpKernel::rbf(1.0, 1.0))
+            .with_mean(mean)
+            .with_noise(0.05, true)
+            .with_optimizer_budget(10, 0);
+        match gp.fit(&x_dup, &y_dup) {
+            Ok(fitted) => {
+                let pred = fitted.predict(&[0.5, 1.0, 1.5, 2.0]);
+                assert_eq!(pred.mean.len(), 4);
+                assert!(pred.mean.iter().all(|v| v.is_finite()));
+                assert!(pred.latent_variance.iter().all(|&v| v.is_finite() && v >= 0.0));
+                assert!(pred.obs_variance.iter().all(|&v| v.is_finite() && v >= 0.0));
+            }
+            Err(e) => {
+                assert!(!format!("{e}").is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn arbtest_t09_ode_and_pde() {
+    arbtest::arbtest(fuzz_ode_and_pde).budget(arbtest_budget());
+}
+
+#[test]
+fn arbtest_t10_deconv2d_and_baseline() {
+    arbtest::arbtest(fuzz_deconv2d_and_baseline).budget(arbtest_budget());
+}
+
+#[test]
+fn arbtest_t11_gaussian_process() {
+    arbtest::arbtest(fuzz_gaussian_process).budget(arbtest_budget());
 }
 
 // Note: promoted raw `CRASH_INPUT` byte arrays below depend on fuzz generator draw order and

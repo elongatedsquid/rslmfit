@@ -69,3 +69,24 @@ path = "fuzz_targets/solvers_and_smoothing.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ode_and_pde"
+path = "fuzz_targets/ode_and_pde.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deconv2d_and_baseline"
+path = "fuzz_targets/deconv2d_and_baseline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gaussian_process"
+path = "fuzz_targets/gaussian_process.rs"
+test = false
+doc = false
+bench = false
