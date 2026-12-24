@@ -504,12 +504,14 @@ mod tests {
     use crate::expr::Model;
     use crate::models::Linear;
     use crate::params::{Parameter, Parameters};
+    use crate::prior::Prior;
 
     use super::Trf;
 
-    /// Regression: huge coordinates near `1e188` overflow the normal matrix `J^T J` to `inf` so
-    /// the damped scaled TRF system contains non-finite entries; TRF must return `Err` instead of
-    /// panicking inside nalgebra's SVD.
+    /// Regression: huge coordinates near `1e188` overflow the normal matrix `J^T J` to `inf`
+    /// on the non-quadratic-prior path so the damped scaled TRF system contains non-finite
+    /// entries; TRF must return `Err(FitError::NonFiniteEvaluation)` instead of panicking inside
+    /// nalgebra's SVD.
     #[test]
     fn overflowing_damped_system_returns_error_instead_of_panicking() {
         let x = [1.0, 2.0, -6.0e187, 5.0e187];
@@ -527,10 +529,19 @@ mod tests {
             max_iter: 5,
             ..Trf::default()
         };
-        let res = model.fit(&params, &x, &y).solver(solver).run();
-        if let Ok(rep) = res {
-            assert!(rep.objective_cost().is_finite());
-            assert!(rep.params.iter().all(|(_, p)| p.value.is_finite()));
-        }
+        let res = model
+            .fit(&params, &x, &y)
+            .prior(Prior::StudentT {
+                param: "l_intercept".into(),
+                mean: 1.0,
+                scale: 1.0,
+                nu: 3.0,
+            })
+            .solver(solver)
+            .run();
+        assert!(
+            matches!(res, Err(crate::error::FitError::NonFiniteEvaluation)),
+            "expected NonFiniteEvaluation on overflowing TRF damped system, got {res:?}"
+        );
     }
 }

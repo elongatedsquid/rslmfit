@@ -603,24 +603,36 @@ mod tests {
 
     use super::VarPro;
 
-    /// Regression: huge coordinates near `1e188` overflow the linear basis matrix or reduced
-    /// nonlinear Gram matrix; VarPro must reject non-finite systems instead of panicking in SVD.
+    /// Regression: a narrow nonlinear feature (`sigma = 1e-188`) produces finite `~1e188`
+    /// Jacobian entries whose reduced nonlinear Gram matrix `J_vp^T J_vp` overflows to `inf`;
+    /// VarPro must return `Err(FitError::NonFiniteEvaluation)` instead of panicking in SVD.
     #[test]
     fn overflowing_systems_return_error_instead_of_panicking() {
-        let x = [0.0, 1.0, 2.0, -6.0e187, 5.0e187, 3.0];
-        let y = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-        let model = Model::leaf(Gaussian::new("g_")) + Model::leaf(Linear::new("l_"));
+        let x = [0.0, 1.0e-188, -1.0e-188, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
+        let y = [1.0, 2.0, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0];
+        let model = Model::leaf(Gaussian::new("g1_"))
+            + Model::leaf(Gaussian::new("g2_"))
+            + Model::leaf(Linear::new("l_"));
 
         for bounded_linear in [false, true] {
             let mut params = Parameters::new();
             params
-                .insert(Parameter::new("g_amplitude", 2.0))
+                .insert(Parameter::new("g1_amplitude", 2.0))
                 .expect("distinct");
             params
-                .insert(Parameter::new("g_center", 1.0))
+                .insert(Parameter::new("g1_center", 0.0))
                 .expect("distinct");
             params
-                .insert(Parameter::new("g_sigma", 1.0))
+                .insert(Parameter::new("g1_sigma", 1.0e-188))
+                .expect("distinct");
+            params
+                .insert(Parameter::new("g2_amplitude", 2.0))
+                .expect("distinct");
+            params
+                .insert(Parameter::new("g2_center", 1.0))
+                .expect("distinct");
+            params
+                .insert(Parameter::new("g2_sigma", 1.0))
                 .expect("distinct");
             let mut slope = Parameter::new("l_slope", 0.0);
             if bounded_linear {
@@ -636,10 +648,10 @@ mod tests {
                 ..VarPro::default()
             };
             let res = model.fit(&params, &x, &y).solver(solver).run();
-            if let Ok(rep) = res {
-                assert!(rep.objective_cost().is_finite());
-                assert!(rep.params.iter().all(|(_, p)| p.value.is_finite()));
-            }
+            assert!(
+                matches!(res, Err(crate::error::FitError::NonFiniteEvaluation)),
+                "bounded_linear={bounded_linear}: expected NonFiniteEvaluation on overflowing VarPro system, got {res:?}"
+            );
         }
     }
 }
