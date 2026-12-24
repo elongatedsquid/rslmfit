@@ -33,7 +33,7 @@ sequenceDiagram
     BOOT-->>USER: BootstrapResult (distributions · percentile & BCa CIs · BootstrapParamSummary)
 
     Note over USER,SLV: 4. Bayesian Goodman-Weare Ensemble MCMC & Dynamic NUTS HMC
-    USER->>MCMC: EnsembleSampler::sample_report(&report, &config) or NutsSampler::sample(&report, &config)
+    USER->>MCMC: EnsembleSampler::sample_report(&report, &x, &y, &weights) or NutsSampler::sample_report(&report, &x, &y, &weights)
     MCMC->>MCMC: Initialize walkers or dense Cholesky mass matrix from report.phi + cov_phi
     loop Goodman-Weare red-black stretch moves OR NUTS dual-averaging + Betancourt multinomial leapfrog trees
         MCMC->>MCMC: Evaluate exact log-posterior (+ exact gradient & log_jacobian_det_and_grad for NUTS)

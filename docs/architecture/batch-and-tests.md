@@ -31,9 +31,11 @@ flowchart TD
         L2["Layer 2: t02_serde_wire (all 54 Deserialize wire types & consumers) · t03_params_ties_priors (Tie DAGs · bijections · Prior AD/Hessian)"]
         L3["Layer 3: t04_models_components (all 37 models & adapters) · t05_dag_tape_operators (CSE · 1D/2D conv/bin/warp · linearity) · t06_tape_zero_alloc"]
         L4["Layer 4: t07_objectives_common (8 Objectives x 5 Weights x 5 Losses x Priors · analytic grad vs 4-pt FD · W-stat / Mills helpers) · t08_solvers_smoothing (12 solvers + AugmentedLagrangian + fit_auto_smooth totality · SparseJacobian/SparseLm, VarPro, NnlsLasso KKT, PoissonFisher differential checks)"]
-        ARB["Stable Runner: crates/rslmfit-fuzz-harnesses/tests/arbtest_suite.rs (cargo test --workspace)"]
+        L5["Layer 5: t09_ode_pde (Dopri5 vs StiffTrBdf2 · 1D/2D PDE AD vs FD & Neumann conservation) · t10_deconv2d_baseline (SNIP/arPLS · RL flux & non-negativity · FISTA · Wiener) · t11_gaussian_process (kernel algebra · analytic LOO-CV vs N-fold · FITC vs Exact · semiparametric)"]
+        L6["Layer 6: t12_global_inference (GlobalFit Schur vs stacked · MultiOutput/Complex · ExactOdr vs EffectiveVariance · Batch parity · FitReport HC0-HC3/bands/F-test/LRT/Kaastra · 1D/2D/derived profiles · 5 Bootstrap methods + BCa · EnsembleSampler · NutsSampler · compare_models · cross_validate)"]
+        ARB["Stable Runner: crates/rslmfit-fuzz-harnesses/tests/arbtest_suite.rs (cargo test --workspace · ALL_TARGETS short-slice totality)"]
         ZAF["Isolated Zero-Alloc Runners: tests/zero_alloc_fuzz.rs & fuzz/fuzz_targets/tape_zero_alloc.rs (CountingAlloc)"]
-        LIBF["Nightly Runner: fuzz/fuzz_targets/*.rs (excluded cargo-fuzz / libFuzzer workspace)"]
+        LIBF["Nightly Runner: fuzz/fuzz_targets/*.rs (12 excluded cargo-fuzz / libFuzzer binaries)"]
     end
 
     CFG --> FB --> TAPE
@@ -58,15 +60,21 @@ flowchart TD
     RNG --> L2
     RNG --> MGEN --> L3
     MGEN --> L4
+    RNG --> L5
+    RNG --> L6
     L1 --> ARB
     L2 --> ARB
     L3 --> ARB
     L4 --> ARB
+    L5 --> ARB
+    L6 --> ARB
     L3 --> ZAF
     L1 --> LIBF
     L2 --> LIBF
     L3 --> LIBF
     L4 --> LIBF
+    L5 --> LIBF
+    L6 --> LIBF
 ```
 
-> **Layer Roadmap**: Layers 1–4 (Targets 01–08) are implemented and active under both `cargo test --workspace` (`arbtest` + isolated `zero_alloc_fuzz`) and nightly `cargo +nightly fuzz`; Layers 5–6 (Targets 09–12) are specified in [`../superpowers/plans/2026-12-23-whole-project-fuzzing.md`](../superpowers/plans/2026-12-23-whole-project-fuzzing.md).
+> **Coverage Status**: All 6 layers (12 targets, `t01`–`t12`) are implemented and active under both stable `cargo test --workspace` (`arbtest` + isolated `zero_alloc_fuzz`) and nightly `cargo +nightly fuzz`; see [`../superpowers/plans/2026-12-23-whole-project-fuzzing.md`](../superpowers/plans/2026-12-23-whole-project-fuzzing.md).

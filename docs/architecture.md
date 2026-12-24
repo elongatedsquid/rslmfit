@@ -67,8 +67,8 @@ flowchart TD
 
     subgraph FUZZ["6. Dual-Runner Verification & Fuzzing"]
         FHOOK["fuzz_internals.rs (opt-in fuzz-internals hidden white-box math hooks)"]
-        FHARN["crates/rslmfit-fuzz-harnesses (Two-Regime Unstructured targets t01..t08 · model_gen · stable arbtest & isolated zero_alloc_fuzz)"]
-        FCFUZZ["fuzz/ (excluded nightly cargo-fuzz / libFuzzer targets incl. isolated tape_zero_alloc)"]
+        FHARN["crates/rslmfit-fuzz-harnesses (Two-Regime Unstructured targets t01..t12 across Layers 1-6 · ALL_TARGETS · model_gen · stable arbtest & isolated zero_alloc_fuzz)"]
+        FCFUZZ["fuzz/ (excluded nightly cargo-fuzz / libFuzzer 12-binary workspace incl. isolated tape_zero_alloc)"]
     end
 
     subgraph DEPS["External Dependencies"]
