@@ -56,6 +56,10 @@ harness = false
 name = "ode_pde_deconv_gp"
 harness = false
 
+[[bench]]
+name = "specialized_fits"
+harness = false
+
 [lints.clippy]
 cargo = "warn"
 complexity = "deny"
