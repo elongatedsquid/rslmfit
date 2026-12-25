@@ -549,16 +549,16 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
             );
         };
 
-        let pack_ds_phi = |cd: &CompiledDataset<'a, X>, pg: &[f64], pl: &[f64]| -> Vec<f64> {
-            let mut v = vec![0.0_f64; cd.compiled.n_free()];
-            for &(ds_idx, g_idx) in &cd.global_col_map {
-                v[ds_idx] = pg[g_idx];
-            }
-            for (l_pos, &ds_idx) in cd.local_col_map.iter().enumerate() {
-                v[ds_idx] = pl[l_pos];
-            }
-            v
-        };
+        let pack_ds_phi_into =
+            |cd: &CompiledDataset<'a, X>, pg: &[f64], pl: &[f64], out: &mut [f64]| {
+                out.fill(0.0);
+                for &(ds_idx, g_idx) in &cd.global_col_map {
+                    out[ds_idx] = pg[g_idx];
+                }
+                for (l_pos, &ds_idx) in cd.local_col_map.iter().enumerate() {
+                    out[ds_idx] = pl[l_pos];
+                }
+            };
 
         let mut diag_g = vec![1.0_f64; p_g];
         let mut diag_l: Vec<Vec<f64>> = phi_l.iter().map(|v| vec![1.0_f64; v.len()]).collect();
@@ -569,27 +569,92 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
         let mut termination = TerminationReason::MaxIterations;
         let mut cost_history = Vec::new();
 
+        // Pre-allocate outer/inner LM workspaces once across all iterations.
+        let mut u_sum = DMatrix::<f64>::zeros(p_g, p_g);
+        let mut g_g_sum = DVector::<f64>::zeros(p_g);
+        let mut w_blocks: Vec<DMatrix<f64>> = c_datasets
+            .iter()
+            .map(|cd| DMatrix::<f64>::zeros(p_g, cd.local_col_map.len()))
+            .collect();
+        let mut v_blocks: Vec<DMatrix<f64>> = c_datasets
+            .iter()
+            .map(|cd| {
+                let pl = cd.local_col_map.len();
+                DMatrix::<f64>::zeros(pl, pl)
+            })
+            .collect();
+        let mut g_l_blocks: Vec<DVector<f64>> = c_datasets
+            .iter()
+            .map(|cd| DVector::<f64>::zeros(cd.local_col_map.len()))
+            .collect();
+        let mut jw_bufs: Vec<DMatrix<f64>> = c_datasets
+            .iter()
+            .map(|cd| DMatrix::<f64>::zeros(cd.x.len(), cd.compiled.n_free()))
+            .collect();
+        let mut rw_bufs: Vec<DVector<f64>> = c_datasets
+            .iter()
+            .map(|cd| DVector::<f64>::zeros(cd.x.len()))
+            .collect();
+        let mut h_bufs: Vec<DMatrix<f64>> = c_datasets
+            .iter()
+            .map(|cd| {
+                let pk = cd.compiled.n_free();
+                DMatrix::<f64>::zeros(pk, pk)
+            })
+            .collect();
+        let mut g_bufs: Vec<DVector<f64>> = c_datasets
+            .iter()
+            .map(|cd| DVector::<f64>::zeros(cd.compiled.n_free()))
+            .collect();
+        let mut phi_k_bufs: Vec<Vec<f64>> = c_datasets
+            .iter()
+            .map(|cd| vec![0.0_f64; cd.compiled.n_free()])
+            .collect();
+
+        let mut s_mat = DMatrix::<f64>::zeros(p_g, p_g);
+        let mut g_schur = DVector::<f64>::zeros(p_g);
+        let mut v_d_bufs: Vec<DMatrix<f64>> = c_datasets
+            .iter()
+            .map(|cd| {
+                let pl = cd.local_col_map.len();
+                DMatrix::<f64>::zeros(pl, pl)
+            })
+            .collect();
+        let mut v_inv_w: Vec<DMatrix<f64>> = c_datasets
+            .iter()
+            .map(|cd| DMatrix::<f64>::zeros(cd.local_col_map.len(), p_g))
+            .collect();
+        let mut v_inv_g: Vec<DVector<f64>> = c_datasets
+            .iter()
+            .map(|cd| DVector::<f64>::zeros(cd.local_col_map.len()))
+            .collect();
+        let mut d_l: Vec<DVector<f64>> = c_datasets
+            .iter()
+            .map(|cd| DVector::<f64>::zeros(cd.local_col_map.len()))
+            .collect();
+        let mut phi_g_try = vec![0.0_f64; p_g];
+        let mut phi_l_try: Vec<Vec<f64>> = phi_l.iter().map(|v| vec![0.0_f64; v.len()]).collect();
+
         for iter in 0..self.max_iter {
             niter = iter + 1;
 
-            let mut u_sum = DMatrix::<f64>::zeros(p_g, p_g);
-            let mut g_g_sum = DVector::<f64>::zeros(p_g);
-            let mut w_blocks: Vec<DMatrix<f64>> = Vec::with_capacity(k_count);
-            let mut v_blocks: Vec<DMatrix<f64>> = Vec::with_capacity(k_count);
-            let mut g_l_blocks: Vec<DVector<f64>> = Vec::with_capacity(k_count);
+            u_sum.fill(0.0);
+            g_g_sum.fill(0.0);
             let mut total_cost = 0.0_f64;
 
             for k in 0..k_count {
                 let cd = &c_datasets[k];
                 let m_k = cd.x.len();
-                let phi_k = pack_ds_phi(cd, &phi_g, &phi_l[k]);
                 let p_k = cd.compiled.n_free();
+                pack_ds_phi_into(cd, &phi_g, &phi_l[k], &mut phi_k_bufs[k]);
                 let _ = cd
                     .compiled
-                    .eval_and_jacobian(&mut scratches[k], cd.x, &phi_k)?;
+                    .eval_and_jacobian(&mut scratches[k], cd.x, &phi_k_bufs[k])?;
                 nfev += 1;
-                let mut jw_k = DMatrix::<f64>::zeros(m_k, p_k);
-                let mut rw_k = DVector::<f64>::zeros(m_k);
+                let jw_k = &mut jw_bufs[k];
+                let rw_k = &mut rw_bufs[k];
+                jw_k.fill(0.0);
+                rw_k.fill(0.0);
                 let ds_prob = FitProblem {
                     x: cd.x,
                     y: cd.y,
@@ -608,25 +673,29 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                     &ds_prob,
                     &cd.compiled,
                     &scratches[k],
-                    &mut jw_k,
-                    &mut rw_k,
+                    jw_k,
+                    rw_k,
                 )?;
-                let mut h_k = jw_k.transpose() * &jw_k;
-                let mut g_k = jw_k.transpose() * &rw_k;
+                let h_k = &mut h_bufs[k];
+                let g_k = &mut g_bufs[k];
+                h_k.gemm_tr(1.0, jw_k, jw_k, 0.0);
+                g_k.gemv_tr(1.0, jw_k, rw_k, 0.0);
                 if !cd.local_priors.is_empty() {
                     total_cost += add_priors_normal_equations(
                         &cd.local_priors,
                         cd.compiled.mapping(),
                         &scratches[k],
-                        &mut h_k,
-                        &mut g_k,
+                        h_k,
+                        g_k,
                     )?;
                 }
 
-                let p_lk = cd.local_col_map.len();
-                let mut w_k = DMatrix::<f64>::zeros(p_g, p_lk);
-                let mut v_k = DMatrix::<f64>::zeros(p_lk, p_lk);
-                let mut g_lk = DVector::<f64>::zeros(p_lk);
+                let w_k = &mut w_blocks[k];
+                let v_k = &mut v_blocks[k];
+                let g_lk = &mut g_l_blocks[k];
+                w_k.fill(0.0);
+                v_k.fill(0.0);
+                g_lk.fill(0.0);
 
                 for &(di, gi) in &cd.global_col_map {
                     g_g_sum[gi] += g_k[di];
@@ -643,9 +712,6 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                         v_k[(li, lj)] = h_k[(di, dj)];
                     }
                 }
-                w_blocks.push(w_k);
-                v_blocks.push(v_k);
-                g_l_blocks.push(g_lk);
             }
 
             // Add global priors to (u_sum, g_g_sum, total_cost)
@@ -722,37 +788,32 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                     break;
                 }
 
-                let mut s_mat = u_sum.clone();
+                s_mat.copy_from(&u_sum);
                 for j in 0..p_g {
                     s_mat[(j, j)] += (lambda * diag_g[j]) * diag_g[j];
                 }
-                let mut g_schur = g_g_sum.clone();
-                let mut v_inv_w: Vec<DMatrix<f64>> = Vec::with_capacity(k_count);
-                let mut v_inv_g: Vec<DVector<f64>> = Vec::with_capacity(k_count);
+                g_schur.copy_from(&g_g_sum);
 
                 let mut schur_ok = true;
                 for k in 0..k_count {
                     let p_lk = v_blocks[k].nrows();
                     if p_lk == 0 {
-                        v_inv_w.push(DMatrix::zeros(0, p_g));
-                        v_inv_g.push(DVector::zeros(0));
                         continue;
                     }
-                    let mut v_d = v_blocks[k].clone();
+                    v_d_bufs[k].copy_from(&v_blocks[k]);
                     for j in 0..p_lk {
-                        v_d[(j, j)] += (lambda * diag_l[k][j]) * diag_l[k][j];
+                        v_d_bufs[k][(j, j)] += (lambda * diag_l[k][j]) * diag_l[k][j];
                     }
-                    let Some(chol) = v_d.cholesky() else {
+                    let Some(chol) = v_d_bufs[k].clone().cholesky() else {
                         schur_ok = false;
                         break;
                     };
-                    let wt = w_blocks[k].transpose();
-                    let vi_wt = chol.solve(&wt);
-                    let vi_gl = chol.solve(&g_l_blocks[k]);
-                    s_mat -= &w_blocks[k] * &vi_wt;
-                    g_schur -= &w_blocks[k] * &vi_gl;
-                    v_inv_w.push(vi_wt);
-                    v_inv_g.push(vi_gl);
+                    w_blocks[k].transpose_to(&mut v_inv_w[k]);
+                    chol.solve_mut(&mut v_inv_w[k]);
+                    v_inv_g[k].copy_from(&g_l_blocks[k]);
+                    chol.solve_mut(&mut v_inv_g[k]);
+                    s_mat.gemm(-1.0, &w_blocks[k], &v_inv_w[k], 1.0);
+                    g_schur.gemv(-1.0, &w_blocks[k], &v_inv_g[k], 1.0);
                 }
 
                 if !schur_ok {
@@ -767,12 +828,10 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                     continue;
                 };
 
-                let mut d_l: Vec<DVector<f64>> = Vec::with_capacity(k_count);
                 for k in 0..k_count {
-                    if v_blocks[k].nrows() == 0 {
-                        d_l.push(DVector::zeros(0));
-                    } else {
-                        d_l.push(&v_inv_g[k] - &v_inv_w[k] * &d_g);
+                    if v_blocks[k].nrows() > 0 {
+                        d_l[k].copy_from(&v_inv_g[k]);
+                        d_l[k].gemv(-1.0, &v_inv_w[k], &d_g, 1.0);
                     }
                 }
 
@@ -792,27 +851,23 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                     break;
                 }
 
-                let phi_g_try: Vec<f64> = phi_g
-                    .iter()
-                    .zip(d_g.iter())
-                    .map(|(&p0, &dp)| p0 + dp)
-                    .collect();
-                let phi_l_try: Vec<Vec<f64>> = (0..k_count)
-                    .map(|k| {
-                        phi_l[k]
-                            .iter()
-                            .zip(d_l[k].iter())
-                            .map(|(&p0, &dp)| p0 + dp)
-                            .collect()
-                    })
-                    .collect();
+                for j in 0..p_g {
+                    phi_g_try[j] = phi_g[j] + d_g[j];
+                }
+                for k in 0..k_count {
+                    for (dst, (&p0, &dp)) in
+                        phi_l_try[k].iter_mut().zip(phi_l[k].iter().zip(d_l[k].iter()))
+                    {
+                        *dst = p0 + dp;
+                    }
+                }
 
                 let mut cost_try = 0.0_f64;
                 let mut eval_ok = true;
                 for k in 0..k_count {
                     let cd = &c_datasets[k];
-                    let phi_k = pack_ds_phi(cd, &phi_g_try, &phi_l_try[k]);
-                    let Ok(vals_k) = cd.compiled.eval(&mut scratches[k], cd.x, &phi_k) else {
+                    pack_ds_phi_into(cd, &phi_g_try, &phi_l_try[k], &mut phi_k_bufs[k]);
+                    let Ok(vals_k) = cd.compiled.eval(&mut scratches[k], cd.x, &phi_k_bufs[k]) else {
                         eval_ok = false;
                         break;
                     };
@@ -872,8 +927,8 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
 
                 if actual_red > 0.0 && pred_red > 0.0 {
                     let rho = actual_red / pred_red;
-                    phi_g = phi_g_try;
-                    phi_l = phi_l_try;
+                    std::mem::swap(&mut phi_g, &mut phi_g_try);
+                    std::mem::swap(&mut phi_l, &mut phi_l_try);
                     let factor = (1.0 - (2.0f64 * rho + -1.0).powi(3)).max(1.0 / 3.0);
                     lambda = (lambda * factor).max(1e-15);
                     nu = 2.0;
@@ -916,11 +971,12 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
         for k in 0..k_count {
             let cd = &c_datasets[k];
             let m_k = cd.x.len();
-            let phi_k = pack_ds_phi(cd, &phi_g, &phi_l[k]);
+            pack_ds_phi_into(cd, &phi_g, &phi_l[k], &mut phi_k_bufs[k]);
+            let phi_k = &phi_k_bufs[k];
             let p_k = cd.compiled.n_free();
             let _ = cd
                 .compiled
-                .eval_and_jacobian(&mut scratches[k], cd.x, &phi_k)?;
+                .eval_and_jacobian(&mut scratches[k], cd.x, phi_k)?;
             let mut jw_k = DMatrix::<f64>::zeros(m_k, p_k);
             let mut rw_k = DVector::<f64>::zeros(m_k);
             let ds_prob = FitProblem {

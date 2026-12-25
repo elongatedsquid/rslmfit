@@ -852,19 +852,18 @@ impl EnsembleSampler {
             }
         }
 
-        // Flatten samples across walkers and steps.
+        // Compute per-parameter summaries, split-Rhat, and ESS directly from walker_traces
+        // before moving draws into `samples` (avoids cloning every draw Vec).
         let n_draws = walker_traces.iter().map(Vec::len).sum::<usize>();
-        let mut samples = Vec::with_capacity(n_draws);
-        for trace in &walker_traces {
-            for draw in trace {
-                samples.push(draw.clone());
-            }
-        }
-
-        // Compute per-parameter summaries, split-Rhat, and ESS.
         let mut summaries = BTreeMap::new();
+        let mut col = Vec::with_capacity(n_draws);
         for (j, name) in report.param_names.iter().enumerate() {
-            let mut col: Vec<f64> = samples.iter().map(|s| s[j]).collect();
+            col.clear();
+            for trace in &walker_traces {
+                for draw in trace {
+                    col.push(draw[j]);
+                }
+            }
             let mean = col.iter().sum::<f64>() / (col.len().max(1) as f64);
             let var = if col.len() > 1 {
                 col.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>()
@@ -898,6 +897,12 @@ impl EnsembleSampler {
                     ess,
                 },
             );
+        }
+
+        // Flatten samples across walkers and steps by moving draw Vecs without cloning.
+        let mut samples = Vec::with_capacity(n_draws);
+        for mut trace in walker_traces {
+            samples.append(&mut trace);
         }
 
         let acceptance_fraction = if total_proposals > 0 {

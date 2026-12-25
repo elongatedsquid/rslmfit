@@ -378,19 +378,81 @@ fn is_uturn(u_minus: &[f64], r_minus: &[f64], u_plus: &[f64], r_plus: &[f64]) ->
     dot_minus <= 0.0 || dot_plus <= 0.0
 }
 
+const INLINE_DIM: usize = 16;
+
+/// Stack-resident parameter vector for `p <= 16` with transparent heap fallback,
+/// eliminating per-leapfrog-step heap allocations inside NUTS binary trees.
+#[expect(
+    variant_size_differences,
+    reason = "inline fast-path intentionally stores up to 16 f64s on the stack to avoid heap allocation"
+)]
+#[derive(Clone)]
+enum SmallF64Vec {
+    Inline { len: usize, data: [f64; INLINE_DIM] },
+    Heap(Vec<f64>),
+}
+
+impl SmallF64Vec {
+    #[inline]
+    fn zeros(n: usize) -> Self {
+        if n <= INLINE_DIM {
+            Self::Inline {
+                len: n,
+                data: [0.0; INLINE_DIM],
+            }
+        } else {
+            Self::Heap(vec![0.0; n])
+        }
+    }
+
+    #[inline]
+    fn from_slice(src: &[f64]) -> Self {
+        let n = src.len();
+        if n <= INLINE_DIM {
+            let mut data = [0.0; INLINE_DIM];
+            data[..n].copy_from_slice(src);
+            Self::Inline { len: n, data }
+        } else {
+            Self::Heap(src.to_vec())
+        }
+    }
+}
+
+impl std::ops::Deref for SmallF64Vec {
+    type Target = [f64];
+
+    #[inline]
+    fn deref(&self) -> &[f64] {
+        match self {
+            Self::Inline { len, data } => &data[..*len],
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+impl std::ops::DerefMut for SmallF64Vec {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [f64] {
+        match self {
+            Self::Inline { len, data } => &mut data[..*len],
+            Self::Heap(v) => v,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PhaseState {
-    u: Vec<f64>,
-    r: Vec<f64>,
-    grad: Vec<f64>,
+    u: SmallF64Vec,
+    r: SmallF64Vec,
+    grad: SmallF64Vec,
     lp: f64,
 }
 
 struct SubtreeResult {
     minus: PhaseState,
     plus: PhaseState,
-    prop_u: Vec<f64>,
-    prop_grad: Vec<f64>,
+    prop_u: SmallF64Vec,
+    prop_grad: SmallF64Vec,
     prop_lp: f64,
     log_weight: f64,
     stop: bool,
@@ -409,13 +471,13 @@ fn leapfrog_step<X: Copy + Send + Sync + 'static>(
 ) -> PhaseState {
     let p = state.u.len();
     let half_dt = 0.5 * dt;
-    let mut r_half = vec![0.0_f64; p];
-    let mut u_new = vec![0.0_f64; p];
+    let mut r_half = SmallF64Vec::zeros(p);
+    let mut u_new = SmallF64Vec::zeros(p);
     for j in 0..p {
         r_half[j] = half_dt * state.grad[j] + state.r[j];
         u_new[j] = dt * r_half[j] + state.u[j];
     }
-    let mut grad_new = vec![0.0_f64; p];
+    let mut grad_new = SmallF64Vec::zeros(p);
     let lp_new = post.log_prob_and_grad(&u_new, scratch, work, &mut grad_new);
     let mut r_new = r_half;
     if lp_new.is_finite() {
@@ -548,7 +610,7 @@ fn find_reasonable_epsilon<X: Copy + Send + Sync + 'static>(
     let p = init.u.len();
     let mut eps = 1.0 / ((p.max(1) as f64).powf(0.25));
     let mut start = init.clone();
-    for rj in &mut start.r {
+    for rj in start.r.iter_mut() {
         *rj = rng.next_normal();
     }
     let h0 = kinetic_energy(&start.r) - start.lp;
@@ -819,9 +881,9 @@ impl NutsSampler {
             }
 
             let init_state = PhaseState {
-                u: u_cur.clone(),
-                r: vec![0.0_f64; p],
-                grad: grad_cur.clone(),
+                u: SmallF64Vec::from_slice(&u_cur),
+                r: SmallF64Vec::zeros(p),
+                grad: SmallF64Vec::from_slice(&grad_cur),
                 lp: lp_cur,
             };
             let eps0 =
@@ -858,16 +920,16 @@ impl NutsSampler {
                     log_eps_bar.exp().clamp(1e-6, 10.0)
                 };
 
-                let mut r0 = vec![0.0_f64; p];
-                for rj in &mut r0 {
+                let mut r0 = SmallF64Vec::zeros(p);
+                for rj in r0.iter_mut() {
                     *rj = rng.next_normal();
                 }
                 let h0 = kinetic_energy(&r0) - lp_cur;
 
                 let mut minus = PhaseState {
-                    u: u_cur.clone(),
-                    r: r0.clone(),
-                    grad: grad_cur.clone(),
+                    u: SmallF64Vec::from_slice(&u_cur),
+                    r: r0,
+                    grad: SmallF64Vec::from_slice(&grad_cur),
                     lp: lp_cur,
                 };
                 let mut plus = minus.clone();
@@ -913,8 +975,8 @@ impl NutsSampler {
                         // Biased progressive multinomial transition (Betancourt 2017)
                         let accept_prob = (sub.log_weight - main_lw).exp().min(1.0);
                         if rng.next_f64() < accept_prob {
-                            u_cur = sub.prop_u;
-                            grad_cur = sub.prop_grad;
+                            u_cur.copy_from_slice(&sub.prop_u);
+                            grad_cur.copy_from_slice(&sub.prop_grad);
                             lp_cur = sub.prop_lp;
                         }
                     }
