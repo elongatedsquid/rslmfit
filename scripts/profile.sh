@@ -180,12 +180,12 @@ if [[ "$MODE" == "all" || "$MODE" == "perf" ]]; then
             PERF_DATA="$OUT_DIR/$t.perf.data"
             PERF_TXT="$OUT_DIR/$t.perf.txt"
             if perf record -e "$PERF_EVENT" -F 997 --call-graph "$CALL_GRAPH" -o "$PERF_DATA" -- "$BIN" "${BENCH_ARGS[@]}" >/dev/null 2>"$OUT_DIR/$t.perf.stderr"; then
-                perf report --stdio --no-children --sort=overhead,symbol -i "$PERF_DATA" 2>/dev/null | head -n 60 > "$PERF_TXT"
+                perf report --stdio --no-children --sort=overhead,symbol -i "$PERF_DATA" > "$PERF_TXT" 2>/dev/null || true
                 {
                     echo "### \`$t\`"
                     echo ""
                     echo '```text'
-                    grep -E '^[[:space:]]+[0-9]+\.[0-9]+%' "$PERF_TXT" | head -n 15 || true
+                    awk '/^[[:space:]]+[0-9]+\.[0-9]+%/ { print; if (++n >= 15) exit }' "$PERF_TXT"
                     echo '```'
                     echo ""
                 } >> "$SUMMARY"
