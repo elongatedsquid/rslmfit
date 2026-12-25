@@ -370,7 +370,7 @@ fn main() {
         runner.run_checked("bspline_1d", true, scale.pick(20, 60, 150), || {
             eval_all_tape_modes(&c1, &mut sc1, &x1d, &phi1, &vel1)
         });
-        runner.run_checked("audit_tensor_bspline_2d", false, scale.pick(20, 60, 150), || {
+        runner.run_checked("tensor_bspline_2d", true, scale.pick(20, 60, 150), || {
             eval_all_tape_modes(&c_tbs, &mut sc_tbs, &xy, &phi_tbs, &vel_tbs)
         });
     }
@@ -444,7 +444,7 @@ fn main() {
         runner.run_checked("fixed_curve_pchip", true, scale.pick(30, 80, 200), || {
             eval_all_tape_modes(&c_curve, &mut sc_curve, &x1d, &phi_curve, &vel_curve)
         });
-        runner.run_checked("audit_warp_x", false, scale.pick(20, 60, 150), || {
+        runner.run_checked("warp_x", true, scale.pick(20, 60, 150), || {
             eval_all_tape_modes(&c_warp, &mut sc_warp, &x1d, &phi_warp, &vel_warp)
         });
         runner.run_checked("integrate_bins_1d", true, scale.pick(20, 60, 150), || {
@@ -452,10 +452,10 @@ fn main() {
             let b = eval_all_tape_modes(&c_edges, &mut sc_edges, &bins, &phi_edges, &vel_edges);
             a + b
         });
-        runner.run_checked("audit_convolve_1d_fft", false, scale.pick(15, 40, 100), || {
+        runner.run_checked("convolve_1d_fft", true, scale.pick(15, 40, 100), || {
             eval_all_tape_modes(&c_cf, &mut sc_cf, &x1d, &phi_cf, &vel_cf)
         });
-        runner.run_checked("audit_convolve_1d_quad", false, scale.pick(15, 40, 100), || {
+        runner.run_checked("convolve_1d_quad", true, scale.pick(15, 40, 100), || {
             eval_all_tape_modes(&c_cq, &mut sc_cq, &x1d, &phi_cq, &vel_cq)
         });
     }
@@ -497,7 +497,7 @@ fn main() {
         let bins2 = bin_intervals_2d(&ex, &ey).unwrap();
         let mut sc_bins2 = EvalScratch::new(&c_bins2, bins2.len());
 
-        runner.run_checked("audit_convolve_2d_fft", false, scale.pick(10, 30, 80), || {
+        runner.run_checked("convolve_2d_fft", true, scale.pick(10, 30, 80), || {
             eval_all_tape_modes(&c_fft2, &mut sc_fft2, &xy, &phi_fft2, &vel_fft2)
         });
         runner.run_checked("integrate_bins_2d", true, scale.pick(10, 30, 80), || {

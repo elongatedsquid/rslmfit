@@ -593,6 +593,11 @@ struct ConvolveScratch {
     fft_a: Vec<(f64, f64)>,
     fft_b: Vec<(f64, f64)>,
     fft_c: Vec<(f64, f64)>,
+    f_ext_buf: Vec<f64>,
+    f_jac_buf: Vec<f64>,
+    sig_jets: Vec<Jet2>,
+    ker_jets: Vec<Jet2>,
+    k_jets: Vec<Jet2>,
 }
 
 impl ConvolveScratch {
@@ -608,6 +613,11 @@ impl ConvolveScratch {
             fft_a: Vec::new(),
             fft_b: Vec::new(),
             fft_c: Vec::new(),
+            f_ext_buf: Vec::new(),
+            f_jac_buf: Vec::new(),
+            sig_jets: vec![Jet2::constant(0.0); sig.n_free()],
+            ker_jets: vec![Jet2::constant(0.0); ker.n_free()],
+            k_jets: Vec::new(),
         }
     }
 }
@@ -976,8 +986,10 @@ impl Component<f64> for Convolve1D {
                 self.return_scratch(sc);
                 return false;
             };
-            let f_ext_vec = f_ext.to_vec();
-            let f_jac_vec = f_jac_ext.to_vec();
+            sc.f_ext_buf.clear();
+            sc.f_ext_buf.extend_from_slice(f_ext);
+            sc.f_jac_buf.clear();
+            sc.f_jac_buf.extend_from_slice(f_jac_ext);
 
             let n_fft = (l_sig + n_q - 1).next_power_of_two().max(2);
             sc.fft_a.resize(n_fft, (0.0, 0.0));
@@ -985,7 +997,7 @@ impl Component<f64> for Convolve1D {
             sc.fft_c.resize(n_fft, (0.0, 0.0));
             sc.fft_a.fill((0.0, 0.0));
             sc.fft_b.fill((0.0, 0.0));
-            for (t, &fv) in f_ext_vec.iter().enumerate() {
+            for (t, &fv) in sc.f_ext_buf.iter().enumerate() {
                 sc.fft_a[t] = (fv, 0.0);
             }
             for q in 0..n_q {
@@ -1008,7 +1020,7 @@ impl Component<f64> for Convolve1D {
             // Signal parameter Jacobian columns: IFFT(FFT(df / dtheta_s) * H)
             for (s_col, &slot) in self.sig_param_map.iter().enumerate() {
                 sc.fft_c.fill((0.0, 0.0));
-                let src = &f_jac_vec[s_col * l_sig..(s_col + 1) * l_sig];
+                let src = &sc.f_jac_buf[s_col * l_sig..(s_col + 1) * l_sig];
                 for (t, &jv) in src.iter().enumerate() {
                     sc.fft_c[t] = (jv, 0.0);
                 }
@@ -1098,29 +1110,34 @@ impl Component<f64> for Convolve1D {
             return true;
         }
         let mut sc = self.checkout_scratch();
-        let sig_jets: Vec<Jet2> = self.sig_param_map.iter().map(|&s| local_jets[s]).collect();
-        let ker_jets: Vec<Jet2> = self.ker_param_map.iter().map(|&s| local_jets[s]).collect();
+        for (dst, &s) in sc.sig_jets.iter_mut().zip(self.sig_param_map.iter()) {
+            *dst = local_jets[s];
+        }
+        for (dst, &s) in sc.ker_jets.iter_mut().zip(self.ker_param_map.iter()) {
+            *dst = local_jets[s];
+        }
 
         let Some(k_jets_slice) = self.kernel_compiled.eval_unconstrained_jets(
             &mut sc.ker_sc,
             &self.u_grid,
-            &ker_jets,
+            &sc.ker_jets,
         ) else {
             self.return_scratch(sc);
             return false;
         };
-        let k_jets = k_jets_slice.to_vec();
+        sc.k_jets.clear();
+        sc.k_jets.extend_from_slice(k_jets_slice);
 
         sc.x_work.resize(m, 0.0);
         for (q, &uq) in self.u_grid.iter().enumerate() {
-            let wk_jet = Jet2::constant(self.weights[q]) * k_jets[q];
+            let wk_jet = Jet2::constant(self.weights[q]) * sc.k_jets[q];
             for (dst, &xi) in sc.x_work.iter_mut().zip(x.iter()) {
                 *dst = xi - uq;
             }
             let Some(f_jets) = self.signal_compiled.eval_unconstrained_jets(
                 &mut sc.sig_sc,
                 &sc.x_work,
-                &sig_jets,
+                &sc.sig_jets,
             ) else {
                 self.return_scratch(sc);
                 return false;
@@ -1542,6 +1559,14 @@ struct WarpScratch {
     u_buf: Vec<f64>,
     coord_jac: Vec<f64>,
     df_du: Vec<f64>,
+    outer_jets: Vec<Jet2>,
+    coord_jets: Vec<Jet2>,
+    u_jets: Vec<Jet2>,
+    f0: Vec<Jet2>,
+    u_plus: Vec<f64>,
+    u_minus: Vec<f64>,
+    hs: Vec<f64>,
+    fp: Vec<Jet2>,
 }
 
 /// Domain-warped composition $h(x; \theta_f, \theta_g) = f(g(x; \theta_g); \theta_f)$.
@@ -1642,6 +1667,14 @@ impl<X: Copy + Send + Sync + 'static> WarpX<X> {
                 u_buf: Vec::new(),
                 coord_jac: Vec::new(),
                 df_du: Vec::new(),
+                outer_jets: vec![Jet2::constant(0.0); self.outer_compiled.n_free()],
+                coord_jets: vec![Jet2::constant(0.0); self.coord_compiled.n_free()],
+                u_jets: Vec::new(),
+                f0: Vec::new(),
+                u_plus: Vec::new(),
+                u_minus: Vec::new(),
+                hs: Vec::new(),
+                fp: Vec::new(),
             })
     }
 
@@ -1803,34 +1836,40 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for WarpX<X> {
             return true;
         }
         let mut sc = self.checkout();
-        let outer_jets: Vec<Jet2> = self.outer_param_map.iter().map(|&s| local_jets[s]).collect();
-        let coord_jets: Vec<Jet2> = self.coord_param_map.iter().map(|&s| local_jets[s]).collect();
+        for (dst, &s) in sc.outer_jets.iter_mut().zip(self.outer_param_map.iter()) {
+            *dst = local_jets[s];
+        }
+        for (dst, &s) in sc.coord_jets.iter_mut().zip(self.coord_param_map.iter()) {
+            *dst = local_jets[s];
+        }
 
         let Some(u_jets_slice) = self.coord_compiled.eval_unconstrained_jets(
             &mut sc.coord_sc,
             x,
-            &coord_jets,
+            &sc.coord_jets,
         ) else {
             self.checkin(sc);
             return false;
         };
-        let u_jets = u_jets_slice.to_vec();
+        sc.u_jets.clear();
+        sc.u_jets.extend_from_slice(u_jets_slice);
         sc.u_buf.clear();
-        sc.u_buf.extend(u_jets.iter().map(|j| j.val));
+        sc.u_buf.extend(sc.u_jets.iter().map(|j| j.val));
 
         let Some(f0_slice) = self.outer_compiled.eval_unconstrained_jets(
             &mut sc.outer_sc,
             &sc.u_buf,
-            &outer_jets,
+            &sc.outer_jets,
         ) else {
             self.checkin(sc);
             return false;
         };
-        let f0 = f0_slice.to_vec();
+        sc.f0.clear();
+        sc.f0.extend_from_slice(f0_slice);
 
         // Fast path when coordinate tangent is stationary (u1 == 0 and u2 == 0 everywhere)
-        if u_jets.iter().all(|uj| uj.d1 == 0.0 && uj.d2 == 0.0) {
-            out.copy_from_slice(&f0);
+        if sc.u_jets.iter().all(|uj| uj.d1 == 0.0 && uj.d2 == 0.0) {
+            out.copy_from_slice(&sc.f0);
             self.checkin(sc);
             return true;
         }
@@ -1856,9 +1895,9 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for WarpX<X> {
             0.0
         };
         let eps = f64::EPSILON.powf(0.25); // ~1.2e-4 optimal second-derivative step
-        let mut u_plus = Vec::with_capacity(m);
-        let mut u_minus = Vec::with_capacity(m);
-        let mut hs = Vec::with_capacity(m);
+        sc.u_plus.clear();
+        sc.u_minus.clear();
+        sc.hs.clear();
         for &ui in &sc.u_buf {
             let base = if span_scale > 0.0 {
                 ui.abs().max(span_scale)
@@ -1868,38 +1907,39 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for WarpX<X> {
                 1.0
             };
             let h = eps * base.max(1e-30);
-            hs.push(h);
-            u_plus.push(ui + h);
-            u_minus.push(ui - h);
+            sc.hs.push(h);
+            sc.u_plus.push(ui + h);
+            sc.u_minus.push(ui - h);
         }
         let Some(fp_slice) = self.outer_compiled.eval_unconstrained_jets(
             &mut sc.outer_sc,
-            &u_plus,
-            &outer_jets,
+            &sc.u_plus,
+            &sc.outer_jets,
         ) else {
             self.checkin(sc);
             return false;
         };
-        let fp = fp_slice.to_vec();
+        sc.fp.clear();
+        sc.fp.extend_from_slice(fp_slice);
         let Some(fm_slice) = self.outer_compiled.eval_unconstrained_jets(
             &mut sc.outer_sc,
-            &u_minus,
-            &outer_jets,
+            &sc.u_minus,
+            &sc.outer_jets,
         ) else {
             self.checkin(sc);
             return false;
         };
 
         for i in 0..m {
-            let h = hs[i];
+            let h = sc.hs[i];
             let fu = sc.df_du[i];
-            let fuu = (2.0f64 * -f0[i].val + fp[i].val + fm_slice[i].val) / (h * h);
-            let fut = (fp[i].d1 - fm_slice[i].d1) / (2.0 * h);
-            let u1 = u_jets[i].d1;
-            let u2 = u_jets[i].d2;
-            let d1 = fu * u1 + f0[i].d1;
-            let d2 = fu * u2 + fuu * u1 * u1 + (2.0 * fut) * u1 + f0[i].d2;
-            out[i] = Jet2::new(f0[i].val, d1, d2);
+            let fuu = (2.0f64 * -sc.f0[i].val + sc.fp[i].val + fm_slice[i].val) / (h * h);
+            let fut = (sc.fp[i].d1 - fm_slice[i].d1) / (2.0 * h);
+            let u1 = sc.u_jets[i].d1;
+            let u2 = sc.u_jets[i].d2;
+            let d1 = fu * u1 + sc.f0[i].d1;
+            let d2 = fu * u2 + fuu * u1 * u1 + (2.0 * fut) * u1 + sc.f0[i].d2;
+            out[i] = Jet2::new(sc.f0[i].val, d1, d2);
         }
         self.checkin(sc);
         true
@@ -2171,6 +2211,11 @@ struct Convolve2DScratch {
     fft_b: Vec<(f64, f64)>,
     fft_c: Vec<(f64, f64)>,
     col_tmp: Vec<(f64, f64)>,
+    f_ext_buf: Vec<f64>,
+    f_jac_buf: Vec<f64>,
+    sig_jets: Vec<Jet2>,
+    ker_jets: Vec<Jet2>,
+    k_jets: Vec<Jet2>,
 }
 
 impl Convolve2DScratch {
@@ -2187,6 +2232,11 @@ impl Convolve2DScratch {
             fft_b: Vec::new(),
             fft_c: Vec::new(),
             col_tmp: Vec::new(),
+            f_ext_buf: Vec::new(),
+            f_jac_buf: Vec::new(),
+            sig_jets: vec![Jet2::constant(0.0); sig.n_free()],
+            ker_jets: vec![Jet2::constant(0.0); ker.n_free()],
+            k_jets: Vec::new(),
         }
     }
 }
@@ -2603,8 +2653,10 @@ impl Component<[f64; 2]> for Convolve2D {
                 self.checkin(sc);
                 return false;
             };
-            let f_ext_vec = f_ext.to_vec();
-            let f_jac_vec = f_jac_ext.to_vec();
+            sc.f_ext_buf.clear();
+            sc.f_ext_buf.extend_from_slice(f_ext);
+            sc.f_jac_buf.clear();
+            sc.f_jac_buf.extend_from_slice(f_jac_ext);
 
             let n_fft_x = (lx + self.n_u - 1).next_power_of_two().max(2);
             let n_fft_y = (ly + self.n_v - 1).next_power_of_two().max(2);
@@ -2618,7 +2670,7 @@ impl Component<[f64; 2]> for Convolve2D {
                 let src_off = ty * lx;
                 let dst_off = ty * n_fft_x;
                 for tx in 0..lx {
-                    sc.fft_a[dst_off + tx] = (f_ext_vec[src_off + tx], 0.0);
+                    sc.fft_a[dst_off + tx] = (sc.f_ext_buf[src_off + tx], 0.0);
                 }
             }
             for qv in 0..self.n_v {
@@ -2664,7 +2716,7 @@ impl Component<[f64; 2]> for Convolve2D {
             // Signal parameter Jacobian columns
             for (s_col, &slot) in self.sig_param_map.iter().enumerate() {
                 sc.fft_c.fill((0.0, 0.0));
-                let src = &f_jac_vec[s_col * l_tot..(s_col + 1) * l_tot];
+                let src = &sc.f_jac_buf[s_col * l_tot..(s_col + 1) * l_tot];
                 for ty in 0..ly {
                     let src_off = ty * lx;
                     let dst_off = ty * n_fft_x;
@@ -2797,29 +2849,34 @@ impl Component<[f64; 2]> for Convolve2D {
             return true;
         }
         let mut sc = self.checkout();
-        let sig_jets: Vec<Jet2> = self.sig_param_map.iter().map(|&s| local_jets[s]).collect();
-        let ker_jets: Vec<Jet2> = self.ker_param_map.iter().map(|&s| local_jets[s]).collect();
+        for (dst, &s) in sc.sig_jets.iter_mut().zip(self.sig_param_map.iter()) {
+            *dst = local_jets[s];
+        }
+        for (dst, &s) in sc.ker_jets.iter_mut().zip(self.ker_param_map.iter()) {
+            *dst = local_jets[s];
+        }
 
         let Some(k_jets_slice) = self.kernel_compiled.eval_unconstrained_jets(
             &mut sc.ker_sc,
             &self.uv_grid,
-            &ker_jets,
+            &sc.ker_jets,
         ) else {
             self.checkin(sc);
             return false;
         };
-        let k_jets = k_jets_slice.to_vec();
+        sc.k_jets.clear();
+        sc.k_jets.extend_from_slice(k_jets_slice);
 
         sc.xy_work.resize(m, [0.0, 0.0]);
         for (q, &[uq, vq]) in self.uv_grid.iter().enumerate() {
-            let wk_jet = Jet2::constant(self.weights_2d[q]) * k_jets[q];
+            let wk_jet = Jet2::constant(self.weights_2d[q]) * sc.k_jets[q];
             for (dst, &[xi, yi]) in sc.xy_work.iter_mut().zip(xy.iter()) {
                 *dst = [xi - uq, yi - vq];
             }
             let Some(f_jets) = self.signal_compiled.eval_unconstrained_jets(
                 &mut sc.sig_sc,
                 &sc.xy_work,
-                &sig_jets,
+                &sc.sig_jets,
             ) else {
                 self.checkin(sc);
                 return false;

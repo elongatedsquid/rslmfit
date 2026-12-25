@@ -981,12 +981,19 @@ impl CompiledModel<f64> {
 
         // General tape: propagate (val, df/du) through all tape registers so mixed expressions
         // combining PCHIP FixedCurve templates and smooth models remain knot-exact!
-        let mut reg_d = vec![0.0_f64; self.n_regs * m];
-        let mut u_p1 = vec![0.0_f64; m];
-        let mut u_m1 = vec![0.0_f64; m];
-        let mut u_p2 = vec![0.0_f64; m];
-        let mut u_m2 = vec![0.0_f64; m];
-        let mut hs = vec![0.0_f64; m];
+        scratch.ensure_len(self, m);
+        scratch.df_du_reg_d.resize(self.n_regs * m, 0.0);
+        scratch.df_du_reg_d[..self.n_regs * m].fill(0.0);
+        scratch.df_du_u_p1.resize(m, 0.0);
+        scratch.df_du_u_m1.resize(m, 0.0);
+        scratch.df_du_u_p2.resize(m, 0.0);
+        scratch.df_du_u_m2.resize(m, 0.0);
+        scratch.df_du_hs.resize(m, 0.0);
+        scratch.df_du_fp1.resize(m, 0.0);
+        scratch.df_du_fm1.resize(m, 0.0);
+        scratch.df_du_fp2.resize(m, 0.0);
+        scratch.df_du_fm2.resize(m, 0.0);
+
         let u_min = u.iter().copied().fold(f64::INFINITY, f64::min);
         let u_max = u.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let span_scale = if u_min.is_finite() && u_max.is_finite() && u_max > u_min {
@@ -1004,20 +1011,15 @@ impl CompiledModel<f64> {
                 1.0
             };
             let h = eps4 * base.max(1e-30);
-            hs[i] = h;
-            u_p1[i] = u[i] + h;
-            u_m1[i] = u[i] - h;
-            u_p2[i] = 2.0f64 * h + u[i];
-            u_m2[i] = (-2.0f64) * h + u[i];
+            scratch.df_du_hs[i] = h;
+            scratch.df_du_u_p1[i] = u[i] + h;
+            scratch.df_du_u_m1[i] = u[i] - h;
+            scratch.df_du_u_p2[i] = 2.0f64 * h + u[i];
+            scratch.df_du_u_m2[i] = (-2.0f64) * h + u[i];
         }
 
-        scratch.ensure_len(self, m);
         self.mapping
             .decode_values(phi, &mut scratch.theta, &mut scratch.tie_f64);
-        let mut fp1 = vec![0.0_f64; m];
-        let mut fm1 = vec![0.0_f64; m];
-        let mut fp2 = vec![0.0_f64; m];
-        let mut fm2 = vec![0.0_f64; m];
 
         for &op in &self.ops {
             match op {
@@ -1028,7 +1030,7 @@ impl CompiledModel<f64> {
                         scratch.local_params[slot] = scratch.theta[pi];
                     }
                     let dst_v = &mut scratch.reg_vals[dst_reg * m..(dst_reg + 1) * m];
-                    let dst_d = &mut reg_d[dst_reg * m..(dst_reg + 1) * m];
+                    let dst_d = &mut scratch.df_du_reg_d[dst_reg * m..(dst_reg + 1) * m];
                     if !leaf.component.eval_x_deriv_into(
                         u,
                         &scratch.local_params[..k],
@@ -1036,11 +1038,20 @@ impl CompiledModel<f64> {
                         dst_d,
                     ) {
                         let lp = &scratch.local_params[..k];
+                        let u_p1 = &scratch.df_du_u_p1[..m];
+                        let u_m1 = &scratch.df_du_u_m1[..m];
+                        let u_p2 = &scratch.df_du_u_p2[..m];
+                        let u_m2 = &scratch.df_du_u_m2[..m];
+                        let hs = &scratch.df_du_hs[..m];
+                        let fp1 = &mut scratch.df_du_fp1[..m];
+                        let fm1 = &mut scratch.df_du_fm1[..m];
+                        let fp2 = &mut scratch.df_du_fp2[..m];
+                        let fm2 = &mut scratch.df_du_fm2[..m];
                         leaf.component.eval_into(u, lp, dst_v);
-                        leaf.component.eval_into(&u_p1, lp, &mut fp1);
-                        leaf.component.eval_into(&u_m1, lp, &mut fm1);
-                        leaf.component.eval_into(&u_p2, lp, &mut fp2);
-                        leaf.component.eval_into(&u_m2, lp, &mut fm2);
+                        leaf.component.eval_into(u_p1, lp, fp1);
+                        leaf.component.eval_into(u_m1, lp, fm1);
+                        leaf.component.eval_into(u_p2, lp, fp2);
+                        leaf.component.eval_into(u_m2, lp, fm2);
                         for i in 0..m {
                             // 4th-order Richardson stencil: (-f(+2h) + 8 f(+h) - 8 f(-h) + f(-2h)) / (12 h)
                             let d4 = (8.0f64 * (fp1[i] - fm1[i]) + fm2[i] - fp2[i])
@@ -1057,7 +1068,7 @@ impl CompiledModel<f64> {
                     for v in &mut scratch.reg_vals[reg * m..(reg + 1) * m] {
                         *v = -*v;
                     }
-                    for d in &mut reg_d[reg * m..(reg + 1) * m] {
+                    for d in &mut scratch.df_du_reg_d[reg * m..(reg + 1) * m] {
                         *d = -*d;
                     }
                 }
@@ -1066,7 +1077,9 @@ impl CompiledModel<f64> {
                         scratch
                             .reg_vals
                             .copy_within(src_reg * m..(src_reg + 1) * m, dst_reg * m);
-                        reg_d.copy_within(src_reg * m..(src_reg + 1) * m, dst_reg * m);
+                        scratch
+                            .df_du_reg_d
+                            .copy_within(src_reg * m..(src_reg + 1) * m, dst_reg * m);
                     }
                 }
                 TapeOp::Binary {
@@ -1077,7 +1090,7 @@ impl CompiledModel<f64> {
                     let (vl, vr) = scratch.reg_vals.split_at_mut(rhs_reg * m);
                     let u_v = &mut vl[lhs_reg * m..(lhs_reg + 1) * m];
                     let v_v = &vr[..m];
-                    let (dl, dr) = reg_d.split_at_mut(rhs_reg * m);
+                    let (dl, dr) = scratch.df_du_reg_d.split_at_mut(rhs_reg * m);
                     let u_d = &mut dl[lhs_reg * m..(lhs_reg + 1) * m];
                     let v_d = &dr[..m];
                     match op {
@@ -1110,7 +1123,7 @@ impl CompiledModel<f64> {
                 }
             }
         }
-        df_du_out.copy_from_slice(&reg_d[..m]);
+        df_du_out.copy_from_slice(&scratch.df_du_reg_d[..m]);
         if df_du_out.iter().any(|v| !v.is_finite()) {
             return Err(FitError::NonFiniteEvaluation);
         }
@@ -1246,6 +1259,17 @@ pub struct EvalScratch {
     pub(crate) reg_jets: Vec<Jet2>,
     pub(crate) fd_plus: Vec<f64>,
     pub(crate) fd_minus: Vec<f64>,
+    // Lazily sized scratch buffers for `eval_df_du` (zero overhead when unused).
+    df_du_reg_d: Vec<f64>,
+    df_du_u_p1: Vec<f64>,
+    df_du_u_m1: Vec<f64>,
+    df_du_u_p2: Vec<f64>,
+    df_du_u_m2: Vec<f64>,
+    df_du_hs: Vec<f64>,
+    df_du_fp1: Vec<f64>,
+    df_du_fm1: Vec<f64>,
+    df_du_fp2: Vec<f64>,
+    df_du_fm2: Vec<f64>,
 }
 
 impl EvalScratch {
@@ -1276,6 +1300,16 @@ impl EvalScratch {
             reg_jets: vec![Jet2::constant(0.0); n_regs * n_points],
             fd_plus: vec![0.0; n_points],
             fd_minus: vec![0.0; n_points],
+            df_du_reg_d: Vec::new(),
+            df_du_u_p1: Vec::new(),
+            df_du_u_m1: Vec::new(),
+            df_du_u_p2: Vec::new(),
+            df_du_u_m2: Vec::new(),
+            df_du_hs: Vec::new(),
+            df_du_fp1: Vec::new(),
+            df_du_fm1: Vec::new(),
+            df_du_fp2: Vec::new(),
+            df_du_fm2: Vec::new(),
         }
     }
 

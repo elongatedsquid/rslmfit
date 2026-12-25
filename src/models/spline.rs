@@ -898,12 +898,35 @@ impl Component<[f64; 2]> for TensorBSpline2D {
         let dx = self.axis_x.degree;
         let dy = self.axis_y.degree;
         let nx = self.nx();
-        let mut bx = vec![0.0_f64; dx + 1];
-        let mut lx = vec![0.0_f64; dx + 1];
-        let mut rx = vec![0.0_f64; dx + 1];
-        let mut by = vec![0.0_f64; dy + 1];
-        let mut ly = vec![0.0_f64; dy + 1];
-        let mut ry = vec![0.0_f64; dy + 1];
+        let mut bx_stack = [0.0_f64; 16];
+        let mut lx_stack = [0.0_f64; 16];
+        let mut rx_stack = [0.0_f64; 16];
+        let mut by_stack = [0.0_f64; 16];
+        let mut ly_stack = [0.0_f64; 16];
+        let mut ry_stack = [0.0_f64; 16];
+        let mut bx_heap = Vec::new();
+        let mut lx_heap = Vec::new();
+        let mut rx_heap = Vec::new();
+        let mut by_heap = Vec::new();
+        let mut ly_heap = Vec::new();
+        let mut ry_heap = Vec::new();
+
+        let (bx, lx, rx): (&mut [f64], &mut [f64], &mut [f64]) = if dx < 16 {
+            (&mut bx_stack[..=dx], &mut lx_stack[..=dx], &mut rx_stack[..=dx])
+        } else {
+            bx_heap.resize(dx + 1, 0.0);
+            lx_heap.resize(dx + 1, 0.0);
+            rx_heap.resize(dx + 1, 0.0);
+            (&mut bx_heap, &mut lx_heap, &mut rx_heap)
+        };
+        let (by, ly, ry): (&mut [f64], &mut [f64], &mut [f64]) = if dy < 16 {
+            (&mut by_stack[..=dy], &mut ly_stack[..=dy], &mut ry_stack[..=dy])
+        } else {
+            by_heap.resize(dy + 1, 0.0);
+            ly_heap.resize(dy + 1, 0.0);
+            ry_heap.resize(dy + 1, 0.0);
+            (&mut by_heap, &mut ly_heap, &mut ry_heap)
+        };
 
         for (i, &[xi, yi]) in xy.iter().enumerate() {
             let (Some((sx, xe)), Some((sy, ye))) =
@@ -912,10 +935,8 @@ impl Component<[f64; 2]> for TensorBSpline2D {
                 out[i] = 0.0;
                 continue;
             };
-            self.axis_x
-                .eval_nonzero_basis(xe, sx, &mut bx, &mut lx, &mut rx);
-            self.axis_y
-                .eval_nonzero_basis(ye, sy, &mut by, &mut ly, &mut ry);
+            self.axis_x.eval_nonzero_basis(xe, sx, bx, lx, rx);
+            self.axis_y.eval_nonzero_basis(ye, sy, by, ly, ry);
             let x0 = sx - dx;
             let y0 = sy - dy;
             let mut sum = 0.0_f64;
@@ -945,12 +966,35 @@ impl Component<[f64; 2]> for TensorBSpline2D {
         let n_tot = self.n_basis();
         jac_col_major[..m * n_tot].fill(0.0);
 
-        let mut bx = vec![0.0_f64; dx + 1];
-        let mut lx = vec![0.0_f64; dx + 1];
-        let mut rx = vec![0.0_f64; dx + 1];
-        let mut by = vec![0.0_f64; dy + 1];
-        let mut ly = vec![0.0_f64; dy + 1];
-        let mut ry = vec![0.0_f64; dy + 1];
+        let mut bx_stack = [0.0_f64; 16];
+        let mut lx_stack = [0.0_f64; 16];
+        let mut rx_stack = [0.0_f64; 16];
+        let mut by_stack = [0.0_f64; 16];
+        let mut ly_stack = [0.0_f64; 16];
+        let mut ry_stack = [0.0_f64; 16];
+        let mut bx_heap = Vec::new();
+        let mut lx_heap = Vec::new();
+        let mut rx_heap = Vec::new();
+        let mut by_heap = Vec::new();
+        let mut ly_heap = Vec::new();
+        let mut ry_heap = Vec::new();
+
+        let (bx, lx, rx): (&mut [f64], &mut [f64], &mut [f64]) = if dx < 16 {
+            (&mut bx_stack[..=dx], &mut lx_stack[..=dx], &mut rx_stack[..=dx])
+        } else {
+            bx_heap.resize(dx + 1, 0.0);
+            lx_heap.resize(dx + 1, 0.0);
+            rx_heap.resize(dx + 1, 0.0);
+            (&mut bx_heap, &mut lx_heap, &mut rx_heap)
+        };
+        let (by, ly, ry): (&mut [f64], &mut [f64], &mut [f64]) = if dy < 16 {
+            (&mut by_stack[..=dy], &mut ly_stack[..=dy], &mut ry_stack[..=dy])
+        } else {
+            by_heap.resize(dy + 1, 0.0);
+            ly_heap.resize(dy + 1, 0.0);
+            ry_heap.resize(dy + 1, 0.0);
+            (&mut by_heap, &mut ly_heap, &mut ry_heap)
+        };
 
         for (i, &[xi, yi]) in xy.iter().enumerate() {
             let (Some((sx, xe)), Some((sy, ye))) =
@@ -959,10 +1003,8 @@ impl Component<[f64; 2]> for TensorBSpline2D {
                 out[i] = 0.0;
                 continue;
             };
-            self.axis_x
-                .eval_nonzero_basis(xe, sx, &mut bx, &mut lx, &mut rx);
-            self.axis_y
-                .eval_nonzero_basis(ye, sy, &mut by, &mut ly, &mut ry);
+            self.axis_x.eval_nonzero_basis(xe, sx, bx, lx, rx);
+            self.axis_y.eval_nonzero_basis(ye, sy, by, ly, ry);
             let x0 = sx - dx;
             let y0 = sy - dy;
             let mut sum = 0.0_f64;
@@ -984,12 +1026,35 @@ impl Component<[f64; 2]> for TensorBSpline2D {
         let dx = self.axis_x.degree;
         let dy = self.axis_y.degree;
         let nx = self.nx();
-        let mut bx = vec![0.0_f64; dx + 1];
-        let mut lx = vec![0.0_f64; dx + 1];
-        let mut rx = vec![0.0_f64; dx + 1];
-        let mut by = vec![0.0_f64; dy + 1];
-        let mut ly = vec![0.0_f64; dy + 1];
-        let mut ry = vec![0.0_f64; dy + 1];
+        let mut bx_stack = [0.0_f64; 16];
+        let mut lx_stack = [0.0_f64; 16];
+        let mut rx_stack = [0.0_f64; 16];
+        let mut by_stack = [0.0_f64; 16];
+        let mut ly_stack = [0.0_f64; 16];
+        let mut ry_stack = [0.0_f64; 16];
+        let mut bx_heap = Vec::new();
+        let mut lx_heap = Vec::new();
+        let mut rx_heap = Vec::new();
+        let mut by_heap = Vec::new();
+        let mut ly_heap = Vec::new();
+        let mut ry_heap = Vec::new();
+
+        let (bx, lx, rx): (&mut [f64], &mut [f64], &mut [f64]) = if dx < 16 {
+            (&mut bx_stack[..=dx], &mut lx_stack[..=dx], &mut rx_stack[..=dx])
+        } else {
+            bx_heap.resize(dx + 1, 0.0);
+            lx_heap.resize(dx + 1, 0.0);
+            rx_heap.resize(dx + 1, 0.0);
+            (&mut bx_heap, &mut lx_heap, &mut rx_heap)
+        };
+        let (by, ly, ry): (&mut [f64], &mut [f64], &mut [f64]) = if dy < 16 {
+            (&mut by_stack[..=dy], &mut ly_stack[..=dy], &mut ry_stack[..=dy])
+        } else {
+            by_heap.resize(dy + 1, 0.0);
+            ly_heap.resize(dy + 1, 0.0);
+            ry_heap.resize(dy + 1, 0.0);
+            (&mut by_heap, &mut ly_heap, &mut ry_heap)
+        };
 
         for (i, &[xi, yi]) in xy.iter().enumerate() {
             let (Some((sx, xe)), Some((sy, ye))) =
@@ -998,10 +1063,8 @@ impl Component<[f64; 2]> for TensorBSpline2D {
                 out[i] = Jet2::constant(0.0);
                 continue;
             };
-            self.axis_x
-                .eval_nonzero_basis(xe, sx, &mut bx, &mut lx, &mut rx);
-            self.axis_y
-                .eval_nonzero_basis(ye, sy, &mut by, &mut ly, &mut ry);
+            self.axis_x.eval_nonzero_basis(xe, sx, bx, lx, rx);
+            self.axis_y.eval_nonzero_basis(ye, sy, by, ly, ry);
             let x0 = sx - dx;
             let y0 = sy - dy;
             let mut v = 0.0_f64;
