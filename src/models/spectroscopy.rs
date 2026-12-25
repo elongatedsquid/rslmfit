@@ -930,9 +930,33 @@ impl Component<f64> for CrystalBall {
     }
 
     fn eval_into(&self, x: &[f64], p: &[f64], out: &mut [f64]) {
-        let pf = [p[0], p[1], p[2], p[3], p[4]];
-        for (xi, oi) in x.iter().zip(out.iter_mut()) {
-            *oi = crystal_ball_kernel(*xi, &pf);
+        let (amp, center, sigma, alpha, n) = (p[0], p[1], p[2], p[3], p[4]);
+        if !(amp.is_finite()
+            && center.is_finite()
+            && sigma.is_finite()
+            && sigma != 0.0
+            && alpha.is_finite()
+            && n.is_finite()
+            && n != 0.0)
+        {
+            let pf = [amp, center, sigma, alpha, n];
+            for (&xi, oi) in x.iter().zip(out.iter_mut()) {
+                *oi = crystal_ball_kernel(xi, &pf);
+            }
+            return;
+        }
+        let inv_sig = 1.0 / sigma;
+        let neg_alpha = -alpha;
+        let alpha_over_n = alpha / n;
+        let half_alpha2 = -0.5 * alpha * alpha;
+        for (&xi, oi) in x.iter().zip(out.iter_mut()) {
+            let z = (xi - center) * inv_sig;
+            *oi = if z > neg_alpha {
+                amp * (-0.5 * z * z).exp()
+            } else {
+                let t = -alpha_over_n * (alpha + z);
+                amp * (half_alpha2 - n * t.ln_1p()).exp()
+            };
         }
     }
 
@@ -943,7 +967,55 @@ impl Component<f64> for CrystalBall {
         out_val: &mut [f64],
         out_jac: &mut [f64],
     ) -> bool {
-        eval_jacobian_fixed::<5, _>(x, p, out_val, out_jac, crystal_ball_kernel);
+        let m = x.len();
+        let (amp, center, sigma, alpha, n) = (p[0], p[1], p[2], p[3], p[4]);
+        if !(amp.is_finite()
+            && center.is_finite()
+            && sigma.is_finite()
+            && sigma != 0.0
+            && alpha.is_finite()
+            && n.is_finite()
+            && n != 0.0)
+        {
+            eval_jacobian_fixed::<5, _>(x, p, out_val, out_jac, crystal_ball_kernel);
+            return true;
+        }
+        let inv_sig = 1.0 / sigma;
+        let neg_alpha = -alpha;
+        let alpha_over_n = alpha / n;
+        let half_alpha2 = -0.5 * alpha * alpha;
+        let (j_amp, rest) = out_jac.split_at_mut(m);
+        let (j_cen, rest) = rest.split_at_mut(m);
+        let (j_sig, rest) = rest.split_at_mut(m);
+        let (j_alp, j_n) = rest.split_at_mut(m);
+        for i in 0..m {
+            let z = (x[i] - center) * inv_sig;
+            if z > neg_alpha {
+                let e = (-0.5 * z * z).exp();
+                let val = amp * e;
+                let vz = val * z * inv_sig;
+                out_val[i] = val;
+                j_amp[i] = e;
+                j_cen[i] = vz;
+                j_sig[i] = vz * z;
+                j_alp[i] = 0.0;
+                j_n[i] = 0.0;
+            } else {
+                let w = alpha + z;
+                let t = -alpha_over_n * w;
+                let ln1p_t = t.ln_1p();
+                let e = (half_alpha2 - n * ln1p_t).exp();
+                let val = amp * e;
+                let inv_1pt = 1.0 / (1.0 + t);
+                let dz_coeff = -val * alpha * inv_1pt * inv_sig;
+                out_val[i] = val;
+                j_amp[i] = e;
+                j_cen[i] = dz_coeff;
+                j_sig[i] = dz_coeff * z;
+                j_alp[i] = val * ((alpha + w) * inv_1pt - alpha);
+                j_n[i] = val * (t * inv_1pt - ln1p_t);
+            }
+        }
         true
     }
 
@@ -1348,9 +1420,47 @@ impl Component<f64> for Hypermet {
     }
 
     fn eval_into(&self, x: &[f64], p: &[f64], out: &mut [f64]) {
-        let pf = [p[0], p[1], p[2], p[3], p[4], p[5]];
-        for (xi, oi) in x.iter().zip(out.iter_mut()) {
-            *oi = hypermet_kernel(*xi, &pf);
+        let (area, center, sigma, tail_frac, tau, step_amp) =
+            (p[0], p[1], p[2], p[3], p[4], p[5]);
+        if !(area.is_finite()
+            && center.is_finite()
+            && sigma.is_finite()
+            && sigma > 0.0
+            && tail_frac.is_finite()
+            && tau.is_finite()
+            && tau > 0.0
+            && step_amp.is_finite())
+        {
+            let pf = [area, center, sigma, tail_frac, tau, step_amp];
+            for (&xi, oi) in x.iter().zip(out.iter_mut()) {
+                *oi = hypermet_kernel(xi, &pf);
+            }
+            return;
+        }
+        let inv_sig = 1.0 / sigma;
+        let inv_tau = 1.0 / tau;
+        let inv_s2_sig = FRAC_1_SQRT_2 * inv_sig;
+        let inv_sqrt_2pi_sig = (0.5 * FRAC_2_SQRT_PI * FRAC_1_SQRT_2) * inv_sig;
+        let sig_over_s2_tau = sigma * FRAC_1_SQRT_2 * inv_tau;
+        let sig2_over_2tau2 = 0.5 * sigma * sigma * inv_tau * inv_tau;
+        let tail_pre = 0.5 * inv_tau;
+        let one_m_tf = 1.0 - tail_frac;
+        for (&xi, oi) in x.iter().zip(out.iter_mut()) {
+            let d = xi - center;
+            let z_step = d * inv_s2_sig;
+            let d_over_sig = d * inv_sig;
+            let g_exp = (-0.5 * d_over_sig * d_over_sig).exp();
+            let gauss = inv_sqrt_2pi_sig * g_exp;
+            let z_tail = z_step + sig_over_s2_tau;
+            let tail = if z_tail >= 0.0 {
+                tail_pre * g_exp * crate::special::erfcx(z_tail)
+            } else {
+                let u = d * inv_tau + sig2_over_2tau2;
+                tail_pre * u.exp() * crate::special::erfc(z_tail)
+            };
+            let peak = one_m_tf * gauss + tail_frac * tail;
+            let step = 0.5 * crate::special::erfc(z_step);
+            *oi = area * peak + step_amp * step;
         }
     }
 
@@ -1361,7 +1471,92 @@ impl Component<f64> for Hypermet {
         out_val: &mut [f64],
         out_jac: &mut [f64],
     ) -> bool {
-        eval_jacobian_fixed::<6, _>(x, p, out_val, out_jac, hypermet_kernel);
+        let m = x.len();
+        let (area, center, sigma, tail_frac, tau, step_amp) =
+            (p[0], p[1], p[2], p[3], p[4], p[5]);
+        if !(area.is_finite()
+            && center.is_finite()
+            && sigma.is_finite()
+            && sigma > 0.0
+            && tail_frac.is_finite()
+            && tau.is_finite()
+            && tau > 0.0
+            && step_amp.is_finite())
+        {
+            eval_jacobian_fixed::<6, _>(x, p, out_val, out_jac, hypermet_kernel);
+            return true;
+        }
+        let inv_sig = 1.0 / sigma;
+        let inv_tau = 1.0 / tau;
+        let inv_s2_sig = FRAC_1_SQRT_2 * inv_sig;
+        let inv_sqrt_2pi_sig = (0.5 * FRAC_2_SQRT_PI * FRAC_1_SQRT_2) * inv_sig;
+        let sig_over_tau = sigma * inv_tau;
+        let sig_over_s2_tau = sig_over_tau * FRAC_1_SQRT_2;
+        let sig2_over_tau2 = sig_over_tau * sig_over_tau;
+        let sig2_over_2tau2 = 0.5 * sig2_over_tau2;
+        let tail_pre = 0.5 * inv_tau;
+        let one_m_tf = 1.0 - tail_frac;
+        let a_gauss = area * one_m_tf;
+        let a_tail = area * tail_frac;
+
+        let (j_area, rest) = out_jac.split_at_mut(m);
+        let (j_cen, rest) = rest.split_at_mut(m);
+        let (j_sig, rest) = rest.split_at_mut(m);
+        let (j_tf, rest) = rest.split_at_mut(m);
+        let (j_tau, j_step) = rest.split_at_mut(m);
+
+        for i in 0..m {
+            let d = x[i] - center;
+            let z_step = d * inv_s2_sig;
+            let d_over_sig = d * inv_sig;
+            let d2_sig2 = d_over_sig * d_over_sig;
+            let g_exp = (-0.5 * d2_sig2).exp();
+            let gauss = inv_sqrt_2pi_sig * g_exp;
+            let d_gauss_d_mu = gauss * d_over_sig * inv_sig;
+            let d_gauss_d_sig = gauss * (d2_sig2 - 1.0) * inv_sig;
+
+            let step = 0.5 * crate::special::erfc(z_step);
+            // d/dmu [0.5 * erfc((x - mu)/(sqrt(2)*sigma))] = G(x; mu, sigma)
+            // d/dsigma [0.5 * erfc((x - mu)/(sqrt(2)*sigma))] = G(x; mu, sigma) * (x - mu)/sigma
+            let d_step_d_mu = gauss;
+            let d_step_d_sig = gauss * d_over_sig;
+
+            let z_tail = z_step + sig_over_s2_tau;
+            let (tail, d_tail_d_mu, d_tail_d_sig, d_tail_d_tau) = if z_tail >= 0.0 {
+                let e_x = crate::special::erfcx(z_tail);
+                let de_x = if z_tail > 20.0 {
+                    crate::special::erfcx_deriv(z_tail)
+                } else {
+                    (2.0 * z_tail).mul_add(e_x, -FRAC_2_SQRT_PI)
+                };
+                let t_base = tail_pre * g_exp;
+                let tail = t_base * e_x;
+                let t_de = t_base * de_x;
+                let d_mu = tail * (d_over_sig * inv_sig) - t_de * inv_s2_sig;
+                let d_sig = tail * (d2_sig2 * inv_sig)
+                    + t_de * (FRAC_1_SQRT_2 * inv_tau - z_step * inv_sig);
+                let d_tau = -tail * inv_tau - t_de * (sig_over_s2_tau * inv_tau);
+                (tail, d_mu, d_sig, d_tau)
+            } else {
+                let u = d * inv_tau + sig2_over_2tau2;
+                let tail = tail_pre * u.exp() * crate::special::erfc(z_tail);
+                let d_mu = (gauss - tail) * inv_tau;
+                let d_sig = tail * (sig_over_tau * inv_tau)
+                    + gauss * inv_tau * (d_over_sig - sig_over_tau);
+                let d_tau = -tail * inv_tau * (1.0 + d * inv_tau + sig2_over_tau2)
+                    + gauss * (sig2_over_tau2 * inv_tau);
+                (tail, d_mu, d_sig, d_tau)
+            };
+
+            let peak = one_m_tf * gauss + tail_frac * tail;
+            out_val[i] = area * peak + step_amp * step;
+            j_area[i] = peak;
+            j_cen[i] = a_gauss * d_gauss_d_mu + a_tail * d_tail_d_mu + step_amp * d_step_d_mu;
+            j_sig[i] = a_gauss * d_gauss_d_sig + a_tail * d_tail_d_sig + step_amp * d_step_d_sig;
+            j_tf[i] = area * (tail - gauss);
+            j_tau[i] = a_tail * d_tail_d_tau;
+            j_step[i] = step;
+        }
         true
     }
 
