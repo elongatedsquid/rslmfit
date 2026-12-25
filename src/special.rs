@@ -133,11 +133,7 @@ pub fn erfcx_deriv(x: f64) -> f64 {
     if x > 20.0 {
         let u = 1.0 / (x * x);
         // erfcx'(x) = -1/(sqrt(pi)*x^2) * (1 - 3/2 u + 15/4 u^2 - 105/8 u^3 + 945/16 u^4)
-        let poly = (945.0 / 16.0_f64)
-            .mul_add(u, -(105.0 / 8.0))
-            .mul_add(u, 15.0 / 4.0)
-            .mul_add(u, -1.5)
-            .mul_add(u, 1.0);
+        let poly = (((945.0 / 16.0_f64 * u - 105.0 / 8.0) * u + 15.0 / 4.0) * u - 1.5) * u + 1.0;
         -SQRT_PI_INV * u * poly
     } else {
         (2.0 * x).mul_add(erfcx(x), -FRAC_2_SQRT_PI)
@@ -153,11 +149,7 @@ pub fn erfcx_deriv2(x: f64) -> f64 {
     if x > 20.0 {
         let u = 1.0 / (x * x);
         // erfcx''(x) = 2/(sqrt(pi)*x^3) * (1 - 3 u + 45/4 u^2 - 105/2 u^3 + 4725/16 u^4)
-        let poly = (4725.0 / 16.0_f64)
-            .mul_add(u, -52.5)
-            .mul_add(u, 11.25)
-            .mul_add(u, -3.0)
-            .mul_add(u, 1.0);
+        let poly = (((4725.0 / 16.0_f64 * u - 52.5) * u + 11.25) * u - 3.0) * u + 1.0;
         FRAC_2_SQRT_PI * (u / x) * poly
     } else {
         let g0 = erfcx(x);
@@ -206,7 +198,7 @@ pub fn faddeeva_w(x: f64, y: f64) -> (f64, f64) {
         let scale = ax.max(y);
         let sx = ax / scale;
         let sy = y / scale;
-        let denom = sx.mul_add(sx, sy * sy) * scale;
+        let denom = (sx * sx + sy * sy) * scale;
         let re = SQRT_PI_INV * sy / denom;
         let mut im = SQRT_PI_INV * sx / denom;
         if x < 0.0 {
@@ -223,11 +215,12 @@ pub fn faddeeva_w(x: f64, y: f64) -> (f64, f64) {
         let (mut dr, mut di) = (ax, y);
         for k in (1..=24).rev() {
             let half_k = 0.5 * f64::from(k);
-            let norm2 = dr.mul_add(dr, di * di);
-            dr = ax - half_k * dr / norm2;
-            di = y + half_k * di / norm2;
+            let norm2 = dr * dr + di * di;
+            let inv_norm2 = half_k / norm2;
+            dr = ax - inv_norm2 * dr;
+            di = y + inv_norm2 * di;
         }
-        let norm2 = dr.mul_add(dr, di * di);
+        let norm2 = dr * dr + di * di;
         let mut re = SQRT_PI_INV * di / norm2;
         let mut im = SQRT_PI_INV * dr / norm2;
         if y == 0.0 {
@@ -249,6 +242,7 @@ pub fn faddeeva_w(x: f64, y: f64) -> (f64, f64) {
     let n_min = ((-6.8 - x) / H).floor() as i32 - 1;
     let n_max = ((6.8 - x) / H).ceil() as i32 + 1;
 
+    let y2 = y * y;
     let mut sum_re = 0.0_f64;
     let mut sum_im = 0.0_f64;
     for n in n_min..=n_max {
@@ -256,10 +250,9 @@ pub fn faddeeva_w(x: f64, y: f64) -> (f64, f64) {
         let t = x + u;
         let w_gauss = (-t * t).exp();
         // i / (-u + i*y) = (y - i*u) / (u^2 + y^2)
-        let denom = u.mul_add(u, y * y);
-        let factor = w_gauss / denom;
-        sum_re = factor.mul_add(y, sum_re);
-        sum_im = factor.mul_add(-u, sum_im);
+        let factor = w_gauss / (u * u + y2);
+        sum_re += factor * y;
+        sum_im -= factor * u;
     }
     sum_re *= H_OVER_PI;
     sum_im *= H_OVER_PI;
