@@ -48,6 +48,10 @@ harness = false
 name = "models_and_operators"
 harness = false
 
+[[bench]]
+name = "solvers_and_smoothing"
+harness = false
+
 [lints.clippy]
 cargo = "warn"
 complexity = "deny"
