@@ -253,8 +253,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                 };
                 if iter == 0 {
                     diag_scale[j] = if col_norm > 1e-30 { col_norm } else { 1.0 };
-                } else {
-                    diag_scale[j] = diag_scale[j].max(col_norm);
+                } else if col_norm > 1e-30 {
+                    diag_scale[j] = diag_scale[j].max(col_norm).min(col_norm * 1e6);
                 }
                 let at_lo = lo[j].is_finite()
                     && x[j] <= 1e-15f64 * lo[j].abs().max(1.0) + lo[j]
@@ -437,7 +437,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                     };
                     x.copy_from_slice(best_cand);
                     let factor = (1.0 - (2.0f64 * rho + -1.0).powi(3)).max(1.0 / 3.0);
-                    lambda = (lambda * factor).max(1e-15);
+                    lambda = (lambda * factor).max(1e-30);
                     nu = 2.0;
                     accepted = true;
 
@@ -543,5 +543,55 @@ mod tests {
             matches!(res, Err(crate::error::FitError::NonFiniteEvaluation)),
             "expected NonFiniteEvaluation on overflowing TRF damped system, got {res:?}"
         );
+    }
+
+    #[test]
+    fn powell_singular_converges_without_stalling_at_singular_jacobian() {
+        use crate::{ParamLinearity, ParamSpec, dual_component};
+
+        // Powell Singular (MGH #13): Jacobian is rank-deficient at the global optimum x* = 0.
+        let comp = dual_component!(
+            "ps_",
+            "PowellSingular",
+            [
+                ParamSpec::new("x1", 3.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x2", -1.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x3", 0.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x4", 1.0, ParamLinearity::Nonlinear),
+            ],
+            |x: f64, p| {
+                let idx = x as usize;
+                match idx {
+                    0 => p[0] + S::constant(10.0) * p[1],
+                    1 => S::constant(5.0_f64.sqrt()) * (p[2] - p[3]),
+                    2 => {
+                        let d = p[1] - S::constant(2.0) * p[2];
+                        d * d
+                    }
+                    _ => {
+                        let d = p[0] - p[3];
+                        S::constant(10.0_f64.sqrt()) * d * d
+                    }
+                }
+            }
+        );
+        let model = Model::leaf(comp);
+        let params = model.make_params().unwrap();
+        let x = [0.0, 1.0, 2.0, 3.0];
+        let y = [0.0; 4];
+
+        let rep = model
+            .fit(&params, &x, &y)
+            .solver(Trf::default().with_max_iter(500))
+            .run()
+            .unwrap();
+        assert!(
+            rep.converged(),
+            "expected Trf to converge on PowellSingular, got {:?} (niter={}, rss={:e})",
+            rep.termination,
+            rep.niter,
+            rep.rss
+        );
+        assert!(rep.rss < 1e-12, "expected rss < 1e-12, got {:e}", rep.rss);
     }
 }
