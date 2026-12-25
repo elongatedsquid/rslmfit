@@ -1926,59 +1926,34 @@ pub fn unconstrained_covariance_report<X: Copy + Send + Sync + 'static>(
     problem: &FitProblem<'_, X>,
 ) -> Result<Option<FitReport<X>>> {
     let mapping = &report.compiled.mapping;
-    let mut raw_params = report.params.clone();
     let mut any_bound = false;
+    let mut phi = Vec::with_capacity(mapping.free_to_param.len());
     for &param_idx in &mapping.free_to_param {
         let name = &mapping.names[param_idx];
-        let entry = raw_params
-            .get_mut(name.as_str())
-            .map_err(|_| FitError::UnknownParameter(name.clone()))?;
+        let entry = report
+            .params
+            .get(name.as_str())
+            .ok_or_else(|| FitError::UnknownParameter(name.clone()))?;
         any_bound |= entry.min.is_finite() || entry.max.is_finite();
-        entry.min = f64::NEG_INFINITY;
-        entry.max = f64::INFINITY;
-    }
-    if !any_bound {
-        return Ok(None);
-    }
-
-    let raw_compiled = report.compiled.source_model.compile(&raw_params)?;
-    if raw_compiled.n_free() != report.compiled.n_free()
-        || raw_compiled.mapping.names != mapping.names
-    {
-        return Err(FitError::InvalidConfig(
-            "bound-free tape does not match the fitted parameter layout",
-        ));
-    }
-    let mut phi = Vec::with_capacity(raw_compiled.n_free());
-    for &param_idx in &raw_compiled.mapping.free_to_param {
-        let name = &raw_compiled.mapping.names[param_idx];
-        let mut value = raw_params.value(name.as_str())?;
+        let mut value = entry.value;
         // Latent solvers approach a bound asymptotically (e.g. a tail fraction of 1e-30
         // for a bound at 0). Evaluate the information matrix exactly at the bound so that
         // parameters made unidentifiable by it (e.g. a tail slope when the tail fraction is
         // 0) give exactly-zero Jacobian columns and drop out of the pseudo-inverse instead
         // of being amplified from round-off-sized columns.
-        let entry = report
-            .params
-            .get(name.as_str())
-            .ok_or_else(|| FitError::UnknownParameter(name.clone()))?;
         for bound in [entry.min, entry.max] {
             if bound.is_finite() && (value - bound).abs() <= BOUND_SNAP_RTOL * bound.abs().max(1.0)
             {
                 value = bound;
             }
         }
-        if let crate::params::ParamRole::Free { transform, .. } =
-            raw_compiled.mapping.roles[param_idx]
-        {
-            phi.push(transform.to_latent(value));
-        }
+        phi.push(value);
     }
-    if phi.len() != raw_compiled.n_free() {
-        return Err(FitError::InvalidConfig(
-            "bound-free tape has non-free entries in free_to_param",
-        ));
+    if !any_bound {
+        return Ok(None);
     }
+
+    let raw_compiled = report.compiled.with_unbounded_free_params(phi.clone());
 
     let mut cov_problem = problem.clone();
     cov_problem.scale_covar = report.scale_covar;

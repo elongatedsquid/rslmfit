@@ -134,6 +134,21 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
         let mut derived_specs = Vec::new();
         let mut seen_derived = std::collections::HashSet::new();
         for leaf in &leaves {
+            let direct_specs = leaf.component.derived_specs();
+            if !direct_specs.is_empty() {
+                let pfx = leaf.component.prefix();
+                for &spec in direct_specs {
+                    let full_name = format!("{pfx}{}", spec.name);
+                    if seen_derived.insert(full_name.clone()) {
+                        derived_specs.push(CompiledDerivedSpec {
+                            full_name,
+                            param_indices: leaf.param_indices.clone(),
+                            spec,
+                        });
+                    }
+                }
+                continue;
+            }
             for bspec in leaf.component.bound_derived_specs() {
                 if !seen_derived.insert(bspec.full_name.clone()) {
                     continue;
@@ -169,6 +184,22 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
             is_additive,
             derived_specs,
         })
+    }
+
+    /// Clone this compiled tape with all free-parameter transforms replaced by
+    /// [`crate::params::BoundTransform::Unconstrained`] and `initial_phi` set to `phi_phys`.
+    ///
+    /// Avoids re-traversing the model DAG, rebuilding `ParamMapping`, and re-resolving
+    /// derived specs when computing unconstrained physical-space covariance reports.
+    pub(crate) fn with_unbounded_free_params(&self, phi_phys: Vec<f64>) -> Self {
+        let mut cloned = self.clone();
+        for role in &mut cloned.mapping.roles {
+            if let crate::params::ParamRole::Free { transform, .. } = role {
+                *transform = crate::params::BoundTransform::Unconstrained;
+            }
+        }
+        cloned.mapping.initial_phi = phi_phys;
+        cloned
     }
 
     /// Number of free (optimized) latent parameters `phi`.
