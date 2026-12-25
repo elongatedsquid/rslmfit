@@ -9,7 +9,7 @@ repository = "https://github.com/elongatedsquid/rslmfit"
 documentation = "https://docs.rs/rslmfit"
 keywords = ["curve-fitting", "optimization", "levenberg-marquardt", "spectroscopy", "autodiff"]
 categories = ["mathematics", "science", "algorithms"]
-exclude = ["crates/", "fuzz/", "docs/", ".licenses/"]
+exclude = ["crates/", "fuzz/", "docs/", ".licenses/", "benches/", "scripts/"]
 
 [workspace]
 members = [".", "crates/rslmfit-fuzz-harnesses"]
@@ -35,6 +35,14 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 serde_json = "1.0.154"
+
+[profile.profiling]
+inherits = "release"
+debug = true
+
+[[bench]]
+name = "zero_alloc_stress"
+harness = false
 
 [lints.clippy]
 cargo = "warn"
