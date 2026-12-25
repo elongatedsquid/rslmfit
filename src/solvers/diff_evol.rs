@@ -195,19 +195,15 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
             };
 
             #[cfg(feature = "parallel")]
-            {
+            if candidates.len().saturating_mul(m) >= 32_768 {
                 use rayon::prelude::*;
-                let _ = scratch;
-                candidates
+                return candidates
                     .par_iter()
                     .map_init(|| EvalScratch::new(compiled, m), eval_one)
-                    .collect()
+                    .collect();
             }
 
-            #[cfg(not(feature = "parallel"))]
-            {
-                candidates.iter().map(|c| eval_one(scratch, c)).collect()
-            }
+            candidates.iter().map(|c| eval_one(scratch, c)).collect()
         };
 
         let mut costs = eval_pop(&pop, scratch);

@@ -712,6 +712,16 @@ impl EnsembleSampler {
         let mut stopped_early = false;
         let mut steps_completed = cfg.n_steps;
 
+        // Avoid rayon work-stealing overhead and per-proposal EvalScratch churn on
+        // fine-grained walker evaluations; only fan out across threads when each
+        // half-step evaluates enough data points to amortize thread dispatch.
+        #[cfg(feature = "parallel")]
+        let use_parallel = half.saturating_mul(m) >= 32_768;
+        let mut seq_scratch = EvalScratch::new(&compiled, m);
+        let mut prop_buf = vec![0.0_f64; p];
+        let mut theta = vec![0.0_f64; n_total];
+        let mut tie_s = vec![0.0_f64; compiled.mapping().max_tie_arity.max(1)];
+
         for step in 0..cfg.n_steps {
             // Red-black two-half update: half 0 updates [0..half) using [half..n_walkers),
             // half 1 updates [half..n_walkers) using [0..half).
@@ -725,59 +735,94 @@ impl EnsembleSampler {
                     .seed
                     .wrapping_add(((step * 2 + phase + 1) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
 
-                let propose_one = |local_i: usize| -> (Vec<f64>, f64, bool) {
+                #[cfg(feature = "parallel")]
+                if use_parallel {
+                    let updates: Vec<(Option<Vec<f64>>, f64, bool)> = (0..half)
+                        .into_par_iter()
+                        .map_init(
+                            || (EvalScratch::new(&compiled, m), vec![0.0_f64; p]),
+                            |(scratch, prop), local_i| {
+                                let wi = active_start + local_i;
+                                let mut rng = McmcRng::new(
+                                    step_seed ^ ((wi as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                                );
+                                let partner = partner_start + rng.next_usize(half);
+                                let u = rng.next_f64();
+                                let z_sqrt = (a - 1.0) * u + 1.0;
+                                let z = (z_sqrt * z_sqrt) / a;
+
+                                for j in 0..p {
+                                    let pj = walkers[partner][j];
+                                    prop[j] = z * (walkers[wi][j] - pj) + pj;
+                                }
+
+                                let lp_prop = eval_log_prob(prop, scratch);
+                                let lp_curr = log_probs[wi];
+                                let log_acc = (pf - 1.0) * z.ln() + lp_prop - lp_curr;
+                                let accept = lp_prop.is_finite()
+                                    && (log_acc >= 0.0 || rng.next_f64().ln() < log_acc);
+                                if accept {
+                                    (Some(prop.clone()), lp_prop, true)
+                                } else {
+                                    (None, lp_curr, false)
+                                }
+                            },
+                        )
+                        .collect();
+
+                    for (local_i, (new_phi, new_lp, acc)) in updates.into_iter().enumerate() {
+                        let wi = active_start + local_i;
+                        if let Some(phi_acc) = new_phi {
+                            walkers[wi] = phi_acc;
+                            log_probs[wi] = new_lp;
+                        }
+                        total_proposals += 1;
+                        if acc {
+                            total_accepted += 1;
+                        }
+                    }
+                    continue;
+                }
+
+                // Zero-allocation in-place sequential half-step update.
+                let (first_half, second_half) = walkers.split_at_mut(half);
+                let (active_walkers, partner_walkers): (&mut [Vec<f64>], &[Vec<f64>]) =
+                    if phase == 0 {
+                        (first_half, second_half)
+                    } else {
+                        (second_half, first_half)
+                    };
+                for (local_i, active_w) in active_walkers.iter_mut().enumerate() {
                     let wi = active_start + local_i;
                     let mut rng = McmcRng::new(
                         step_seed ^ ((wi as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
                     );
-                    let partner = partner_start + rng.next_usize(half);
+                    let partner_local = rng.next_usize(half);
+                    let partner_w = &partner_walkers[partner_local];
                     let u = rng.next_f64();
                     let z_sqrt = (a - 1.0) * u + 1.0;
                     let z = (z_sqrt * z_sqrt) / a;
 
-                    let mut prop = vec![0.0_f64; p];
                     for j in 0..p {
-                        let pj = walkers[partner][j];
-                        prop[j] = z * (walkers[wi][j] - pj) + pj;
+                        let pj = partner_w[j];
+                        prop_buf[j] = z * (active_w[j] - pj) + pj;
                     }
 
-                    let mut scratch = EvalScratch::new(&compiled, m);
-                    let lp_prop = eval_log_prob(&prop, &mut scratch);
+                    let lp_prop = eval_log_prob(&prop_buf, &mut seq_scratch);
                     let lp_curr = log_probs[wi];
                     let log_acc = (pf - 1.0) * z.ln() + lp_prop - lp_curr;
                     let accept = lp_prop.is_finite()
                         && (log_acc >= 0.0 || rng.next_f64().ln() < log_acc);
-                    if accept {
-                        (prop, lp_prop, true)
-                    } else {
-                        (walkers[wi].clone(), lp_curr, false)
-                    }
-                };
-
-                #[cfg(feature = "parallel")]
-                let updates: Vec<(Vec<f64>, f64, bool)> =
-                    (0..half).into_par_iter().map(propose_one).collect();
-                #[cfg(not(feature = "parallel"))]
-                #[expect(
-                    clippy::needless_collect,
-                    reason = "propose_one borrows walkers immutably before active half is updated"
-                )]
-                let updates: Vec<(Vec<f64>, f64, bool)> = (0..half).map(propose_one).collect();
-
-                for (local_i, (new_phi, new_lp, acc)) in updates.into_iter().enumerate() {
-                    let wi = active_start + local_i;
-                    walkers[wi] = new_phi;
-                    log_probs[wi] = new_lp;
                     total_proposals += 1;
-                    if acc {
+                    if accept {
+                        active_w.copy_from_slice(&prop_buf);
+                        log_probs[wi] = lp_prop;
                         total_accepted += 1;
                     }
                 }
             }
 
             if step >= cfg.burn_in && (step - cfg.burn_in).is_multiple_of(cfg.thin) {
-                let mut theta = vec![0.0_f64; n_total];
-                let mut tie_s = vec![0.0_f64; compiled.mapping().max_tie_arity.max(1)];
                 for w in 0..n_walkers {
                     compiled
                         .mapping()
@@ -798,8 +843,6 @@ impl EnsembleSampler {
         // If stopped early during burn-in before any post-burn-in draw was recorded,
         // retain the final ensemble snapshot so callers still inspect valid current draws.
         if walker_traces.iter().all(Vec::is_empty) {
-            let mut theta = vec![0.0_f64; n_total];
-            let mut tie_s = vec![0.0_f64; compiled.mapping().max_tie_arity.max(1)];
             for w in 0..n_walkers {
                 compiled
                     .mapping()
