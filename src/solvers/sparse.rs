@@ -78,11 +78,19 @@ impl SparseJacobian {
             .take(self.nrows)
         {
             let (start, end) = (win[0], win[1]);
-            let mut acc = 0.0_f64;
-            for (&val, &col) in self.values[start..end]
-                .iter()
-                .zip(&self.col_idx[start..end])
-            {
+            let vals = &self.values[start..end];
+            let cols = &self.col_idx[start..end];
+            let (v_chunks, v_rem) = vals.as_chunks::<4>();
+            let (c_chunks, c_rem) = cols.as_chunks::<4>();
+            let (mut a0, mut a1, mut a2, mut a3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for (vc, cc) in v_chunks.iter().zip(c_chunks.iter()) {
+                a0 += vc[0] * x[cc[0]];
+                a1 += vc[1] * x[cc[1]];
+                a2 += vc[2] * x[cc[2]];
+                a3 += vc[3] * x[cc[3]];
+            }
+            let mut acc = (a0 + a1) + (a2 + a3);
+            for (&val, &col) in v_rem.iter().zip(c_rem.iter()) {
                 acc += val * x[col];
             }
             *yi = acc;
@@ -102,6 +110,36 @@ impl SparseJacobian {
                 .zip(&self.col_idx[start..end])
             {
                 x_out[col] += val * yi;
+            }
+        }
+    }
+
+    /// Compute $y = J^T (J x)$ in a single fused pass over CSR rows so each row's
+    /// values and column indices stay hot in L1 cache and no intermediate $m$-vector
+    /// is read or written.
+    pub fn jt_j_matvec(&self, x: &[f64], out: &mut [f64]) {
+        out.fill(0.0);
+        for win in self.row_ptr.windows(2).take(self.nrows) {
+            let (start, end) = (win[0], win[1]);
+            let vals = &self.values[start..end];
+            let cols = &self.col_idx[start..end];
+            let (v_chunks, v_rem) = vals.as_chunks::<4>();
+            let (c_chunks, c_rem) = cols.as_chunks::<4>();
+            let (mut a0, mut a1, mut a2, mut a3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for (vc, cc) in v_chunks.iter().zip(c_chunks.iter()) {
+                a0 += vc[0] * x[cc[0]];
+                a1 += vc[1] * x[cc[1]];
+                a2 += vc[2] * x[cc[2]];
+                a3 += vc[3] * x[cc[3]];
+            }
+            let mut acc = (a0 + a1) + (a2 + a3);
+            for (&val, &col) in v_rem.iter().zip(c_rem.iter()) {
+                acc += val * x[col];
+            }
+            if acc != 0.0 {
+                for (&val, &col) in vals.iter().zip(cols.iter()) {
+                    out[col] += val * acc;
+                }
             }
         }
     }
@@ -444,6 +482,26 @@ impl SparseLm {
     }
 }
 
+struct PcgWorkspace {
+    r: Vec<f64>,
+    z: Vec<f64>,
+    d: Vec<f64>,
+    a_d: Vec<f64>,
+    m_inv: Vec<f64>,
+}
+
+impl PcgWorkspace {
+    fn new(p: usize) -> Self {
+        Self {
+            r: vec![0.0; p],
+            z: vec![0.0; p],
+            d: vec![0.0; p],
+            a_d: vec![0.0; p],
+            m_inv: vec![1.0; p],
+        }
+    }
+}
+
 /// Solve $(J^T J + \lambda \operatorname{diag}(d^2)) x = b$ using Jacobi-preconditioned CG.
 #[allow(clippy::too_many_arguments)]
 fn pcg_solve(
@@ -454,42 +512,54 @@ fn pcg_solve(
     b: &[f64],
     cg_tol: f64,
     max_cg_iter: usize,
+    ws: &mut PcgWorkspace,
     x_out: &mut [f64],
 ) {
     let p = b.len();
-    let m = j_sparse.nrows;
     x_out.fill(0.0);
 
-    let mut r = b.to_vec();
-    let mut z = vec![0.0_f64; p];
-    let mut d = vec![0.0_f64; p];
-    let mut j_d = vec![0.0_f64; m];
-    let mut a_d = vec![0.0_f64; p];
-    let mut m_inv = vec![1.0_f64; p];
+    let r = &mut ws.r[..p];
+    let z = &mut ws.z[..p];
+    let d = &mut ws.d[..p];
+    let a_d = &mut ws.a_d[..p];
+    let m_inv = &mut ws.m_inv[..p];
 
+    r.copy_from_slice(b);
+
+    let mut b_norm2 = 0.0_f64;
+    let mut rz = 0.0_f64;
     for j in 0..p {
-        let diag_a = lambda * diag_scale[j] * diag_scale[j] + col_norms[j] * col_norms[j];
-        m_inv[j] = if diag_a > 1e-30 { 1.0 / diag_a } else { 1.0 };
-        z[j] = m_inv[j] * r[j];
-        d[j] = z[j];
+        let bj = b[j];
+        b_norm2 += bj * bj;
+        let ds = diag_scale[j];
+        let cn = col_norms[j];
+        let diag_a = lambda * ds * ds + cn * cn;
+        let inv = if diag_a > 1e-30 { 1.0 / diag_a } else { 1.0 };
+        m_inv[j] = inv;
+        let zj = inv * bj;
+        z[j] = zj;
+        d[j] = zj;
+        rz += bj * zj;
     }
 
-    let b_norm = b.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let b_norm = b_norm2.sqrt();
     if b_norm <= 1e-300 {
         return;
     }
     let tol = (cg_tol * b_norm).max(1e-14 * b_norm);
-    let mut rz: f64 = r.iter().zip(z.iter()).map(|(&ri, &zi)| ri * zi).sum();
+    let tol2 = tol * tol;
 
     for _ in 0..max_cg_iter.min(p.saturating_mul(2).max(20)) {
         // a_d = J^T (J d) + lambda * D^2 * d
-        j_sparse.matvec(&d, &mut j_d);
-        j_sparse.t_matvec(&j_d, &mut a_d);
+        j_sparse.jt_j_matvec(d, a_d);
+        let mut dad = 0.0_f64;
         for j in 0..p {
-            a_d[j] += (lambda * diag_scale[j] * diag_scale[j]) * d[j];
+            let ds = diag_scale[j];
+            let adj = a_d[j] + (lambda * ds * ds) * d[j];
+            a_d[j] = adj;
+            dad += d[j] * adj;
         }
 
-        let dad: f64 = d.iter().zip(a_d.iter()).map(|(&di, &adi)| di * adi).sum();
         if !dad.is_finite() || dad <= 1e-300 {
             break;
         }
@@ -497,16 +567,18 @@ fn pcg_solve(
         let mut r_norm2 = 0.0_f64;
         for j in 0..p {
             x_out[j] += alpha * d[j];
-            r[j] += alpha * -a_d[j];
-            r_norm2 += r[j] * r[j];
+            let rj = r[j] - alpha * a_d[j];
+            r[j] = rj;
+            r_norm2 += rj * rj;
         }
-        if r_norm2.sqrt() <= tol {
+        if r_norm2 <= tol2 {
             break;
         }
         let mut rz_next = 0.0_f64;
         for j in 0..p {
-            z[j] = m_inv[j] * r[j];
-            rz_next += r[j] * z[j];
+            let zj = m_inv[j] * r[j];
+            z[j] = zj;
+            rz_next += r[j] * zj;
         }
         if rz.abs() <= 1e-300 {
             break;
@@ -798,6 +870,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
         let mut dphi = vec![0.0_f64; p];
         let mut grad = vec![0.0_f64; p];
         let mut col_norms = vec![1.0_f64; p];
+        let mut col_thresh = vec![0.0_f64; p];
         let mut diag_scale = vec![1.0_f64; p];
 
         let mut lambda = self.initial_lambda;
@@ -808,11 +881,19 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
         let mut termination = TerminationReason::MaxIterations;
         let mut cost_history = Vec::new();
         let mut f0_buf = Vec::new();
+        let mut pcg_ws = PcgWorkspace::new(p);
+        let mut j_sparse = SparseJacobian {
+            nrows: 0,
+            ncols: p,
+            row_ptr: Vec::with_capacity(n_rows + 1),
+            col_idx: Vec::new(),
+            values: Vec::new(),
+        };
 
         for iter in 0..self.max_iter {
             niter = iter + 1;
 
-            let (cost, j_sparse) = if use_dense_gls {
+            let cost = if use_dense_gls {
                 let _ = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
                 nfev += 1;
                 njev += 1;
@@ -825,7 +906,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
                     &mut gls_jw,
                     &mut rw_vec,
                 )?;
-                (c, SparseJacobian::from_dense(&gls_jw, 0.0))
+                j_sparse = SparseJacobian::from_dense(&gls_jw, 1e-150);
+                c
             } else if let Some((ref pattern, n_colors, ref colors)) = colored_spec {
                 let vals = compiled.eval(scratch, problem.x, &phi)?;
                 f0_buf.clear();
@@ -876,7 +958,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
                     }
                     append_prior_rows_to_csr(&mut j_csr, &prior_jw);
                 }
-                (c_data + c_prior, j_csr)
+                j_sparse = j_csr;
+                c_data + c_prior
             } else {
                 let _ = compiled.eval_and_jacobian(scratch, problem.x, &phi)?;
                 nfev += 1;
@@ -888,30 +971,35 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
                     &mut rw_vec.as_mut_slice()[..m],
                 )?;
                 let jac = &scratch.reg_jacs[..m * p];
-                let mut row_ptr = Vec::with_capacity(n_rows + 1);
-                let mut col_idx = Vec::new();
-                let mut values = Vec::new();
-                row_ptr.push(0);
-                for i in 0..m {
-                    let w = row_w[i];
+                // Compute per-column sub-ULP drop threshold (1e-16 * col_max) in a
+                // contiguous column-major pass so far Gaussian/exponential tails that
+                // contribute < 0.5 ULP to J^T J are not stored as dense non-zeros.
+                for (c, thresh) in col_thresh.iter_mut().enumerate().take(p) {
+                    let col = &jac[c * m..(c + 1) * m];
+                    let mut cmax = 0.0_f64;
+                    for (&v, &w) in col.iter().zip(row_w.iter()) {
+                        cmax = cmax.max((w * v).abs());
+                    }
+                    *thresh = (1e-16 * cmax).max(1e-150);
+                }
+                j_sparse.nrows = m;
+                j_sparse.ncols = p;
+                j_sparse.row_ptr.clear();
+                j_sparse.col_idx.clear();
+                j_sparse.values.clear();
+                j_sparse.row_ptr.push(0);
+                for (i, &w) in row_w.iter().enumerate().take(m) {
                     if w != 0.0 {
-                        for c in 0..p {
+                        for (c, &thresh) in col_thresh.iter().enumerate().take(p) {
                             let v = w * jac[c * m + i];
-                            if v.abs() > 0.0 {
-                                col_idx.push(c);
-                                values.push(v);
+                            if v.abs() > thresh {
+                                j_sparse.col_idx.push(c);
+                                j_sparse.values.push(v);
                             }
                         }
                     }
-                    row_ptr.push(col_idx.len());
+                    j_sparse.row_ptr.push(j_sparse.col_idx.len());
                 }
-                let mut j_csr = SparseJacobian {
-                    nrows: m,
-                    ncols: p,
-                    row_ptr,
-                    col_idx,
-                    values,
-                };
                 let mut c_prior = 0.0;
                 if !problem.priors.is_empty() {
                     prior_jw.fill(0.0);
@@ -927,9 +1015,9 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
                     for r in 0..n_prior_rows {
                         rw_vec[m + r] = prior_rw[r];
                     }
-                    append_prior_rows_to_csr(&mut j_csr, &prior_jw);
+                    append_prior_rows_to_csr(&mut j_sparse, &prior_jw);
                 }
-                (c_data + c_prior, j_csr)
+                c_data + c_prior
             };
 
             j_sparse.col_norms(&mut col_norms);
@@ -987,6 +1075,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
                     &grad,
                     self.cg_tol,
                     self.max_cg_iter,
+                    &mut pcg_ws,
                     &mut dphi,
                 );
 
