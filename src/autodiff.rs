@@ -147,14 +147,8 @@ fn trigamma_f64(mut x: f64) -> f64 {
     }
     let inv = 1.0 / x;
     let inv2 = inv * inv;
-    let poly = inv2.mul_add(
-        inv2.mul_add(
-            inv2.mul_add(inv2.mul_add(5.0 / 66.0, -1.0 / 30.0), 1.0 / 42.0),
-            -1.0 / 30.0,
-        ),
-        1.0 / 6.0,
-    );
-    let asymp = (inv * inv2).mul_add(poly, 0.5_f64.mul_add(inv2, inv));
+    let poly = inv2 * (inv2 * (inv2 * (inv2 * 5.0 / 66.0 + -1.0 / 30.0) + 1.0 / 42.0) + -1.0 / 30.0) + 1.0 / 6.0;
+    let asymp = (inv * inv2) * poly + 0.5_f64 * inv2 + inv;
     acc + asymp
 }
 
@@ -173,14 +167,8 @@ fn tetragamma_f64(mut x: f64) -> f64 {
     }
     let inv = 1.0 / x;
     let inv2 = inv * inv;
-    let poly = inv2.mul_add(
-        inv2.mul_add(
-            inv2.mul_add(inv2.mul_add(5.0 / 6.0, -3.0 / 10.0), 1.0 / 6.0),
-            -1.0 / 6.0,
-        ),
-        0.5,
-    );
-    let asymp = (inv2 * inv2).mul_add(-poly, inv.mul_add(-inv2, -inv2));
+    let poly = inv2 * (inv2 * (inv2 * (inv2 * 5.0 / 6.0 + -3.0 / 10.0) + 1.0 / 6.0) + -1.0 / 6.0) + 0.5;
+    let asymp = (inv2 * inv2) * -poly + inv * -inv2 + -inv2;
     acc + asymp
 }
 
@@ -444,7 +432,7 @@ impl Mul for Dual {
     fn mul(self, rhs: Self) -> Self {
         Self::new(
             self.re * rhs.re,
-            self.eps.mul_add(rhs.re, self.re * rhs.eps),
+            self.eps * rhs.re + self.re * rhs.eps,
         )
     }
 }
@@ -459,7 +447,7 @@ impl Div for Dual {
     #[inline]
     fn div(self, rhs: Self) -> Self {
         let q = self.re / rhs.re;
-        Self::new(q, q.mul_add(-rhs.eps, self.eps) / rhs.re)
+        Self::new(q, (q * -rhs.eps + self.eps) / rhs.re)
     }
 }
 impl DivAssign for Dual {
@@ -520,7 +508,7 @@ impl Scalar for Dual {
     #[inline]
     fn tan(self) -> Self {
         let t = self.re.tan();
-        self.chain(t, t.mul_add(t, 1.0))
+        self.chain(t, t * t + 1.0)
     }
     #[inline]
     fn sinh(self) -> Self {
@@ -533,25 +521,25 @@ impl Scalar for Dual {
     #[inline]
     fn tanh(self) -> Self {
         let t = self.re.tanh();
-        self.chain(t, (-t).mul_add(t, 1.0))
+        self.chain(t, (-t) * t + 1.0)
     }
     #[inline]
     fn asin(self) -> Self {
         self.chain(
             self.re.asin(),
-            1.0 / (-self.re).mul_add(self.re, 1.0).sqrt(),
+            1.0 / ((-self.re) * self.re + 1.0).sqrt(),
         )
     }
     #[inline]
     fn acos(self) -> Self {
         self.chain(
             self.re.acos(),
-            -1.0 / (-self.re).mul_add(self.re, 1.0).sqrt(),
+            -1.0 / ((-self.re) * self.re + 1.0).sqrt(),
         )
     }
     #[inline]
     fn atan(self) -> Self {
-        self.chain(self.re.atan(), 1.0 / self.re.mul_add(self.re, 1.0))
+        self.chain(self.re.atan(), 1.0 / (self.re * self.re + 1.0))
     }
     #[inline]
     fn abs(self) -> Self {
@@ -639,7 +627,7 @@ impl Scalar for Dual {
         if h == 0.0 {
             return Self::new(0.0, 0.0);
         }
-        let eps = other.re.mul_add(other.eps, self.re * self.eps) / h;
+        let eps = (other.re * other.eps + self.re * self.eps) / h;
         Self::new(h, eps)
     }
     #[inline]
@@ -653,8 +641,8 @@ impl Scalar for Dual {
         } else {
             let ys = self.re / scale;
             let xs = x.re / scale;
-            let r2 = ys.mul_add(ys, xs * xs);
-            xs.mul_add(self.eps / scale, -(ys * (x.eps / scale))) / r2
+            let r2 = ys * ys + xs * xs;
+            (xs * self.eps / scale + -(ys * (x.eps / scale))) / r2
         };
         Self::new(val, eps)
     }
@@ -727,7 +715,7 @@ impl Scalar for Dual {
     }
     #[inline]
     fn atanh(self) -> Self {
-        self.chain(self.re.atanh(), 1.0 / self.re.mul_add(-self.re, 1.0))
+        self.chain(self.re.atanh(), 1.0 / (self.re * -self.re + 1.0))
     }
     #[inline]
     fn ln_gamma(self) -> Self {
@@ -755,7 +743,7 @@ impl Scalar for Dual {
     fn mul_add(self, a: Self, b: Self) -> Self {
         Self::new(
             self.re.mul_add(a.re, b.re),
-            self.eps.mul_add(a.re, self.re.mul_add(a.eps, b.eps)),
+            self.eps * a.re + self.re * a.eps + b.eps,
         )
     }
 }
@@ -866,7 +854,7 @@ impl Jet2 {
         let d2 = if self.d1 == 0.0 || g2 == 0.0 {
             term2
         } else {
-            g2.mul_add(self.d1 * self.d1, term2)
+            g2 * self.d1 * self.d1 + term2
         };
         Self { val: g0, d1, d2 }
     }
@@ -922,9 +910,8 @@ impl Mul for Jet2 {
     fn mul(self, rhs: Self) -> Self {
         Self::new(
             self.val * rhs.val,
-            self.d1.mul_add(rhs.val, self.val * rhs.d1),
-            self.d2
-                .mul_add(rhs.val, (2.0 * self.d1).mul_add(rhs.d1, self.val * rhs.d2)),
+            self.d1 * rhs.val + self.val * rhs.d1,
+            self.d2 * rhs.val + (2.0 * self.d1) * rhs.d1 + self.val * rhs.d2,
         )
     }
 }
@@ -939,8 +926,8 @@ impl Div for Jet2 {
     #[inline]
     fn div(self, rhs: Self) -> Self {
         let q = self.val / rhs.val;
-        let q1 = q.mul_add(-rhs.d1, self.d1) / rhs.val;
-        let q2 = (2.0 * q1).mul_add(-rhs.d1, q.mul_add(-rhs.d2, self.d2)) / rhs.val;
+        let q1 = (q * -rhs.d1 + self.d1) / rhs.val;
+        let q2 = ((2.0 * q1) * -rhs.d1 + q * -rhs.d2 + self.d2) / rhs.val;
         Self::new(q, q1, q2)
     }
 }
@@ -1006,7 +993,7 @@ impl Scalar for Jet2 {
     #[inline]
     fn tan(self) -> Self {
         let t = self.val.tan();
-        let sec2 = t.mul_add(t, 1.0);
+        let sec2 = t * t + 1.0;
         self.chain(t, sec2, 2.0 * t * sec2)
     }
     #[inline]
@@ -1024,24 +1011,24 @@ impl Scalar for Jet2 {
     #[inline]
     fn tanh(self) -> Self {
         let t = self.val.tanh();
-        let sech2 = (-t).mul_add(t, 1.0);
+        let sech2 = (-t) * t + 1.0;
         self.chain(t, sech2, -2.0 * t * sech2)
     }
     #[inline]
     fn asin(self) -> Self {
-        let g1 = 1.0 / (-self.val).mul_add(self.val, 1.0).sqrt();
+        let g1 = 1.0 / ((-self.val) * self.val + 1.0).sqrt();
         let g2 = self.val * g1 * g1 * g1;
         self.chain(self.val.asin(), g1, g2)
     }
     #[inline]
     fn acos(self) -> Self {
-        let g1 = -1.0 / (-self.val).mul_add(self.val, 1.0).sqrt();
+        let g1 = -1.0 / ((-self.val) * self.val + 1.0).sqrt();
         let g2 = self.val * g1 * g1 * g1;
         self.chain(self.val.acos(), g1, g2)
     }
     #[inline]
     fn atan(self) -> Self {
-        let g1 = 1.0 / self.val.mul_add(self.val, 1.0);
+        let g1 = 1.0 / (self.val * self.val + 1.0);
         let g2 = -2.0 * (self.val * g1) * g1;
         self.chain(self.val.atan(), g1, g2)
     }
@@ -1158,14 +1145,8 @@ impl Scalar for Jet2 {
         if h == 0.0 {
             return Self::constant(0.0);
         }
-        let d1 = self.val.mul_add(self.d1, other.val * other.d1) / h;
-        let num2 = self.d1.mul_add(
-            self.d1,
-            other.d1.mul_add(
-                other.d1,
-                d1.mul_add(-d1, self.val.mul_add(self.d2, other.val * other.d2)),
-            ),
-        );
+        let d1 = (self.val * self.d1 + other.val * other.d1) / h;
+        let num2 = self.d1 * self.d1 + other.d1 * other.d1 + d1 * -d1 + self.val * self.d2 + other.val * other.d2;
         Self::new(h, d1, num2 / h)
     }
     #[inline]
@@ -1184,12 +1165,13 @@ impl Scalar for Jet2 {
         let xd1 = x.d1 / scale;
         let yd2 = self.d2 / scale;
         let xd2 = x.d2 / scale;
-        let r2 = ys.mul_add(ys, xs * xs);
-        let u = xs.mul_add(yd1, -(ys * xd1));
-        let u1 = xs.mul_add(yd2, -(ys * xd2));
-        let r2_1 = 2.0 * ys.mul_add(yd1, xs * xd1);
+        let r2 = ys * ys + xs * xs;
+        let u = xs * yd1 + -(ys * xd1);
+        let u1 = xs * yd2 + -(ys * xd2);
+        let r2_1 = 2.0 * (ys * yd1 + xs * xd1);
         let d1 = u / r2;
-        let d2 = u1.mul_add(r2, -(u * r2_1)) / (r2 * r2);
+        #[allow(clippy::suspicious_operation_groupings)]
+        let d2 = (u1 * r2 - u * r2_1) / (r2 * r2);
         Self::new(val, d1, d2)
     }
     #[inline]
@@ -1270,7 +1252,7 @@ impl Scalar for Jet2 {
     }
     #[inline]
     fn atanh(self) -> Self {
-        let d = self.val.mul_add(-self.val, 1.0);
+        let d = self.val * -self.val + 1.0;
         self.chain(self.val.atanh(), 1.0 / d, (2.0 * self.val) / (d * d))
     }
     #[inline]
@@ -1301,11 +1283,8 @@ impl Scalar for Jet2 {
     fn mul_add(self, a: Self, b: Self) -> Self {
         Self::new(
             self.val.mul_add(a.val, b.val),
-            self.d1.mul_add(a.val, self.val.mul_add(a.d1, b.d1)),
-            self.d2.mul_add(
-                a.val,
-                (2.0 * self.d1).mul_add(a.d1, self.val.mul_add(a.d2, b.d2)),
-            ),
+            self.d1 * a.val + self.val * a.d1 + b.d1,
+            self.d2 * a.val + (2.0 * self.d1) * a.d1 + self.val * a.d2 + b.d2,
         )
     }
 }

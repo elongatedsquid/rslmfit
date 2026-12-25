@@ -596,7 +596,7 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for FdComponent<X> {
                     } else {
                         1.0
                     };
-                    work[j] = dir.mul_add(h, p0).clamp(lo, hi);
+                    work[j] = (dir * h + p0).clamp(lo, hi);
                     let actual_h = work[j] - p0;
                     if actual_h.abs() <= 0.0 {
                         jac_col_major[j * m..(j + 1) * m].fill(0.0);
@@ -713,7 +713,7 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for FdComponent<X> {
                                 }
                             }
                         } else {
-                            work[j] = one_sided_dir.mul_add(hh, p0).clamp(lo, hi);
+                            work[j] = (one_sided_dir * hh + p0).clamp(lo, hi);
                             let actual_h = work[j] - p0;
                             (self.eval_fn)(x, &work, &mut fp);
                             work[j] = p0;
@@ -730,7 +730,7 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for FdComponent<X> {
                         for r in 1..=stage {
                             let inv_fac = 1.0 / (fac - 1.0);
                             for i in 0..m {
-                                let val = fac.mul_add(tabs[i][r - 1][stage], -tabs[i][r - 1][stage - 1])
+                                let val = (fac * tabs[i][r - 1][stage] + -tabs[i][r - 1][stage - 1])
                                     * inv_fac;
                                 tabs[i][r][stage] = val;
                                 let err_t = (val - tabs[i][r - 1][stage])
@@ -1002,8 +1002,8 @@ impl PchipTable {
                 let d_prev = delta[k - 1];
                 let d_curr = delta[k];
                 if d_prev * d_curr > 0.0 {
-                    let w1 = 2.0f64.mul_add(h[k], h[k - 1]);
-                    let w2 = 2.0f64.mul_add(h[k - 1], h[k]);
+                    let w1 = 2.0f64 * h[k] + h[k - 1];
+                    let w2 = 2.0f64 * h[k - 1] + h[k];
                     d[k] = (w1 + w2) / ((w1 / d_prev) + (w2 / d_curr));
                 } else {
                     d[k] = 0.0;
@@ -1034,7 +1034,7 @@ impl PchipTable {
             return match self.extrapolation {
                 Extrapolation::Clamp => (self.y[0], 0.0, 0.0),
                 Extrapolation::Zero => (0.0, 0.0, 0.0),
-                Extrapolation::Linear => (self.d[0].mul_add(u - x0, self.y[0]), self.d[0], 0.0),
+                Extrapolation::Linear => (self.d[0] * (u - x0) + self.y[0], self.d[0], 0.0),
             };
         }
         if u > xn {
@@ -1043,7 +1043,7 @@ impl PchipTable {
                 Extrapolation::Zero => (0.0, 0.0, 0.0),
                 Extrapolation::Linear => {
                     let dn = self.d[n - 1];
-                    (dn.mul_add(u - xn, self.y[n - 1]), dn, 0.0)
+                    (dn * (u - xn) + self.y[n - 1], dn, 0.0)
                 }
             };
         }
@@ -1059,19 +1059,19 @@ impl PchipTable {
         let dy = self.y[k + 1] - y0;
         let hd0 = hk * self.d[k];
         let hd1 = hk * self.d[k + 1];
-        let c2 = 3.0f64.mul_add(dy, -(2.0f64.mul_add(hd0, hd1)));
-        let c3 = (-2.0f64).mul_add(dy, hd0 + hd1);
+        let c2 = 3.0f64 * dy + -(2.0f64 * hd0 + hd1);
+        let c3 = (-2.0f64) * dy + hd0 + hd1;
 
-        let val = t.mul_add(t.mul_add(t.mul_add(c3, c2), hd0), y0);
-        let d1 = t.mul_add((3.0 * c3).mul_add(t, 2.0 * c2), hd0) / hk;
-        let d2 = (6.0 * c3).mul_add(t, 2.0 * c2) / (hk * hk);
+        let val = t * (t * (t * c3 + c2) + hd0) + y0;
+        let d1 = (t * ((3.0 * c3) * t + 2.0 * c2) + hd0) / hk;
+        let d2 = ((6.0 * c3) * t + 2.0 * c2) / (hk * hk);
         (val, d1, d2)
     }
 }
 
 #[inline]
 fn pchip_endpoint_slope(h1: f64, h2: f64, del1: f64, del2: f64) -> f64 {
-    let d = h1.mul_add(-del2, 2.0f64.mul_add(h1, h2) * del1) / (h1 + h2);
+    let d = (h1 * -del2 + (2.0f64 * h1 + h2) * del1) / (h1 + h2);
     if d * del1 <= 0.0 {
         0.0
     } else if (del1 * del2 <= 0.0) && (d.abs() > 3.0 * del1.abs()) {

@@ -40,7 +40,7 @@ pub fn cash_deviance_masked(vals: &[f64], y: &[f64], sqrt_weights: Option<&[f64]
             return Err(FitError::NonFiniteEvaluation);
         }
         let term = if yi > 0.0 {
-            yi.mul_add(-(f / yi).ln(), f - yi)
+            yi * -(f / yi).ln() + f - yi
         } else {
             f
         };
@@ -78,8 +78,8 @@ pub fn wstat_bin_profile(si: f64, yi: f64, bi: f64, alpha: f64) -> Result<(f64, 
     } else {
         // Quadratic: alpha*(1 + alpha)*b^2 + [(1 + alpha)*s - alpha*(y + B)]*b - B*s = 0.
         // Cancellation-free root selection for both signs of c1.
-        let c1 = one_plus_a.mul_add(si, -alpha * (yi + bi));
-        let disc = c1.mul_add(c1, 4.0 * alpha * one_plus_a * bi * si).max(0.0);
+        let c1 = one_plus_a * si + -alpha * (yi + bi);
+        let disc = (c1 * c1 + 4.0 * alpha * one_plus_a * bi * si).max(0.0);
         let sqrt_disc = disc.sqrt();
         if c1 <= 0.0 {
             (-c1 + sqrt_disc) / (2.0 * alpha * one_plus_a)
@@ -87,14 +87,14 @@ pub fn wstat_bin_profile(si: f64, yi: f64, bi: f64, alpha: f64) -> Result<(f64, 
             (2.0 * bi * si) / (c1 + sqrt_disc).max(1e-300)
         }
     };
-    let mu_s = alpha.mul_add(b_hat, si);
+    let mu_s = alpha * b_hat + si;
     let pois_s = if yi > 0.0 {
-        yi.mul_add(-(mu_s.max(1e-300) / yi).ln(), mu_s - yi)
+        yi * -(mu_s.max(1e-300) / yi).ln() + mu_s - yi
     } else {
         mu_s
     };
     let pois_b = if bi > 0.0 {
-        bi.mul_add(-(b_hat.max(1e-300) / bi).ln(), b_hat - bi)
+        bi * -(b_hat.max(1e-300) / bi).ln() + b_hat - bi
     } else {
         b_hat
     };
@@ -134,7 +134,7 @@ pub fn neg_log_phi_and_mills(z: f64) -> (f64, f64) {
     } else {
         // Phi(z) = 0.5 * exp(-z^2/2) * erfcx(-z/sqrt(2))
         let ex = special::erfcx(-z * FRAC_1_SQRT_2).max(1e-300);
-        let nll = 0.5f64.mul_add(z * z, -(0.5 * ex).ln());
+        let nll = 0.5f64 * z * z + -(0.5 * ex).ln();
         // phi(z) / Phi(z) = sqrt(2/pi) / erfcx(-z/sqrt(2))
         let mills = (FRAC_2_SQRT_PI * FRAC_1_SQRT_2) / ex;
         (nll, mills)
@@ -262,15 +262,15 @@ pub fn eval_scalar_cost_gls(
                 // ln((1 + a y) / (1 + a f)) = ln_1p(a (y - f) / (1 + a f)): avoids catastrophic
                 // cancellation when `alpha` is tiny, and for |z| < 1e-8 evaluates (1/a) ln_1p(z)
                 // as ((y - f) / (1 + a f)) * (1 - z/2) so subnormal `alpha` never overflows 1/a.
-                let denom = alpha.mul_add(f, 1.0);
+                let denom = alpha * f + 1.0;
                 let delta = (yi - f) / denom;
                 let z = alpha * delta;
                 if !z.is_finite() {
                     return Err(FitError::NonFiniteEvaluation);
                 }
                 let t2 = if z.abs() < 1e-8 {
-                    let inv_a_ln1p = delta * (-0.5_f64).mul_add(z, 1.0);
-                    yi.mul_add(z.ln_1p(), inv_a_ln1p)
+                    let inv_a_ln1p = delta * ((-0.5_f64) * z + 1.0);
+                    yi * z.ln_1p() + inv_a_ln1p
                 } else {
                     (yi + 1.0 / alpha) * z.ln_1p()
                 };
@@ -308,7 +308,7 @@ pub fn eval_scalar_cost_gls(
                 } else {
                     0.0
                 };
-                sum = ni.mul_add(t1 + t2, sum);
+                sum += ni * (t1 + t2);
             }
             Ok(sum)
         }
@@ -332,18 +332,17 @@ pub fn eval_scalar_cost_gls(
                 }
                 let s2 = bg_sigma[i] * bg_sigma[i];
                 let d = bg[i] - s2 - fi;
-                let disc = d
-                    .mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2)))
+                let disc = (d * d + 4.0 * (s2 * yi + fi * (bg[i] - s2)))
                     .max(0.0);
                 let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
                 let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
                 let pois = if yi > 0.0 {
-                    yi.mul_add(-(mu / yi).ln(), mu - yi)
+                    yi * -(mu / yi).ln() + mu - yi
                 } else {
                     mu
                 };
                 let db = b_hat - bg[i];
-                sum += (0.5 / s2).mul_add(db * db, pois);
+                sum += (0.5 / s2) * db * db + pois;
             }
             Ok(sum)
         }
@@ -362,7 +361,7 @@ pub fn eval_scalar_cost_gls(
                 if upper_limit[i] {
                     sum += neg_log_phi_and_mills(r).0;
                 } else {
-                    sum = 0.5f64.mul_add(r * r, sum);
+                    sum += 0.5f64 * r * r;
                 }
             }
             Ok(sum)
@@ -418,7 +417,7 @@ pub fn eval_scalar_cost_and_grad_gls(
                         continue;
                     }
                     let f_safe = vals[i].max(POISSON_MODEL_FLOOR);
-                    g = col[i].mul_add(1.0 - y[i] / f_safe, g);
+                    g += col[i] * (1.0 - y[i] / f_safe);
                 }
                 grad_out[c] = g;
             }
@@ -441,7 +440,7 @@ pub fn eval_scalar_cost_and_grad_gls(
                     cost_sum += rho;
                     let factor = -rho_p * z[i];
                     for c in 0..p {
-                        grad_out[c] = jw[(i, c)].mul_add(factor, grad_out[c]);
+                        grad_out[c] += jw[(i, c)] * factor;
                     }
                 }
                 return Ok(0.5 * cost_sum);
@@ -453,7 +452,7 @@ pub fn eval_scalar_cost_and_grad_gls(
                         let col = &jac[c * m..(c + 1) * m];
                         let mut g = 0.0_f64;
                         for ((&jci, &fi), &yi) in col.iter().zip(vals.iter()).zip(y.iter()) {
-                            g = jci.mul_add(fi - yi, g);
+                            g += jci * (fi - yi);
                         }
                         grad_out[c] = g;
                     }
@@ -464,7 +463,7 @@ pub fn eval_scalar_cost_and_grad_gls(
                         let mut g = 0.0_f64;
                         for i in 0..m {
                             let w = sw[i] * sw[i];
-                            g = (col[i] * w).mul_add(vals[i] - y[i], g);
+                            g += (col[i] * w) * (vals[i] - y[i]);
                         }
                         grad_out[c] = g;
                     }
@@ -476,7 +475,7 @@ pub fn eval_scalar_cost_and_grad_gls(
                         let (_, rho_p) = loss.eval_rho_and_deriv(r * r);
                         let factor = swi * swi * rho_p * (vals[i] - y[i]);
                         for c in 0..p {
-                            grad_out[c] = jac[c * m + i].mul_add(factor, grad_out[c]);
+                            grad_out[c] += jac[c * m + i] * factor;
                         }
                     }
                 }
@@ -500,7 +499,7 @@ pub fn eval_scalar_cost_and_grad_gls(
                     sum += (z2 / nu).ln_1p();
                     let factor = -(nu + 1.0) * z[i] / (nu + z2);
                     for c in 0..p {
-                        grad_out[c] = jw[(i, c)].mul_add(factor, grad_out[c]);
+                        grad_out[c] += jw[(i, c)] * factor;
                     }
                 }
                 return Ok(0.5 * (nu + 1.0) * sum);
@@ -511,7 +510,7 @@ pub fn eval_scalar_cost_and_grad_gls(
                 let r = swi * (y[i] - vals[i]);
                 let factor = swi * swi * ((nu + 1.0) / (nu + r * r)) * (vals[i] - y[i]);
                 for c in 0..p {
-                    grad_out[c] = jac[c * m + i].mul_add(factor, grad_out[c]);
+                    grad_out[c] += jac[c * m + i] * factor;
                 }
             }
             Ok(cost)
@@ -525,9 +524,9 @@ pub fn eval_scalar_cost_and_grad_gls(
                     continue;
                 }
                 let fi = vals[i].max(POISSON_MODEL_FLOOR);
-                let factor = (fi - y[i]) / (fi * alpha.mul_add(fi, 1.0));
+                let factor = (fi - y[i]) / (fi * (alpha * fi + 1.0));
                 for c in 0..p {
-                    grad_out[c] = jac[c * m + i].mul_add(factor, grad_out[c]);
+                    grad_out[c] += jac[c * m + i] * factor;
                 }
             }
             Ok(cost)
@@ -544,7 +543,7 @@ pub fn eval_scalar_cost_and_grad_gls(
                 let fi = vals[i].clamp(1e-12, 1.0 - 1e-12);
                 let factor = ni * (fi - y[i]) / (fi * (1.0 - fi));
                 for c in 0..p {
-                    grad_out[c] = jac[c * m + i].mul_add(factor, grad_out[c]);
+                    grad_out[c] += jac[c * m + i] * factor;
                 }
             }
             Ok(cost)
@@ -561,14 +560,13 @@ pub fn eval_scalar_cost_and_grad_gls(
                 let fi = vals[i];
                 let s2 = bg_sigma[i] * bg_sigma[i];
                 let d = bg[i] - s2 - fi;
-                let disc = d
-                    .mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2)))
+                let disc = (d * d + 4.0 * (s2 * yi + fi * (bg[i] - s2)))
                     .max(0.0);
                 let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
                 let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
                 let factor = 1.0 - yi / mu;
                 for c in 0..p {
-                    grad_out[c] = jac[c * m + i].mul_add(factor, grad_out[c]);
+                    grad_out[c] += jac[c * m + i] * factor;
                 }
             }
             Ok(cost)
@@ -594,7 +592,7 @@ pub fn eval_scalar_cost_and_grad_gls(
                     1.0
                 };
                 for c in 0..p {
-                    grad_out[c] = jac[c * m + i].mul_add(factor, grad_out[c]);
+                    grad_out[c] += jac[c * m + i] * factor;
                 }
             }
             Ok(cost)
@@ -613,7 +611,7 @@ pub fn eval_scalar_cost_and_grad_gls(
                     -swi * r
                 };
                 for c in 0..p {
-                    grad_out[c] = jac[c * m + i].mul_add(factor, grad_out[c]);
+                    grad_out[c] += jac[c * m + i] * factor;
                 }
             }
             Ok(cost)
@@ -782,7 +780,7 @@ pub fn assemble_problem_weighted_system<X: Copy + Send + Sync + 'static>(
                     continue;
                 }
                 let fi = vals[i].max(POISSON_MODEL_FLOOR);
-                let inv_sqrt_v = 1.0 / (fi * alpha.mul_add(fi, 1.0)).sqrt();
+                let inv_sqrt_v = 1.0 / (fi * (alpha * fi + 1.0)).sqrt();
                 rw_vec[i] = (problem.y[i] - fi) * inv_sqrt_v;
                 for c in 0..p {
                     jw_mat[(i, c)] = jac[c * m + i] * inv_sqrt_v;
@@ -840,8 +838,7 @@ pub fn assemble_problem_weighted_system<X: Copy + Send + Sync + 'static>(
                 let fi = vals[i];
                 let s2 = bg_sigma[i] * bg_sigma[i];
                 let d = bg[i] - s2 - fi;
-                let disc = d
-                    .mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2)))
+                let disc = (d * d + 4.0 * (s2 * yi + fi * (bg[i] - s2)))
                     .max(0.0);
                 let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
                 let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
@@ -875,7 +872,7 @@ pub fn assemble_problem_weighted_system<X: Copy + Send + Sync + 'static>(
                 let (cost_i, mu_s, b_hat) = wstat_bin_profile(vals[i], yi, bg_counts[i], alpha)?;
                 cost += cost_i;
                 // Schur-complement profile expected Fisher weight: 1 / (mu_s + alpha^2 * b_hat).
-                let eff_var = a2.mul_add(b_hat, mu_s).max(POISSON_MODEL_FLOOR);
+                let eff_var = (a2 * b_hat + mu_s).max(POISSON_MODEL_FLOOR);
                 let fisher_sqrt = 1.0 / eff_var.sqrt();
                 let score_i = if yi > 0.0 {
                     (yi - mu_s) / mu_s.max(1e-300)
@@ -991,7 +988,7 @@ pub fn assemble_weighted_system(
             for i in 0..m {
                 let r = y[i] - vals[i];
                 rw_vec[i] = r;
-                cost_sum = r.mul_add(r, cost_sum);
+                cost_sum += r * r;
             }
             for c in 0..p {
                 let col_c = &jac[c * m..(c + 1) * m];
@@ -1004,7 +1001,7 @@ pub fn assemble_weighted_system(
             for i in 0..m {
                 let r = sw[i] * (y[i] - vals[i]);
                 rw_vec[i] = r;
-                cost_sum = r.mul_add(r, cost_sum);
+                cost_sum += r * r;
             }
             for c in 0..p {
                 let col_c = &jac[c * m..(c + 1) * m];
@@ -1054,13 +1051,13 @@ pub fn assemble_normal_equations(
         (None, true) => {
             for i in 0..m {
                 let r = y[i] - vals[i];
-                cost_sum = r.mul_add(r, cost_sum);
+                cost_sum += r * r;
             }
             for c in 0..p {
                 let col_c = &jac[c * m..(c + 1) * m];
                 let mut g = 0.0;
                 for ((&jci, &yi), &fi) in col_c.iter().zip(y.iter()).zip(vals.iter()) {
-                    g = jci.mul_add(yi - fi, g);
+                    g += jci * (yi - fi);
                 }
                 rhs[c] = g;
 
@@ -1068,7 +1065,7 @@ pub fn assemble_normal_equations(
                     let col_k = &jac[k * m..(k + 1) * m];
                     let mut h = 0.0;
                     for (&jci, &jki) in col_c.iter().zip(col_k.iter()) {
-                        h = jci.mul_add(jki, h);
+                        h += jci * jki;
                     }
                     h_mat[(c, k)] = h;
                     h_mat[(k, c)] = h;
@@ -1078,14 +1075,14 @@ pub fn assemble_normal_equations(
         (Some(sw), true) => {
             for i in 0..m {
                 let r = sw[i] * (y[i] - vals[i]);
-                cost_sum = r.mul_add(r, cost_sum);
+                cost_sum += r * r;
             }
             for c in 0..p {
                 let col_c = &jac[c * m..(c + 1) * m];
                 let mut g = 0.0;
                 for i in 0..m {
                     let w = sw[i] * sw[i];
-                    g = (col_c[i] * w).mul_add(y[i] - vals[i], g);
+                    g += (col_c[i] * w) * (y[i] - vals[i]);
                 }
                 rhs[c] = g;
 
@@ -1094,7 +1091,7 @@ pub fn assemble_normal_equations(
                     let mut h = 0.0;
                     for i in 0..m {
                         let w = sw[i] * sw[i];
-                        h = (col_c[i] * w).mul_add(col_k[i], h);
+                        h += (col_c[i] * w) * col_k[i];
                     }
                     h_mat[(c, k)] = h;
                     h_mat[(k, c)] = h;
@@ -1112,10 +1109,10 @@ pub fn assemble_normal_equations(
 
                 for c in 0..p {
                     let jci = jac[c * m + i];
-                    rhs[c] = jci.mul_add(wr, rhs[c]);
+                    rhs[c] += jci * wr;
                     let jci_w = jci * w_eff;
                     for k in c..p {
-                        h_mat[(c, k)] = jci_w.mul_add(jac[k * m + i], h_mat[(c, k)]);
+                        h_mat[(c, k)] += jci_w * jac[k * m + i];
                     }
                 }
             }
@@ -1156,7 +1153,7 @@ pub fn assemble_poisson_fisher_masked(
                 continue;
             }
             let inv_f = 1.0 / vals[i].max(POISSON_MODEL_FLOOR);
-            g = (col_c[i] * inv_f).mul_add(y[i] - vals[i], g);
+            g += (col_c[i] * inv_f) * (y[i] - vals[i]);
         }
         score[c] = g;
 
@@ -1170,7 +1167,7 @@ pub fn assemble_poisson_fisher_masked(
                     continue;
                 }
                 let inv_f = 1.0 / vals[i].max(POISSON_MODEL_FLOOR);
-                h = (col_c[i] * inv_f).mul_add(col_k[i], h);
+                h += (col_c[i] * inv_f) * col_k[i];
             }
             f_mat[(c, k)] = h;
             f_mat[(k, c)] = h;
@@ -1209,7 +1206,7 @@ pub fn assemble_wstat_fisher_masked(
         let yi = y[i];
         let (cost_i, mu_s, b_hat) = wstat_bin_profile(vals[i], yi, bg_counts[i], exposure_ratio)?;
         cost += cost_i;
-        let inv_eff_var = 1.0 / a2.mul_add(b_hat, mu_s).max(POISSON_MODEL_FLOOR);
+        let inv_eff_var = 1.0 / (a2 * b_hat + mu_s).max(POISSON_MODEL_FLOOR);
         let score_i = if yi > 0.0 {
             (yi - mu_s) / mu_s.max(1e-300)
         } else {
@@ -1217,10 +1214,10 @@ pub fn assemble_wstat_fisher_masked(
         };
         for c in 0..p {
             let jci = jac[c * m + i];
-            score[c] = jci.mul_add(score_i, score[c]);
+            score[c] += jci * score_i;
             let jci_w = jci * inv_eff_var;
             for k in c..p {
-                f_mat[(c, k)] = jci_w.mul_add(jac[k * m + i], f_mat[(c, k)]);
+                f_mat[(c, k)] += jci_w * jac[k * m + i];
             }
         }
     }
@@ -1649,11 +1646,11 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
             continue;
         }
         let diff = problem.y[i] - vals[i];
-        rss = diff.mul_add(diff, rss);
+        rss += diff * diff;
         let wr = swi * diff;
-        chisq = wr.mul_add(wr, chisq);
+        chisq += wr * wr;
         let dy = problem.y[i] - y_mean;
-        ss_tot = dy.mul_add(dy, ss_tot);
+        ss_tot += dy * dy;
     }
     if let Some(l) = problem.cov_cholesky {
         let diff = DVector::from_iterator(
@@ -1672,7 +1669,7 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
         let mut tr = 0.0_f64;
         for r in 0..p {
             for c in 0..p {
-                tr = cov_phi[(r, c)].mul_add(hd[(r, c)], tr);
+                tr += cov_phi[(r, c)] * hd[(r, c)];
             }
         }
         tr.clamp(0.0, (p as f64).min(n_active as f64))
@@ -1793,36 +1790,33 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
             let kf = edf + 1.0;
             let safe_stat = (primary_stat / mf).max(1e-300);
             (
-                mf.mul_add(safe_stat.ln(), 2.0 * kf),
-                mf.mul_add(safe_stat.ln(), kf * mf.ln()),
+                mf * safe_stat.ln() + 2.0 * kf,
+                mf * safe_stat.ln() + kf * mf.ln(),
                 kf,
             )
         }
         Objective::LeastSquares => {
             // Known-variance WLS / GLS: -2 ln L = chi^2 + const (K = edf).
             (
-                2.0f64.mul_add(edf, primary_stat),
-                edf.mul_add(mf.ln(), primary_stat),
+                2.0f64 * edf + primary_stat,
+                edf * mf.ln() + primary_stat,
                 edf,
             )
         }
         Objective::StudentT { nu } => {
             // Include exact Student-t log-normalizing constant so AIC/BIC are comparable across nu.
-            let log_norm = 0.5_f64.mul_add(
-                (std::f64::consts::PI * nu).ln(),
-                statrs::function::gamma::ln_gamma(0.5 * nu)
-                    - statrs::function::gamma::ln_gamma(0.5 * (nu + 1.0)),
-            );
-            let neg2_ll = (2.0 * mf).mul_add(log_norm, primary_stat);
+            let log_norm = 0.5_f64 * (std::f64::consts::PI * nu).ln() + statrs::function::gamma::ln_gamma(0.5 * nu)
+                    - statrs::function::gamma::ln_gamma(0.5 * (nu + 1.0));
+            let neg2_ll = (2.0 * mf) * log_norm + primary_stat;
             (
-                2.0f64.mul_add(edf, neg2_ll),
-                edf.mul_add(mf.ln(), neg2_ll),
+                2.0f64 * edf + neg2_ll,
+                edf * mf.ln() + neg2_ll,
                 edf,
             )
         }
         _ => (
-            2.0f64.mul_add(edf, primary_stat),
-            edf.mul_add(mf.ln(), primary_stat),
+            2.0f64 * edf + primary_stat,
+            edf * mf.ln() + primary_stat,
             edf,
         ),
     };

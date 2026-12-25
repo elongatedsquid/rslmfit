@@ -262,11 +262,11 @@ fn integrate_direction<S: Scalar, const D: usize, Sys: OdeSystem<D>>(
             let mut d0_sq = 0.0_f64;
             let mut d1_sq = 0.0_f64;
             for c in 0..D {
-                let sc = rtol.mul_add(y[c].value().abs(), atol);
+                let sc = rtol * y[c].value().abs() + atol;
                 let r0 = y[c].value() / sc;
                 let r1v = k1[c].value() / sc;
-                d0_sq = r0.mul_add(r0, d0_sq);
-                d1_sq = r1v.mul_add(r1v, d1_sq);
+                d0_sq += r0 * r0;
+                d1_sq += r1v * r1v;
             }
             let d0 = (d0_sq / (D as f64)).sqrt();
             let d1 = (d1_sq / (D as f64)).sqrt();
@@ -309,13 +309,13 @@ fn integrate_direction<S: Scalar, const D: usize, Sys: OdeSystem<D>>(
         for c in 0..D {
             y_stage[c] = y[c] + hs * (S::constant(A21) * k1[c]);
         }
-        let k2 = sys.rhs(S::constant(C2.mul_add(h, t)), &y_stage, params);
+        let k2 = sys.rhs(S::constant(C2 * h + t), &y_stage, params);
 
         // Stage 3
         for c in 0..D {
             y_stage[c] = y[c] + hs * (S::constant(A31) * k1[c] + S::constant(A32) * k2[c]);
         }
-        let k3 = sys.rhs(S::constant(C3.mul_add(h, t)), &y_stage, params);
+        let k3 = sys.rhs(S::constant(C3 * h + t), &y_stage, params);
 
         // Stage 4
         for c in 0..D {
@@ -324,7 +324,7 @@ fn integrate_direction<S: Scalar, const D: usize, Sys: OdeSystem<D>>(
                     + S::constant(A42) * k2[c]
                     + S::constant(A43) * k3[c]);
         }
-        let k4 = sys.rhs(S::constant(C4.mul_add(h, t)), &y_stage, params);
+        let k4 = sys.rhs(S::constant(C4 * h + t), &y_stage, params);
 
         // Stage 5
         for c in 0..D {
@@ -334,7 +334,7 @@ fn integrate_direction<S: Scalar, const D: usize, Sys: OdeSystem<D>>(
                     + S::constant(A53) * k3[c]
                     + S::constant(A54) * k4[c]);
         }
-        let k5 = sys.rhs(S::constant(C5.mul_add(h, t)), &y_stage, params);
+        let k5 = sys.rhs(S::constant(C5 * h + t), &y_stage, params);
 
         // Stage 6
         for c in 0..D {
@@ -376,23 +376,11 @@ fn integrate_direction<S: Scalar, const D: usize, Sys: OdeSystem<D>>(
         // Primal-only normalized error norm so Dual/Jet2 trajectories share exact step sequence!
         let mut err_sq = 0.0_f64;
         for c in 0..D {
-            let e_sum = E7.mul_add(
-                k7[c].value(),
-                E6.mul_add(
-                    k6[c].value(),
-                    E5.mul_add(
-                        k5[c].value(),
-                        E4.mul_add(k4[c].value(), E3.mul_add(k3[c].value(), E1 * k1[c].value())),
-                    ),
-                ),
-            );
+            let e_sum = E7 * k7[c].value() + E6 * k6[c].value() + E5 * k5[c].value() + E4 * k4[c].value() + E3 * k3[c].value() + E1 * k1[c].value();
             let e_c = h * e_sum;
-            let scale = rtol.mul_add(
-                y[c].value().abs().max(y_next[c].value().abs()),
-                atol,
-            );
+            let scale = rtol * y[c].value().abs().max(y_next[c].value().abs()) + atol;
             let ratio = e_c / scale;
-            err_sq = ratio.mul_add(ratio, err_sq);
+            err_sq += ratio * ratio;
         }
         let err = (err_sq / (D as f64)).sqrt();
 
@@ -471,9 +459,9 @@ fn eval_hermite_state<S: Scalar, const D: usize>(
     //   H01(s) = s^2 (3 - 2s),       H11(s) = s^2 (s - 1)
     let s = theta;
     let omt = 1.0 - s;
-    let h00 = (2.0f64.mul_add(s, 1.0)) * omt * omt;
+    let h00 = (2.0f64 * s + 1.0) * omt * omt;
     let h10 = s * omt * omt * h;
-    let h01 = s * s * (-2.0f64).mul_add(s, 3.0);
+    let h01 = s * s * ((-2.0f64) * s + 3.0);
     let h11 = s * s * (s - 1.0) * h;
     S::constant(h00) * y0[channel]
         + S::constant(h10) * f0[channel]
@@ -553,11 +541,11 @@ fn solve_trbdf2_stage<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
         }
         let mut res_scaled_sq = 0.0_f64;
         for c in 0..D {
-            let g_c = (-beta).mul_add(f_cur[c], y_cur[c] - r_val[c]);
+            let g_c = (-beta) * f_cur[c] + y_cur[c] - r_val[c];
             res_vec[c] = g_c;
-            let sc = rtol.mul_add(y_cur[c].abs(), atol);
+            let sc = rtol * y_cur[c].abs() + atol;
             let rn = g_c / sc;
-            res_scaled_sq = rn.mul_add(rn, res_scaled_sq);
+            res_scaled_sq += rn * rn;
         }
         let res_norm = (res_scaled_sq / (D as f64)).sqrt();
         if iter > 0 && res_norm <= 0.1 * newton_tol {
@@ -571,9 +559,9 @@ fn solve_trbdf2_stage<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
             if !delta[c].is_finite() {
                 return None;
             }
-            let sc = rtol.mul_add(y_cur[c].abs().max((y_cur[c] - delta[c]).abs()), atol);
+            let sc = rtol * y_cur[c].abs().max((y_cur[c] - delta[c]).abs()) + atol;
             let sn = delta[c] / sc;
-            step_sq = sn.mul_add(sn, step_sq);
+            step_sq += sn * sn;
         }
         let step_norm = (step_sq / (D as f64)).sqrt();
 
@@ -589,9 +577,9 @@ fn solve_trbdf2_stage<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
                     return None;
                 }
                 y_cur[c] -= fresh_delta[c];
-                let sc = rtol.mul_add(y_cur[c].abs(), atol);
+                let sc = rtol * y_cur[c].abs() + atol;
                 let sn = fresh_delta[c] / sc;
-                fresh_sq = sn.mul_add(sn, fresh_sq);
+                fresh_sq += sn * sn;
             }
             *cached_lu = Some(fresh_lu);
             jac_fresh = true;
@@ -708,11 +696,11 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
             let mut d0_sq = 0.0_f64;
             let mut d1_sq = 0.0_f64;
             for c in 0..D {
-                let sc = rtol.mul_add(y[c].value().abs(), atol);
+                let sc = rtol * y[c].value().abs() + atol;
                 let r0 = y[c].value() / sc;
                 let r1v = f_n[c].value() / sc;
-                d0_sq = r0.mul_add(r0, d0_sq);
-                d1_sq = r1v.mul_add(r1v, d1_sq);
+                d0_sq += r0 * r0;
+                d1_sq += r1v * r1v;
             }
             let d0 = (d0_sq / (D as f64)).sqrt();
             let d1 = (d1_sq / (D as f64)).sqrt();
@@ -728,12 +716,12 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
 
     // Hosea & Shampine (1996) TR-BDF2 constants for gamma = 2 - sqrt(2).
     let gamma = 2.0 - std::f64::consts::SQRT_2;
-    let d_coeff = 0.5f64.mul_add(-std::f64::consts::SQRT_2, 1.0);
+    let d_coeff = 0.5f64 * -std::f64::consts::SQRT_2 + 1.0;
     let w_gamma = 0.5 * (1.0 + std::f64::consts::SQRT_2);
     let w_0 = 0.5 * (1.0 - std::f64::consts::SQRT_2);
     let b_gamma = 1.0 / (6.0 * gamma * (1.0 - gamma));
-    let b_1 = 3.0f64.mul_add(-gamma, 2.0) / (6.0 * (1.0 - gamma));
-    let b_0 = 3.0f64.mul_add(gamma, -1.0) / (6.0 * gamma);
+    let b_1 = (3.0f64 * -gamma + 2.0) / (6.0 * (1.0 - gamma));
+    let b_0 = (3.0f64 * gamma + -1.0) / (6.0 * gamma);
     let half_omd = 0.5 * (1.0 - d_coeff);
     let e_k0 = half_omd - b_0;
     let e_kg = half_omd - b_gamma;
@@ -764,11 +752,11 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
 
         // Stage 1 (Trapezoidal Rule to t_gamma = t + gamma * h):
         //   y_gamma - beta * f(t_gamma, y_gamma) = y + beta * f_n
-        let t_gamma = gamma.mul_add(h, t);
+        let t_gamma = gamma * h + t;
         let mut y_guess1 = [0.0_f64; D];
         for c in 0..D {
             r1[c] = y[c] + beta_s * f_n[c];
-            y_guess1[c] = (gamma * h).mul_add(f_n[c].value(), y[c].value());
+            y_guess1[c] = (gamma * h) * f_n[c].value() + y[c].value();
         }
         let mut stage_lu: Option<nalgebra::LU<f64, nalgebra::Dyn, nalgebra::Dyn>> = None;
         let Some(y_gamma) = solve_trbdf2_stage(
@@ -807,7 +795,7 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
         for c in 0..D {
             r2[c] = S::constant(w_gamma) * y_gamma[c] + S::constant(w_0) * y[c];
             // Linear extrapolation from (t, y) through (t_gamma, y_gamma) to t_next
-            y_guess2[c] = inv_gamma.mul_add(y_gamma[c].value() - y[c].value(), y[c].value());
+            y_guess2[c] = inv_gamma * (y_gamma[c].value() - y[c].value()) + y[c].value();
         }
         let Some(y_next) = solve_trbdf2_stage(
             sys,
@@ -841,10 +829,7 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
         //   e_filt = (I - d * h * J_y)^{-1} * h * (e_k0 * f_n + e_kg * f_gamma + e_k1 * f_next)
         for c in 0..D {
             e_raw_vec[c] = h
-                * e_k0.mul_add(
-                    f_n[c].value(),
-                    e_kg.mul_add(f_gamma[c].value(), e_k1 * f_next[c].value()),
-                );
+                * (e_k0 * f_n[c].value() + e_kg * f_gamma[c].value() + e_k1 * f_next[c].value());
         }
         let e_filt = stage_lu
             .as_ref()
@@ -852,12 +837,9 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
             .unwrap_or_else(|| e_raw_vec.clone());
         let mut err_sq = 0.0_f64;
         for c in 0..D {
-            let scale = rtol.mul_add(
-                y[c].value().abs().max(y_next[c].value().abs()),
-                atol,
-            );
+            let scale = rtol * y[c].value().abs().max(y_next[c].value().abs()) + atol;
             let ratio = e_filt[c] / scale;
-            err_sq = ratio.mul_add(ratio, err_sq);
+            err_sq += ratio * ratio;
         }
         let err = (err_sq / (D as f64)).sqrt();
         if !err.is_finite() {

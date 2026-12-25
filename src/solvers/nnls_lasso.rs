@@ -183,7 +183,7 @@ fn eval_l2_penalty(x: &[f64], is_pen: &[bool], l2: f64) -> f64 {
     let mut s = 0.0_f64;
     for (&xj, &pen) in x.iter().zip(is_pen.iter()) {
         if pen {
-            s = xj.mul_add(xj, s);
+            s += xj * xj;
         }
     }
     0.5 * l2 * s
@@ -397,7 +397,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
                             let mut r_sub = DVector::<f64>::zeros(k_s);
                             for (a, &ja) in active_cols.iter().enumerate() {
                                 let g_l2 = if is_penalized[ja] {
-                                    self.l2_lambda.mul_add(x[ja], g_smooth[ja])
+                                    self.l2_lambda * x[ja] + g_smooth[ja]
                                 } else {
                                     g_smooth[ja]
                                 };
@@ -417,7 +417,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
                                     h_sub[(a, a)] += self.l2_lambda;
                                 }
                                 h_sub[(a, a)] =
-                                    1e-8f64.mul_add(h_sub[(a, a)].abs().max(1.0), h_sub[(a, a)]);
+                                    1e-8f64 * h_sub[(a, a)].abs().max(1.0) + h_sub[(a, a)];
                             }
                             // Overflowing penalties (e.g. `l2_lambda` near `f64::MAX`) make the
                             // subproblem non-finite; nalgebra's SVD panics on NaN singular values.
@@ -431,7 +431,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
                                     let mut x_cand = x.clone();
                                     for (a, &ja) in active_cols.iter().enumerate() {
                                         let mut v =
-                                            alpha.mul_add(d_sub[a], x[ja]).clamp(lo[ja], hi[ja]);
+                                            (alpha * d_sub[a] + x[ja]).clamp(lo[ja], hi[ja]);
                                         if is_penalized[ja]
                                             && self.l1_lambda > 0.0
                                             && ((cur_support[ja] > 0 && v < 0.0)
@@ -494,7 +494,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
             if self.l2_lambda > 0.0 {
                 for j in 0..p {
                     if is_penalized[j] {
-                        g_smooth[j] = self.l2_lambda.mul_add(y[j], g_smooth[j]);
+                        g_smooth[j] += self.l2_lambda * y[j];
                     }
                 }
             }
@@ -553,11 +553,11 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
                     } else {
                         0.0
                     };
-                    let xj = prox_box_l1((-inv_l).mul_add(g_smooth[j], y[j]), thresh, lo[j], hi[j]);
+                    let xj = prox_box_l1((-inv_l) * g_smooth[j] + y[j], thresh, lo[j], hi[j]);
                     x_next[j] = xj;
                     let d = xj - y[j];
-                    lin_term = g_smooth[j].mul_add(d, lin_term);
-                    diff_sq = d.mul_add(d, diff_sq);
+                    lin_term += g_smooth[j] * d;
+                    diff_sq += d * d;
                 }
 
                 if raw_compiled
@@ -572,8 +572,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
                         &raw_scratch,
                     ) {
                         let fx_s = c_base + eval_l2_penalty(&x_next, &is_penalized, self.l2_lambda);
-                        let majorizer = (0.5 * lip).mul_add(diff_sq, fy + lin_term);
-                        if fx_s <= 1e-12f64.mul_add(fy.abs().max(1.0), majorizer) {
+                        let majorizer = (0.5 * lip) * diff_sq + fy + lin_term;
+                        if fx_s <= 1e-12f64 * fy.abs().max(1.0) + majorizer {
                             fx_smooth_next = fx_s;
                             accepted = true;
                             break;
@@ -599,14 +599,14 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
             let mut restart_dot = 0.0_f64;
             for j in 0..p {
                 let dx = x_next[j] - x[j];
-                restart_dot = (y[j] - x_next[j]).mul_add(dx, restart_dot);
+                restart_dot += (y[j] - x_next[j]) * dx;
                 let rel = dx.abs() / (x[j].abs() + self.xtol);
                 max_step_rel = max_step_rel.max(rel);
             }
 
             let prev_cost = cur_total_cost;
             // Monotone FISTA safeguard (MFISTA): keep best iterate if momentum overshot
-            if next_total_cost <= 1e-14f64.mul_add(cur_total_cost.abs().max(1.0), cur_total_cost) {
+            if next_total_cost <= 1e-14f64 * cur_total_cost.abs().max(1.0) + cur_total_cost {
                 cur_total_cost = next_total_cost;
             } else {
                 // Fall back to pure proximal gradient step from x
@@ -621,10 +621,10 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
                 x.copy_from_slice(&x_next);
                 y.copy_from_slice(&x_next);
             } else {
-                let t_next = 0.5 * (1.0 + 4.0f64.mul_add(t_fista * t_fista, 1.0).sqrt());
+                let t_next = 0.5 * (1.0 + (4.0f64 * t_fista * t_fista + 1.0).sqrt());
                 let beta = (t_fista - 1.0) / t_next;
                 for j in 0..p {
-                    let extrap = beta.mul_add(x_next[j] - x[j], x_next[j]);
+                    let extrap = beta * (x_next[j] - x[j]) + x_next[j];
                     y[j] = extrap.clamp(lo[j], hi[j]);
                 }
                 x.copy_from_slice(&x_next);
@@ -663,7 +663,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
         if self.l2_lambda > 0.0 {
             for j in 0..p {
                 if is_penalized[j] {
-                    g_smooth[j] = self.l2_lambda.mul_add(x[j], g_smooth[j]);
+                    g_smooth[j] += self.l2_lambda * x[j];
                 }
             }
         }
@@ -682,7 +682,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
                     continue;
                 }
                 let subg = if l1_j > 0.0 {
-                    l1_j.mul_add(x[j].signum(), g_smooth[j])
+                    l1_j * x[j].signum() + g_smooth[j]
                 } else {
                     g_smooth[j]
                 };
@@ -737,7 +737,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
                     if self.l2_lambda > 0.0 {
                         for j in 0..p {
                             if is_penalized[j] {
-                                g_smooth[j] = self.l2_lambda.mul_add(x[j], g_smooth[j]);
+                                g_smooth[j] += self.l2_lambda * x[j];
                                 h_full[(j, j)] += self.l2_lambda;
                             }
                         }
@@ -756,7 +756,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
                             h_sub[(a, b)] = h_full[(ja, jb)];
                         }
                         let diag_scale = h_sub[(a, a)].abs().max(1.0);
-                        h_sub[(a, a)] = damp.mul_add(diag_scale, h_sub[(a, a)]);
+                        h_sub[(a, a)] += damp * diag_scale;
                     }
                     if rhs_sub.amax() <= self.gtol {
                         termination = TerminationReason::GradientTolerance;
@@ -775,7 +775,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
                     for _ls in 0..16 {
                         let mut x_cand = x.clone();
                         for (a, &ja) in active_idx.iter().enumerate() {
-                            let mut v = alpha.mul_add(delta_sub[a], x[ja]).clamp(lo[ja], hi[ja]);
+                            let mut v = (alpha * delta_sub[a] + x[ja]).clamp(lo[ja], hi[ja]);
                             if (active_signs[a] > 0.0 && v < 0.0)
                                 || (active_signs[a] < 0.0 && v > 0.0)
                             {
@@ -837,7 +837,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
         if self.l2_lambda > 0.0 {
             for j in 0..p {
                 if is_penalized[j] {
-                    g_smooth[j] = self.l2_lambda.mul_add(x[j], g_smooth[j]);
+                    g_smooth[j] += self.l2_lambda * x[j];
                 }
             }
         }
@@ -885,7 +885,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
             let l1_j = if is_penalized[j] { self.l1_lambda } else { 0.0 };
             let l1_frozen = l1_j > 0.0 && x[j] == 0.0 && g_smooth[j].abs() <= l1_j * (1.0 + 1e-5);
             let subg = if l1_j > 0.0 && x[j] != 0.0 {
-                l1_j.mul_add(x[j].signum(), g_smooth[j])
+                l1_j * x[j].signum() + g_smooth[j]
             } else {
                 g_smooth[j]
             };
@@ -901,7 +901,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NnlsLasso {
         }
         let reg_pen = eval_l1_penalty(&x, &is_penalized, self.l1_lambda)
             + eval_l2_penalty(&x, &is_penalized, self.l2_lambda);
-        report.objective_cost = 2.0f64.mul_add(reg_pen, report.objective_cost);
+        report.objective_cost += 2.0f64 * reg_pen;
         if !report.objective_cost.is_finite() || cost_history.iter().any(|c| !c.is_finite()) {
             // A finite but enormous `l1_lambda` / `l2_lambda` can overflow the penalized objective.
             return Err(FitError::NonFiniteEvaluation);
@@ -1016,12 +1016,12 @@ mod tests {
                         .value(format!("{pfx2}amplitude").as_str())
                         .expect("present");
                     let z = (xi - c2) / s2;
-                    f = a2.mul_add((-0.5 * z * z).exp(), f);
+                    f += a2 * (-0.5 * z * z).exp();
                 }
                 let z = (xi - center) / sigma;
-                g_data = (-0.5 * z * z).exp().mul_add(f - yi, g_data);
+                g_data += (-0.5 * z * z).exp() * (f - yi);
             }
-            let g = l2.mul_add(a, g_data + l1);
+            let g = l2 * a + g_data + l1;
             if a > 0.0 {
                 assert!(
                     g.abs() <= 1e-6,
@@ -1040,7 +1040,7 @@ mod tests {
     #[test]
     fn overflowing_penalty_never_leaks_non_finite_objective_into_ok() {
         let x: Vec<f64> = (0..8).map(f64::from).collect();
-        let y: Vec<f64> = x.iter().map(|&xi| 0.5_f64.mul_add(xi, 1.0)).collect();
+        let y: Vec<f64> = x.iter().map(|&xi| 0.5_f64 * xi + 1.0).collect();
         let model = Model::leaf(crate::models::Linear::new("l_"));
         let mut params = Parameters::new();
         params

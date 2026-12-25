@@ -182,7 +182,7 @@ impl SmoothTermSpec {
                 1 => {
                     for w in line.windows(2) {
                         let d = theta[w[1]] - theta[w[0]];
-                        quad = d.mul_add(d, quad);
+                        quad += d * d;
                         for c in 0..p {
                             let off = c * n_total;
                             b_mat[(r, c)] = m_jac[off + w[1]] - m_jac[off + w[0]];
@@ -192,14 +192,11 @@ impl SmoothTermSpec {
                 }
                 _ => {
                     for w in line.windows(3) {
-                        let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
-                        quad = d.mul_add(d, quad);
+                        let d = (-2.0_f64) * theta[w[1]] + theta[w[2]] + theta[w[0]];
+                        quad += d * d;
                         for c in 0..p {
                             let off = c * n_total;
-                            b_mat[(r, c)] = (-2.0_f64).mul_add(
-                                m_jac[off + w[1]],
-                                m_jac[off + w[2]] + m_jac[off + w[0]],
-                            );
+                            b_mat[(r, c)] = (-2.0_f64) * m_jac[off + w[1]] + m_jac[off + w[2]] + m_jac[off + w[0]];
                         }
                         r += 1;
                     }
@@ -260,13 +257,13 @@ fn fellner_schall_step<X: Copy + Send + Sync + 'static>(
         let mut tr_k = 0.0_f64;
         for r in 0..b_mat.nrows() {
             for c in 0..p {
-                tr_k = bh[(r, c)].mul_add(b_mat[(r, c)], tr_k);
+                tr_k += bh[(r, c)] * b_mat[(r, c)];
             }
         }
         tr_k = tr_k.max(0.0);
         total_rank += rank_k;
-        smooth_quad_cost = lam_k.mul_add(quad_k, smooth_quad_cost);
-        rank_log_lam = rank_k.mul_add(lam_k.ln(), rank_log_lam);
+        smooth_quad_cost += lam_k * quad_k;
+        rank_log_lam += rank_k * lam_k.ln();
         term_stats.push((quad_k, rank_k, tr_k));
     }
 
@@ -300,7 +297,7 @@ fn fellner_schall_step<X: Copy + Send + Sync + 'static>(
 
     let reml_val = if report.objective == Objective::LeastSquares && report.scale_covar {
         let joint_stat = (report.objective_cost / n_minus_p0).max(1e-300);
-        n_minus_p0.mul_add(joint_stat.ln(), log_det_h - rank_log_lam)
+        n_minus_p0 * joint_stat.ln() + log_det_h - rank_log_lam
     } else {
         report.objective_cost + log_det_h - rank_log_lam
     };
@@ -315,7 +312,7 @@ fn fellner_schall_step<X: Copy + Send + Sync + 'static>(
         // Wood & Fasiolo (2017) Eq. 4:
         // lambda_new = (rank(S_k) - lambda * tr(H_unscaled^{-1} S_k)) / (||D_k theta||^2 / sigma^2)
         //            = lambda * (rank(S_k) - lambda * tr(H_unscaled^{-1} S_k)) / (lambda * ||D_k theta||^2 / sigma^2)
-        let num = lam_k.mul_add(-tr_k, rank_k).clamp(1e-8 * rank_k, rank_k);
+        let num = (lam_k * -tr_k + rank_k).clamp(1e-8 * rank_k, rank_k);
         let denom = (lam_k * quad_k / sigma2).max(1e-30);
         let ratio = (num / denom).clamp(1e-3, 1e3);
         let updated = (lam_k * ratio).clamp(config.min_lambda, config.max_lambda);
@@ -375,16 +372,16 @@ where
 
     for _ in 1..max_evals {
         let xm = 0.5 * (a + b);
-        let tol1 = tol.mul_add(x.abs(), 1e-10);
+        let tol1 = tol * x.abs() + 1e-10;
         let tol2 = 2.0 * tol1;
-        if (x - xm).abs() <= 0.5f64.mul_add(-(b - a), tol2) {
+        if (x - xm).abs() <= 0.5f64 * -(b - a) + tol2 {
             break;
         }
         let mut use_golden = true;
         if e.abs() > tol1 {
             let r = (x - w) * (fx - fv);
             let mut q = (x - v) * (fx - fw);
-            let mut p = (x - v).mul_add(q, -(x - w) * r);
+            let mut p = (x - v) * q + -(x - w) * r;
             q = 2.0 * (q - r);
             if q > 0.0 {
                 p = -p;
@@ -676,7 +673,7 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                         .iter()
                         .zip(proposed.iter())
                         .map(|(&old, &new_l)| {
-                            let u = step_scale.mul_add(new_l.ln() - old.ln(), old.ln());
+                            let u = step_scale * (new_l.ln() - old.ln()) + old.ln();
                             u.exp().clamp(config.min_lambda, config.max_lambda)
                         })
                         .collect();
@@ -684,7 +681,7 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                         outer_iters += 1;
                         let (cand_reml, cand_next) =
                             fellner_schall_step(&rep, &terms, &cand_lams, config);
-                        if cand_reml <= 1e-6f64.mul_add(cur_reml.abs().max(1.0), cur_reml)
+                        if cand_reml <= 1e-6f64 * cur_reml.abs().max(1.0) + cur_reml
                             || (_bt == 3 && outer_iters < config.max_outer_iter)
                         {
                             accepted = Some((cand_lams, rep, cand_reml, cand_next));
@@ -797,7 +794,7 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                         } else {
                             (g as f64) / ((n_grid - 1) as f64)
                         };
-                        let u = frac.mul_add(ln_max - ln_min, ln_min);
+                        let u = frac * (ln_max - ln_min) + ln_min;
                         trial[k] = u.exp().clamp(config.min_lambda, config.max_lambda);
                         match solve_at(&trial, &warm, &mut priors) {
                             Ok(rep) => {

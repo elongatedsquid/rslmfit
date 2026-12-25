@@ -121,7 +121,7 @@ impl Component<f64> for Gaussian {
         let mu = x[max_idx];
 
         // Estimate sigma from half-maximum crossings around max_idx
-        let half = 0.5f64.mul_add(max_y - min_y, min_y);
+        let half = 0.5f64 * (max_y - min_y) + min_y;
         let left_x = x[..=max_idx]
             .iter()
             .zip(y[..=max_idx].iter())
@@ -440,7 +440,7 @@ fn skew_mode_z(gamma: f64) -> f64 {
 }
 
 fn eval_skew_mode(p: &[f64]) -> f64 {
-    p[2].mul_add(skew_mode_z(p[3]), p[1])
+    p[2] * skew_mode_z(p[3]) + p[1]
 }
 
 fn skew_fwhm_unit(gam: f64) -> f64 {
@@ -850,9 +850,9 @@ impl Component<[f64; 2]> for Gaussian2D {
         for (&[px, py], oi) in x.iter().zip(out.iter_mut()) {
             let dx = px - cx;
             let dy = py - cy;
-            let zu = dx.mul_add(c, dy * s) * inv_sx;
-            let zv = dy.mul_add(c, -(dx * s)) * inv_sy;
-            *oi = a * (-0.5 * zu.mul_add(zu, zv * zv)).exp();
+            let zu = (dx * c + dy * s) * inv_sx;
+            let zv = (dy * c + -(dx * s)) * inv_sy;
+            *oi = a * (-0.5 * (zu * zu + zv * zv)).exp();
         }
     }
 
@@ -874,22 +874,22 @@ impl Component<[f64; 2]> for Gaussian2D {
         for i in 0..m {
             let dx = x[i][0] - cx;
             let dy = x[i][1] - cy;
-            let u = dx.mul_add(c, dy * s);
-            let v = dy.mul_add(c, -(dx * s));
+            let u = dx * c + dy * s;
+            let v = dy * c + -(dx * s);
             let zu = u * inv_sx;
             let zv = v * inv_sy;
-            let e = (-0.5 * zu.mul_add(zu, zv * zv)).exp();
+            let e = (-0.5 * (zu * zu + zv * zv)).exp();
             let f = a * e;
             out[i] = f;
             col_a[i] = e;
             // d/d(cx) = f * (zu * c / sx - zv * s / sy)
-            col_cx[i] = f * (zu * inv_sx).mul_add(c, -(zv * inv_sy * s));
+            col_cx[i] = f * ((zu * inv_sx) * c + -(zv * inv_sy * s));
             // d/d(cy) = f * (zu * s / sx + zv * c / sy)
-            col_cy[i] = f * (zu * inv_sx).mul_add(s, zv * inv_sy * c);
+            col_cy[i] = f * ((zu * inv_sx) * s + zv * inv_sy * c);
             col_sx[i] = f * zu * zu * inv_sx;
             col_sy[i] = f * zv * zv * inv_sy;
             // du/dtheta = v, dv/dtheta = -u => d(-0.5*(u^2/sx^2 + v^2/sy^2))/dtheta = u*v*(1/sy^2 - 1/sx^2)
-            col_th[i] = f * u * v * inv_sy.mul_add(inv_sy, -(inv_sx * inv_sx));
+            col_th[i] = f * u * v * (inv_sy * inv_sy + -(inv_sx * inv_sx));
         }
         true
     }

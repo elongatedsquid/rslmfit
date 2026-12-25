@@ -122,7 +122,7 @@ impl LbfgsHistory {
             let a = self.rho[slot] * dot;
             self.alphas[i] = a;
             for (q, &yv) in dir_out.iter_mut().zip(self.y[slot].iter()) {
-                *q = a.mul_add(-yv, *q);
+                *q += a * -yv;
             }
         }
 
@@ -148,7 +148,7 @@ impl LbfgsHistory {
             let beta = self.rho[slot] * dot;
             let diff = self.alphas[i] - beta;
             for (r, &sv) in dir_out.iter_mut().zip(self.s[slot].iter()) {
-                *r = diff.mul_add(sv, *r);
+                *r += diff * sv;
             }
         }
 
@@ -268,7 +268,7 @@ fn lbfgs_cosine_grad_and_diag<X: Copy + Send + Sync + 'static>(
                             return 0.0;
                         }
                         let fi = vals[i].max(POISSON_MODEL_FLOOR);
-                        (col[i] * col[i]) / (fi * alpha.mul_add(fi, 1.0))
+                        (col[i] * col[i]) / (fi * (alpha * fi + 1.0))
                     })
                     .sum(),
                 Objective::Binomial => (0..m)
@@ -303,8 +303,7 @@ fn lbfgs_cosine_grad_and_diag<X: Copy + Send + Sync + 'static>(
                         let fi = vals[i];
                         let s2 = bg_sigma[i] * bg_sigma[i];
                         let d = bg[i] - s2 - fi;
-                        let disc = d
-                            .mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2)))
+                        let disc = (d * d + 4.0 * (s2 * yi + fi * (bg[i] - s2)))
                             .max(0.0);
                         let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
                         let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
@@ -333,7 +332,7 @@ fn lbfgs_cosine_grad_and_diag<X: Copy + Send + Sync + 'static>(
                             ) else {
                                 return 0.0;
                             };
-                            let eff_var = a2.mul_add(b_hat, mu_s).max(POISSON_MODEL_FLOOR);
+                            let eff_var = (a2 * b_hat + mu_s).max(POISSON_MODEL_FLOOR);
                             (col[i] * col[i]) / eff_var
                         })
                         .sum()
@@ -487,13 +486,13 @@ impl Lbfgs {
 
             for _ls in 0..44 {
                 for j in 0..p {
-                    phi_next[j] = alpha.mul_add(dir[j], phi[j]);
+                    phi_next[j] = alpha * dir[j] + phi[j];
                 }
                 nfev += 1;
                 if compiled.eval(scratch, problem.x, &phi_next).is_ok()
                     && let Ok(c_try) =
                         eval_problem_cost(&scratch.reg_vals[..m], problem, compiled, scratch)
-                    && c_try <= (c1 * alpha).mul_add(slope, cost)
+                    && c_try <= (c1 * alpha) * slope + cost
                 {
                     cost_next = c_try;
                     step_accepted = true;
@@ -741,10 +740,10 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for LbfgsB {
             let mut max_proj_cos = 0.0_f64;
             for j in 0..p {
                 let at_lo = lo[j].is_finite()
-                    && x[j] <= 1e-15f64.mul_add(lo[j].abs().max(1.0), lo[j])
+                    && x[j] <= 1e-15f64 * lo[j].abs().max(1.0) + lo[j]
                     && grad[j] >= 0.0;
                 let at_hi = hi[j].is_finite()
-                    && x[j] >= 1e-15f64.mul_add(-hi[j].abs().max(1.0), hi[j])
+                    && x[j] >= 1e-15f64 * -hi[j].abs().max(1.0) + hi[j]
                     && grad[j] <= 0.0;
                 active[j] = at_lo || at_hi;
                 masked_grad[j] = if active[j] { 0.0 } else { grad[j] };
@@ -810,8 +809,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for LbfgsB {
             for _ls in 0..48 {
                 let mut lin_decrease = 0.0_f64;
                 for j in 0..p {
-                    x_next[j] = alpha.mul_add(dir[j], x[j]).clamp(lo[j], hi[j]);
-                    lin_decrease = grad[j].mul_add(x_next[j] - x[j], lin_decrease);
+                    x_next[j] = (alpha * dir[j] + x[j]).clamp(lo[j], hi[j]);
+                    lin_decrease += grad[j] * (x_next[j] - x[j]);
                 }
                 if lin_decrease < 0.0 {
                     nfev += 1;
@@ -822,7 +821,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for LbfgsB {
                             &raw_compiled,
                             &raw_scratch,
                         )
-                        && c_try <= c1.mul_add(lin_decrease, cost)
+                        && c_try <= c1 * lin_decrease + cost
                     {
                         cost_next = c_try;
                         step_accepted = true;

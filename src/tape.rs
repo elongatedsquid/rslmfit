@@ -213,7 +213,7 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                 let pa = param_indices[a];
                 for b in 0..k {
                     let pb = param_indices[b];
-                    var_g = (local_grad[a] * local_grad[b]).mul_add(covariance[(pa, pb)], var_g);
+                    var_g += (local_grad[a] * local_grad[b]) * covariance[(pa, pb)];
                 }
             }
             derived.insert(
@@ -255,7 +255,7 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                 (self.spec.grad)(&vals, &mut grad);
                 let mut eps = 0.0_f64;
                 for (g, d) in grad.iter().zip(args.iter()) {
-                    eps = g.mul_add(d.eps, eps);
+                    eps += g * d.eps;
                 }
                 Dual::new(val, eps)
             }
@@ -267,7 +267,7 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                 let mut scale = 1.0_f64;
                 for (i, j) in args.iter().enumerate() {
                     vals[i] = j.val;
-                    v1_norm_sq = j.d1.mul_add(j.d1, v1_norm_sq);
+                    v1_norm_sq += j.d1 * j.d1;
                     scale = scale.max(j.val.abs());
                 }
                 let val = (self.spec.eval)(&vals);
@@ -276,8 +276,8 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                 let mut d1 = 0.0_f64;
                 let mut grad_dot_d2 = 0.0_f64;
                 for (g, j) in grad0.iter().zip(args.iter()) {
-                    d1 = g.mul_add(j.d1, d1);
-                    grad_dot_d2 = g.mul_add(j.d2, grad_dot_d2);
+                    d1 += g * j.d1;
+                    grad_dot_d2 += g * j.d2;
                 }
                 let v1_norm = v1_norm_sq.sqrt();
                 let hvv = if v1_norm > 1e-30 {
@@ -285,8 +285,8 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                     let mut vp = vec![0.0_f64; k];
                     let mut vm = vec![0.0_f64; k];
                     for i in 0..k {
-                        vp[i] = h.mul_add(args[i].d1, vals[i]);
-                        vm[i] = (-h).mul_add(args[i].d1, vals[i]);
+                        vp[i] = h * args[i].d1 + vals[i];
+                        vm[i] = (-h) * args[i].d1 + vals[i];
                     }
                     let mut gp = vec![0.0_f64; k];
                     let mut gm = vec![0.0_f64; k];
@@ -294,7 +294,7 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                     (self.spec.grad)(&vm, &mut gm);
                     let mut acc = 0.0_f64;
                     for i in 0..k {
-                        acc = ((gp[i] - gm[i]) / (2.0 * h)).mul_add(args[i].d1, acc);
+                        acc += ((gp[i] - gm[i]) / (2.0 * h)) * args[i].d1;
                     }
                     acc
                 } else {
@@ -625,7 +625,7 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                             if coeff != 0.0 {
                                 let src_col = &scratch.local_jac[l * m..(l + 1) * m];
                                 for (dj, &sj) in dst_col.iter_mut().zip(src_col.iter()) {
-                                    *dj = coeff.mul_add(sj, *dj);
+                                    *dj += coeff * sj;
                                 }
                             }
                         }
@@ -691,7 +691,7 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                                     .zip(u.iter())
                                     .zip(v.iter())
                                 {
-                                    *jui = vi.mul_add(*jui, ui * jvi);
+                                    *jui = vi * *jui + ui * jvi;
                                 }
                             }
                             for (ui, &vi) in u.iter_mut().zip(v.iter()) {
@@ -709,7 +709,7 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
                                     .zip(v.iter())
                                 {
                                     let q = ui / vi;
-                                    *jui = q.mul_add(-jvi, *jui) / vi;
+                                    *jui = (q * -jvi + *jui) / vi;
                                 }
                             }
                             for (ui, &vi) in u.iter_mut().zip(v.iter()) {
@@ -1007,8 +1007,8 @@ impl CompiledModel<f64> {
             hs[i] = h;
             u_p1[i] = u[i] + h;
             u_m1[i] = u[i] - h;
-            u_p2[i] = 2.0f64.mul_add(h, u[i]);
-            u_m2[i] = (-2.0f64).mul_add(h, u[i]);
+            u_p2[i] = 2.0f64 * h + u[i];
+            u_m2[i] = (-2.0f64) * h + u[i];
         }
 
         scratch.ensure_len(self, m);
@@ -1043,7 +1043,7 @@ impl CompiledModel<f64> {
                         leaf.component.eval_into(&u_m2, lp, &mut fm2);
                         for i in 0..m {
                             // 4th-order Richardson stencil: (-f(+2h) + 8 f(+h) - 8 f(-h) + f(-2h)) / (12 h)
-                            let d4 = (8.0f64.mul_add(fp1[i] - fm1[i], fm2[i] - fp2[i]))
+                            let d4 = (8.0f64 * (fp1[i] - fm1[i]) + fm2[i] - fp2[i])
                                 / (12.0 * hs[i]);
                             dst_d[i] = if d4.is_finite() {
                                 d4
@@ -1095,14 +1095,14 @@ impl CompiledModel<f64> {
                         }
                         BinaryOp::Mul => {
                             for i in 0..m {
-                                u_d[i] = u_d[i].mul_add(v_v[i], u_v[i] * v_d[i]);
+                                u_d[i] = u_d[i] * v_v[i] + u_v[i] * v_d[i];
                                 u_v[i] *= v_v[i];
                             }
                         }
                         BinaryOp::Div => {
                             for i in 0..m {
                                 let q = u_v[i] / v_v[i];
-                                u_d[i] = q.mul_add(-v_d[i], u_d[i]) / v_v[i];
+                                u_d[i] = (q * -v_d[i] + u_d[i]) / v_v[i];
                                 u_v[i] = q;
                             }
                         }

@@ -110,7 +110,7 @@ impl Component<f64> for Sine {
     fn eval_into(&self, x: &[f64], p: &[f64], out: &mut [f64]) {
         let (a, w, phi) = (p[0], p[1], p[2]);
         for (&xi, oi) in x.iter().zip(out.iter_mut()) {
-            *oi = a * w.mul_add(xi, phi).sin();
+            *oi = a * (w * xi + phi).sin();
         }
     }
 
@@ -126,7 +126,7 @@ impl Component<f64> for Sine {
         let (col_a, rest) = jac_col_major.split_at_mut(m);
         let (col_w, col_phi) = rest.split_at_mut(m);
         for i in 0..m {
-            let (s, c) = w.mul_add(x[i], phi).sin_cos();
+            let (s, c) = (w * x[i] + phi).sin_cos();
             out[i] = a * s;
             col_a[i] = s;
             col_w[i] = a * x[i] * c;
@@ -225,7 +225,7 @@ impl Component<f64> for DampedSine {
     fn eval_into(&self, x: &[f64], p: &[f64], out: &mut [f64]) {
         let (a, k, w, phi) = (p[0], p[1], p[2], p[3]);
         for (&xi, oi) in x.iter().zip(out.iter_mut()) {
-            *oi = a * (-k * xi).exp() * w.mul_add(xi, phi).sin();
+            *oi = a * (-k * xi).exp() * (w * xi + phi).sin();
         }
     }
 
@@ -244,7 +244,7 @@ impl Component<f64> for DampedSine {
         for i in 0..m {
             let xi = x[i];
             let env = (-k * xi).exp();
-            let (s, c) = w.mul_add(xi, phi).sin_cos();
+            let (s, c) = (w * xi + phi).sin_cos();
             let f = a * env * s;
             out[i] = f;
             col_a[i] = env * s;

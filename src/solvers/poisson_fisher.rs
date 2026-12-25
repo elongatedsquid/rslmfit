@@ -296,7 +296,7 @@ impl PoissonFisher {
                     };
                     pc
                 };
-                let cost_try = 0.5f64.mul_add(deviance_try, prior_try);
+                let cost_try = 0.5f64 * deviance_try + prior_try;
                 let actual_red = cost - cost_try;
 
                 let mut pred_red = 0.0_f64;
@@ -305,13 +305,12 @@ impl PoissonFisher {
                     // no longer the damped-system solution.
                     let fd = &f_mat * &dphi;
                     for j in 0..p {
-                        pred_red = dphi[j].mul_add(0.5f64.mul_add(-fd[j], score[j]), pred_red);
+                        pred_red += dphi[j] * (0.5f64 * -fd[j] + score[j]);
                     }
                 } else {
                     for j in 0..p {
                         let d2 = (diag_scale[j] * diag_scale[j]).max(1e-60);
-                        pred_red =
-                            dphi[j].mul_add(lambda.mul_add(d2 * dphi[j], score[j]), pred_red);
+                        pred_red += dphi[j] * (lambda * d2 * dphi[j] + score[j]);
                     }
                     pred_red *= 0.5;
                 }
@@ -319,7 +318,7 @@ impl PoissonFisher {
                 if actual_red > 0.0 && pred_red > 0.0 {
                     let rho = actual_red / pred_red;
                     phi.copy_from_slice(&phi_try);
-                    let factor = (1.0 - 2.0f64.mul_add(rho, -1.0).powi(3)).max(1.0 / 3.0);
+                    let factor = (1.0 - (2.0f64 * rho + -1.0).powi(3)).max(1.0 / 3.0);
                     lambda = (lambda * factor).max(1e-15);
                     nu = 2.0;
                     accepted = true;

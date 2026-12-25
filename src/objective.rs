@@ -304,7 +304,7 @@ impl Weights {
                 }
                 // Symmetrize floating-point rounding asymmetry without `cov + cov^T` overflow
                 let sym = DMatrix::from_fn(m, m, |i, j| {
-                    0.5_f64.mul_add(cov[(j, i)], 0.5 * cov[(i, j)])
+                    0.5_f64 * cov[(j, i)] + 0.5 * cov[(i, j)]
                 });
                 let chol = sym.cholesky().ok_or(FitError::InvalidConfig(
                     "Weights::Covariance matrix must be symmetric positive definite",
@@ -383,7 +383,7 @@ impl Loss {
                     (s, 1.0)
                 } else {
                     let r = s.sqrt();
-                    (c2.mul_add(-1.0, 2.0 * c * r), c / r)
+                    (-c2 + 2.0 * c * r, c / r)
                 }
             }
             Self::Cauchy(c) => {
@@ -394,7 +394,7 @@ impl Loss {
             Self::Arctan(c) => {
                 let c2 = c * c;
                 let z = s / c2;
-                (c2 * z.atan(), 1.0 / z.mul_add(z, 1.0))
+                (c2 * z.atan(), 1.0 / (z * z + 1.0))
             }
         }
     }
@@ -418,7 +418,7 @@ impl Loss {
                     (s, 1.0, 0.0)
                 } else {
                     let r = s.sqrt();
-                    (c2.mul_add(-1.0, 2.0 * c * r), c / r, -0.5 * c / (s * r))
+                    (-c2 + 2.0 * c * r, c / r, -0.5 * c / (s * r))
                 }
             }
             Self::Cauchy(c) => {
@@ -430,7 +430,7 @@ impl Loss {
             Self::Arctan(c) => {
                 let c2 = c * c;
                 let z = s / c2;
-                let inv = 1.0 / z.mul_add(z, 1.0);
+                let inv = 1.0 / (z * z + 1.0);
                 (c2 * z.atan(), inv, -2.0 * z * inv * inv / c2)
             }
         }

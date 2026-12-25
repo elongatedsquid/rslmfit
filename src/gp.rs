@@ -577,7 +577,7 @@ impl<const D: usize> GpKernel<D> {
                 let mut q = 0.0_f64;
                 for ((&ai, &bi), &ls) in a.iter().zip(b.iter()).zip(length_scales.iter()) {
                     let d = (ai - bi) / ls;
-                    q = d.mul_add(d, q);
+                    q += d * d;
                 }
                 variance * (-0.5 * q).exp()
             }
@@ -600,7 +600,7 @@ impl<const D: usize> GpKernel<D> {
                 length_scale,
             } => {
                 let u = SQRT_5 * sq_dist(a, b).sqrt() / length_scale;
-                let poly = (u * u).mul_add(1.0 / 3.0, 1.0 + u);
+                let poly = (u * u) * 1.0 / 3.0 + 1.0 + u;
                 variance * poly * (-u).exp()
             }
             Self::ArdMatern52 {
@@ -610,10 +610,10 @@ impl<const D: usize> GpKernel<D> {
                 let mut r2 = 0.0_f64;
                 for ((&ai, &bi), &ls) in a.iter().zip(b.iter()).zip(length_scales.iter()) {
                     let d = (ai - bi) / ls;
-                    r2 = d.mul_add(d, r2);
+                    r2 += d * d;
                 }
                 let u = SQRT_5 * r2.sqrt();
-                let poly = (u * u).mul_add(1.0 / 3.0, 1.0 + u);
+                let poly = (u * u) * 1.0 / 3.0 + 1.0 + u;
                 variance * poly * (-u).exp()
             }
             Self::RationalQuadratic {
@@ -633,7 +633,7 @@ impl<const D: usize> GpKernel<D> {
                 let mut s_sum = 0.0_f64;
                 for (&ai, &bi) in a.iter().zip(b.iter()) {
                     let s = (PI * (ai - bi) / period).sin();
-                    s_sum = s.mul_add(s, s_sum);
+                    s_sum += s * s;
                 }
                 variance * (-2.0 * s_sum / (length_scale * length_scale)).exp()
             }
@@ -644,9 +644,9 @@ impl<const D: usize> GpKernel<D> {
             } => {
                 let mut dot = 0.0_f64;
                 for ((&ai, &bi), &ci) in a.iter().zip(b.iter()).zip(center.iter()) {
-                    dot = (ai - ci).mul_add(bi - ci, dot);
+                    dot += (ai - ci) * (bi - ci);
                 }
-                slope_variance.mul_add(dot, *bias_variance)
+                slope_variance * dot + *bias_variance
             }
             Self::Sum(k1, k2) => k1.eval(a, b) + k2.eval(a, b),
             Self::Product(k1, k2) => k1.eval(a, b) * k2.eval(a, b),
@@ -719,7 +719,7 @@ impl<const D: usize> GpKernel<D> {
             } => {
                 let u = SQRT_5 * sq_dist(a, b).sqrt() / length_scale;
                 let eu = (-u).exp();
-                let poly = (u * u).mul_add(1.0 / 3.0, 1.0 + u);
+                let poly = (u * u) * 1.0 / 3.0 + 1.0 + u;
                 let k = variance * poly * eu;
                 grad_out[0] = k;
                 grad_out[1] = variance * (u * u * (1.0 + u) / 3.0) * eu;
@@ -740,7 +740,7 @@ impl<const D: usize> GpKernel<D> {
                 }
                 let u = SQRT_5 * r2.sqrt();
                 let eu = (-u).exp();
-                let poly = (u * u).mul_add(1.0 / 3.0, 1.0 + u);
+                let poly = (u * u) * 1.0 / 3.0 + 1.0 + u;
                 let k = variance * poly * eu;
                 grad_out[0] = k;
                 let factor = variance * (5.0 * (1.0 + u) / 3.0) * eu;
@@ -774,8 +774,8 @@ impl<const D: usize> GpKernel<D> {
                 for (&ai, &bi) in a.iter().zip(b.iter()) {
                     let delta = PI * (ai - bi) / period;
                     let (s, c) = delta.sin_cos();
-                    s_sum = s.mul_add(s, s_sum);
-                    sc_delta = (s * c).mul_add(delta, sc_delta);
+                    s_sum += s * s;
+                    sc_delta += (s * c) * delta;
                 }
                 let inv_l2 = 1.0 / (length_scale * length_scale);
                 let k = variance * (-2.0 * s_sum * inv_l2).exp();
@@ -791,11 +791,11 @@ impl<const D: usize> GpKernel<D> {
             } => {
                 let mut dot = 0.0_f64;
                 for ((&ai, &bi), &ci) in a.iter().zip(b.iter()).zip(center.iter()) {
-                    dot = (ai - ci).mul_add(bi - ci, dot);
+                    dot += (ai - ci) * (bi - ci);
                 }
                 grad_out[0] = *bias_variance;
                 grad_out[1] = slope_variance * dot;
-                slope_variance.mul_add(dot, *bias_variance)
+                slope_variance * dot + *bias_variance
             }
             Self::Sum(k1, k2) => {
                 let n1 = k1.num_hyperparams();
@@ -877,7 +877,7 @@ impl<const D: usize> GpKernel<D> {
                 let mut r2 = 0.0_f64;
                 for ((&ai, &bi), &ls) in a.iter().zip(b.iter()).zip(length_scales.iter()) {
                     let d = (ai - bi) / ls;
-                    r2 = d.mul_add(d, r2);
+                    r2 += d * d;
                 }
                 let u = SQRT_5 * r2.sqrt();
                 let ls_ax = length_scales[axis];
@@ -911,8 +911,7 @@ impl<const D: usize> GpKernel<D> {
             } => slope_variance * (b[axis] - center[axis]),
             Self::Sum(k1, k2) => k1.eval_d_dcoord(a, b, axis) + k2.eval_d_dcoord(a, b, axis),
             Self::Product(k1, k2) => k1
-                .eval_d_dcoord(a, b, axis)
-                .mul_add(k2.eval(a, b), k1.eval(a, b) * k2.eval_d_dcoord(a, b, axis)),
+                .eval_d_dcoord(a, b, axis) * k2.eval(a, b) + k1.eval(a, b) * k2.eval_d_dcoord(a, b, axis),
         }
     }
 }
@@ -922,7 +921,7 @@ fn sq_dist<const D: usize>(a: &[f64; D], b: &[f64; D]) -> f64 {
     let mut s = 0.0_f64;
     for (&ai, &bi) in a.iter().zip(b.iter()) {
         let d = ai - bi;
-        s = d.mul_add(d, s);
+        s += d * d;
     }
     s
 }
@@ -1536,14 +1535,13 @@ impl<const D: usize> GaussianProcess<D> {
                         let phase = ((start_idx * 7 + j * 13 + 3) as f64) * 1.324_717_957_244_746;
                         let shift = phase.sin() * 1.8;
                         let base = if opt_n && j + 1 == eta0.len() {
-                            (0.05 * y_var / (start_idx as f64).mul_add(3.0, 1.0)).ln()
+                            (0.05 * y_var / ((start_idx as f64) * 3.0 + 1.0)).ln()
                         } else if j == 0 {
                             y_var.ln()
                         } else {
-                            (coord_span / (start_idx as f64).mul_add(2.0, 1.0)).ln()
+                            (coord_span / ((start_idx as f64) * 2.0 + 1.0)).ln()
                         };
-                        *val = 0.5f64
-                            .mul_add(*val + base, shift)
+                        *val = (0.5f64 * (*val + base) + shift)
                             .clamp(LOG_HYPER_MIN + 1.0, LOG_HYPER_MAX - 1.0);
                     }
                 }
@@ -1743,7 +1741,7 @@ impl<X: GpPoint<D>, const D: usize> FittedGp<X, D> {
                     if n_basis > 0 {
                         self.mean.eval_basis(&c, &mut h_star);
                         for (&hj, &bj) in h_star.iter().zip(self.mean_coeffs.iter()) {
-                            mu = hj.mul_add(bj, mu);
+                            mu += hj * bj;
                         }
                     }
 
@@ -1766,8 +1764,8 @@ impl<X: GpPoint<D>, const D: usize> FittedGp<X, D> {
                     latent_variance.push(var_lat);
                     obs_variance.push(var_obs);
                     stderr.push(se);
-                    ci_lower.push((-self.z_crit).mul_add(se, mu));
-                    ci_upper.push(self.z_crit.mul_add(se, mu));
+                    ci_lower.push((-self.z_crit) * se + mu);
+                    ci_upper.push(self.z_crit * se + mu);
                 }
             }
             GpPosteriorBackend::Fitc {
@@ -1789,7 +1787,7 @@ impl<X: GpPoint<D>, const D: usize> FittedGp<X, D> {
                     if n_basis > 0 {
                         self.mean.eval_basis(&c, &mut h_star);
                         for (&hj, &bj) in h_star.iter().zip(self.mean_coeffs.iter()) {
-                            mu = hj.mul_add(bj, mu);
+                            mu += hj * bj;
                         }
                     }
 
@@ -1812,8 +1810,8 @@ impl<X: GpPoint<D>, const D: usize> FittedGp<X, D> {
                     latent_variance.push(var_lat);
                     obs_variance.push(var_obs);
                     stderr.push(se);
-                    ci_lower.push((-self.z_crit).mul_add(se, mu));
-                    ci_upper.push(self.z_crit.mul_add(se, mu));
+                    ci_lower.push((-self.z_crit) * se + mu);
+                    ci_upper.push(self.z_crit * se + mu);
                 }
             }
         }
@@ -1940,7 +1938,7 @@ impl<X: GpPoint<D>, const D: usize> FittedGp<X, D> {
         } else {
             // Diagonal fallback if test points contain exact duplicates with singular kernel
             for i in 0..m {
-                cov[(i, i)] = 1e-8f64.mul_add(scale, cov[(i, i)].max(0.0));
+                cov[(i, i)] = 1e-8f64 * scale + cov[(i, i)].max(0.0);
             }
             Cholesky::new(cov)
                 .map(Cholesky::unpack)
@@ -2011,7 +2009,7 @@ impl<X: GpPoint<D>, const D: usize> FittedGp<X, D> {
                 for i in 0..n {
                     let inv_lam = 1.0 / lambda_diag[i];
                     let wb_norm2: f64 = (0..w_b.nrows()).map(|r| w_b[(r, i)] * w_b[(r, i)]).sum();
-                    p_diag[i] = (inv_lam * inv_lam).mul_add(-wb_norm2, inv_lam).max(1e-30);
+                    p_diag[i] = ((inv_lam * inv_lam) * -wb_norm2 + inv_lam).max(1e-30);
                 }
                 if let Some(ds) = drift_state {
                     let w_d = chol_forward_mat(&ds.chol_ht_sig_inv_h, &ds.sig_inv_h.transpose());
@@ -2053,9 +2051,9 @@ impl<X: GpPoint<D>, const D: usize> FittedGp<X, D> {
             let var_i = 1.0 / pii;
             let res_i = alpha_vec[i] / pii;
             let mu_i = self.y_train[i] - res_i;
-            sse = res_i.mul_add(res_i, sse);
+            sse += res_i * res_i;
             let term = ln_2pi + var_i.ln() + (res_i * res_i) / var_i;
-            lpl = (-0.5f64).mul_add(term, lpl);
+            lpl += (-0.5f64) * term;
             loo_mean.push(mu_i);
             loo_variance.push(var_i);
             loo_residuals.push(res_i);
@@ -2110,7 +2108,7 @@ impl<X: GpPoint<D>, const D: usize> FittedGp<X, D> {
                     let mut g = drift_grad;
                     for (axis, g_ax) in g.iter_mut().enumerate() {
                         for (xi, &ai) in self.x_train.iter().zip(alpha.iter()) {
-                            *g_ax = self.kernel.eval_d_dcoord(&c, xi, axis).mul_add(ai, *g_ax);
+                            *g_ax += self.kernel.eval_d_dcoord(&c, xi, axis) * ai;
                         }
                     }
                     out.push(g);
@@ -2124,7 +2122,7 @@ impl<X: GpPoint<D>, const D: usize> FittedGp<X, D> {
                     let mut g = drift_grad;
                     for (axis, g_ax) in g.iter_mut().enumerate() {
                         for (uj, &gj) in inducing.iter().zip(gamma_u.iter()) {
-                            *g_ax = self.kernel.eval_d_dcoord(&c, uj, axis).mul_add(gj, *g_ax);
+                            *g_ax += self.kernel.eval_d_dcoord(&c, uj, axis) * gj;
                         }
                     }
                     out.push(g);
@@ -2390,8 +2388,8 @@ impl<X: GpPoint<D>, const D: usize> SemiparametricGpReport<X, D> {
                 let se = vl.sqrt();
                 gp_pred.obs_variance[i] = vl + self.discrepancy_gp.noise_variance;
                 gp_pred.stderr[i] = se;
-                gp_pred.ci_lower[i] = (-z).mul_add(se, gp_pred.mean[i]);
-                gp_pred.ci_upper[i] = z.mul_add(se, gp_pred.mean[i]);
+                gp_pred.ci_lower[i] = (-z) * se + gp_pred.mean[i];
+                gp_pred.ci_upper[i] = z * se + gp_pred.mean[i];
             }
         }
 
@@ -2537,7 +2535,7 @@ fn eval_exact_nlml_and_grad<const D: usize>(
     };
 
     let quad = y_vec.dot(&alpha);
-    let nlml = 0.5 * (n_eff as f64).mul_add(TAU.ln(), quad + log_det_ky + log_det_reml);
+    let nlml = 0.5 * ((n_eff as f64) * TAU.ln() + quad + log_det_ky + log_det_reml);
 
     if grad_kernel.is_some() || grad_noise.is_some() {
         // Projection / precision matrix P = K_y^{-1} (- K_y^{-1} H A^{-1} H^T K_y^{-1} for REML)
@@ -2549,7 +2547,7 @@ fn eval_exact_nlml_and_grad<const D: usize>(
         for c in 0..n {
             let ac = alpha[c];
             for r in 0..n {
-                p_minus_aa[(r, c)] = (-alpha[r]).mul_add(ac, p_minus_aa[(r, c)]);
+                p_minus_aa[(r, c)] += (-alpha[r]) * ac;
             }
         }
 
@@ -2558,7 +2556,7 @@ fn eval_exact_nlml_and_grad<const D: usize>(
                 let mut tr = 0.0_f64;
                 for c in 0..n {
                     for r in 0..n {
-                        tr = p_minus_aa[(r, c)].mul_add(dk[(r, c)], tr);
+                        tr += p_minus_aa[(r, c)] * dk[(r, c)];
                     }
                 }
                 gk[idx] = 0.5 * tr;
@@ -2676,7 +2674,7 @@ fn eval_fitc_nlml<const D: usize>(
     };
 
     let nlml =
-        0.5 * (n_eff as f64).mul_add(TAU.ln(), quad + log_det_lam + log_det_b + log_det_reml);
+        0.5 * ((n_eff as f64) * TAU.ln() + quad + log_det_lam + log_det_b + log_det_reml);
     nlml.is_finite().then_some(nlml)
 }
 
@@ -2803,7 +2801,7 @@ fn build_fitted_exact<X: GpPoint<D>, const D: usize>(
     };
 
     let quad = y_vec.dot(&alpha);
-    let lml = -0.5 * (n_eff as f64).mul_add(TAU.ln(), quad + log_det_ky + log_det_reml);
+    let lml = -0.5 * ((n_eff as f64) * TAU.ln() + quad + log_det_ky + log_det_reml);
     if !lml.is_finite()
         || alpha.iter().any(|v| !v.is_finite())
         || mean_coeffs.iter().any(|v| !v.is_finite())
@@ -2967,7 +2965,7 @@ fn build_fitted_fitc<X: GpPoint<D>, const D: usize>(
 
     let quad = y_vec.dot(&alpha);
     let lml =
-        -0.5 * (n_eff as f64).mul_add(TAU.ln(), quad + log_det_lam + log_det_b + log_det_reml);
+        -0.5 * ((n_eff as f64) * TAU.ln() + quad + log_det_lam + log_det_b + log_det_reml);
     if !lml.is_finite()
         || gamma_u.iter().any(|v| !v.is_finite())
         || mean_coeffs.iter().any(|v| !v.is_finite())
@@ -3120,7 +3118,7 @@ where
             let a = rho_hist[i] * dot;
             alphas[i] = a;
             for (qj, &yj) in q.iter_mut().zip(y_hist[i].iter()) {
-                *qj = (-a).mul_add(yj, *qj);
+                *qj += (-a) * yj;
             }
         }
         if m > 0 {
@@ -3146,7 +3144,7 @@ where
             let beta = rho_hist[i] * dot;
             let diff = alphas[i] - beta;
             for (qj, &sj) in q.iter_mut().zip(s_hist[i].iter()) {
-                *qj = diff.mul_add(sj, *qj);
+                *qj += diff * sj;
             }
         }
 
@@ -3191,12 +3189,12 @@ where
 
         for _bt in 0..20 {
             for ((xt, &xi), &di) in x_try.iter_mut().zip(x.iter()).zip(dir.iter()) {
-                *xt = step.mul_add(di, xi).clamp(LOG_HYPER_MIN, LOG_HYPER_MAX);
+                *xt = (step * di + xi).clamp(LOG_HYPER_MIN, LOG_HYPER_MAX);
             }
             if let Some(ft) = eval_fg(&x_try, &mut g_try)
                 && ft.is_finite()
                 && g_try.iter().all(|v| v.is_finite())
-                && ft <= (1e-4 * step).mul_add(dg, f)
+                && ft <= (1e-4 * step) * dg + f
             {
                 f_new = ft;
                 accepted = true;
@@ -3274,33 +3272,14 @@ fn normal_two_sided_quantile(confidence_level: f64) -> f64 {
     if p <= 0.97575 {
         let q = p - 0.5;
         let r = q * q;
-        let num = A[0]
-            .mul_add(r, A[1])
-            .mul_add(r, A[2])
-            .mul_add(r, A[3])
-            .mul_add(r, A[4])
-            .mul_add(r, A[5])
+        let num = (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5])
             * q;
-        let den = B[0]
-            .mul_add(r, B[1])
-            .mul_add(r, B[2])
-            .mul_add(r, B[3])
-            .mul_add(r, B[4])
-            .mul_add(r, 1.0);
+        let den = ((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0;
         num / den
     } else {
         let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        let num = C[0]
-            .mul_add(q, C[1])
-            .mul_add(q, C[2])
-            .mul_add(q, C[3])
-            .mul_add(q, C[4])
-            .mul_add(q, C[5]);
-        let den = D[0]
-            .mul_add(q, D[1])
-            .mul_add(q, D[2])
-            .mul_add(q, D[3])
-            .mul_add(q, 1.0);
+        let num = ((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5];
+        let den = (((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0;
         -num / den
     }
 }
@@ -3345,14 +3324,14 @@ mod tests {
         let coords: Vec<[f64; 2]> = (0..12)
             .map(|i| {
                 let t = i as f64;
-                [(t * 0.37).sin().mul_add(1.4, t * 0.12), (t * 0.51).cos()]
+                [(t * 0.37).sin() * 1.4 + t * 0.12, (t * 0.51).cos()]
             })
             .collect();
         let y: Vec<f64> = coords
             .iter()
-            .map(|&[x0, x1]| 0.4f64.mul_add(x0, (-0.3 * x1).exp()) + (1.7 * x0).sin())
+            .map(|&[x0, x1]| 0.4f64 * x0 + (-0.3 * x1).exp() + (1.7 * x0).sin())
             .collect();
-        let extra_var: Vec<f64> = (0..12).map(|i| (i as f64).mul_add(0.002, 0.005)).collect();
+        let extra_var: Vec<f64> = (0..12).map(|i| (i as f64) * 0.002 + 0.005).collect();
 
         let kernels: Vec<GpKernel<2>> = vec![
             GpKernel::rbf(1.3, 0.8),

@@ -428,7 +428,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                             for i in 0..m {
                                 let mut noise = 0.0_f64;
                                 for j in 0..=i {
-                                    noise = l[(i, j)].mul_add(z[j], noise);
+                                    noise += l[(i, j)] * z[j];
                                 }
                                 yb.push(fitted[i] + noise);
                             }
@@ -440,7 +440,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                     let mut yb = Vec::with_capacity(m);
                     for i in 0..m {
                         let sign: f64 = if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 };
-                        yb.push(sign.mul_add(residuals[i], fitted[i]));
+                        yb.push(sign * residuals[i] + fitted[i]);
                     }
                     (x.to_vec(), yb, weights.clone(), self.objective.clone())
                 }
@@ -451,14 +451,14 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                         for i in 0..m {
                             let mut noise = 0.0_f64;
                             for j in 0..=i {
-                                noise = l[(i, j)].mul_add(z[j], noise);
+                                noise += l[(i, j)] * z[j];
                             }
-                            yb.push(param_normal_scale.mul_add(noise, fitted[i]));
+                            yb.push(param_normal_scale * noise + fitted[i]);
                         }
                     } else {
                         for i in 0..m {
                             let z = rng.next_normal();
-                            yb.push(sigma_vec[i].mul_add(z, fitted[i]));
+                            yb.push(sigma_vec[i] * z + fitted[i]);
                         }
                     }
                     (x.to_vec(), yb, weights.clone(), self.objective.clone())
@@ -482,7 +482,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                             .map_or_else(
                                 |_| {
                                     let b = bg_counts[i].max(0.0);
-                                    (alpha.mul_add(b, fitted[i].max(0.0)), b)
+                                    (alpha * b + fitted[i].max(0.0), b)
                                 },
                                 |(_, ms, bh)| (ms.max(0.0), bh.max(0.0)),
                             );
@@ -574,7 +574,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             .map_err(|_| FitError::InvalidConfig("failed to construct standard normal"))?;
         let alpha = 1.0 - config.confidence;
         let q_lo = 0.5 * alpha;
-        let q_hi = 0.5f64.mul_add(-alpha, 1.0);
+        let q_hi = 0.5f64 * -alpha + 1.0;
         let z_lo = norm.inverse_cdf(q_lo);
         let z_hi = norm.inverse_cdf(q_hi);
 
@@ -604,7 +604,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             let a_j = accel[j];
             let bca_q = |z_a: f64| -> f64 {
                 let num = z0 + z_a;
-                let den = a_j.mul_add(-num, 1.0);
+                let den = a_j * -num + 1.0;
                 if den.abs() > 1e-12 {
                     norm.cdf(z0 + num / den).clamp(0.0, 1.0)
                 } else {
@@ -635,7 +635,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             for b in a..n_params {
                 let mut acc = 0.0_f64;
                 for d in &draws {
-                    acc = (d[a] - means[a]).mul_add(d[b] - means[b], acc);
+                    acc += (d[a] - means[a]) * (d[b] - means[b]);
                 }
                 let c = acc / denom;
                 covariance[(a, b)] = c;
@@ -724,7 +724,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                     let v = infl[j];
                     let v2 = v * v;
                     s2[j] += v2;
-                    s3[j] = v2.mul_add(v, s3[j]);
+                    s3[j] += v2 * v;
                 }
             }
         } else {
@@ -756,7 +756,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                     Objective::PoissonCash => ri / fi.max(POISSON_MODEL_FLOOR),
                     Objective::NegativeBinomial { alpha } => {
                         let f_pos = fi.max(POISSON_MODEL_FLOOR);
-                        ri / (f_pos * alpha.mul_add(f_pos, 1.0))
+                        ri / (f_pos * (alpha * f_pos + 1.0))
                     }
                     Objective::Binomial => {
                         let ni = swi * swi;
@@ -766,8 +766,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                     Objective::PoissonGaussianBg { bg, bg_sigma } => {
                         let sig2 = bg_sigma[i] * bg_sigma[i];
                         let d = bg[i] - sig2 - fi;
-                        let disc = d
-                            .mul_add(d, 4.0 * sig2.mul_add(y[i], fi * (bg[i] - sig2)))
+                        let disc = (d * d + 4.0 * (sig2 * y[i] + fi * (bg[i] - sig2)))
                             .max(0.0);
                         let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
                         let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
@@ -807,7 +806,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                     let v = infl[j];
                     let v2 = v * v;
                     s2[j] += v2;
-                    s3[j] = v2.mul_add(v, s3[j]);
+                    s3[j] += v2 * v;
                 }
             }
         }
@@ -838,9 +837,9 @@ pub(crate) fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
     let frac = pos - (lo as f64);
     let diff = sorted[hi] - sorted[lo];
     if diff.is_finite() {
-        frac.mul_add(diff, sorted[lo])
+        frac * diff + sorted[lo]
     } else {
-        (1.0 - frac).mul_add(sorted[lo], frac * sorted[hi])
+        (1.0 - frac) * sorted[lo] + frac * sorted[hi]
     }
 }
 
@@ -907,7 +906,7 @@ impl Rng {
         } else {
             // Normal approximation with continuity correction for large lambda.
             let z = self.next_normal();
-            let v = lambda.sqrt().mul_add(z, lambda).round();
+            let v = (lambda.sqrt() * z + lambda).round();
             if v <= 0.0 { 0 } else { v as u64 }
         }
     }

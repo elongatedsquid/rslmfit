@@ -121,7 +121,7 @@ impl Component<f64> for Lorentzian {
         let (a, mu, inv_g) = (p[0], p[1], 1.0 / p[2]);
         for (&xi, oi) in x.iter().zip(out.iter_mut()) {
             let z = (xi - mu) * inv_g;
-            *oi = a / z.mul_add(z, 1.0);
+            *oi = a / (z * z + 1.0);
         }
     }
 
@@ -138,7 +138,7 @@ impl Component<f64> for Lorentzian {
         let (col_mu, col_g) = rest.split_at_mut(m);
         for i in 0..m {
             let z = (x[i] - mu) * inv_g;
-            let inv_d = 1.0 / z.mul_add(z, 1.0);
+            let inv_d = 1.0 / (z * z + 1.0);
             let f = a * inv_d;
             out[i] = f;
             col_a[i] = inv_d;
@@ -186,7 +186,7 @@ const fn grad_pvoigt_fwhm(_p: &[f64], g: &mut [f64]) {
 
 fn pvoigt_shape_factor(eta: f64) -> f64 {
     let g_fac = (PI / LN_2).sqrt();
-    eta.mul_add(PI, (1.0 - eta) * g_fac)
+    eta * PI + (1.0 - eta) * g_fac
 }
 
 fn eval_pvoigt_area(p: &[f64]) -> f64 {

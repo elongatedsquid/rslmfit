@@ -715,7 +715,7 @@ impl Component<f64> for BoseEinstein {
             x_max = x_max.max(xi);
         }
         let span = (x_max - x_min).abs().max(1e-6);
-        let mu_est = 0.1f64.mul_add(-span, x_min);
+        let mu_est = 0.1f64 * -span + x_min;
         let kt_est = (0.25 * span).max(1e-4);
         let max_y = y.iter().copied().fold(f64::NEG_INFINITY, f64::max).max(1e-6);
         drop(params.set(self.amplitude(), max_y));

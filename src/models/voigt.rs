@@ -28,13 +28,13 @@ const VOIGT_SPECS: [ParamSpec; 4] = [
 fn eval_voigt_fwhm(p: &[f64]) -> f64 {
     let fg = FWHM_PER_SIGMA * p[2];
     let fl = 2.0 * p[3];
-    0.5346f64.mul_add(fl, 0.2166f64.mul_add(fl * fl, fg * fg).sqrt())
+    0.5346f64 * fl + (0.2166f64 * fl * fl + fg * fg).sqrt()
 }
 
 fn grad_voigt_fwhm(p: &[f64], g: &mut [f64]) {
     let fg = FWHM_PER_SIGMA * p[2];
     let fl = 2.0 * p[3];
-    let root = 0.2166f64.mul_add(fl * fl, fg * fg).sqrt().max(1e-18);
+    let root = (0.2166f64 * fl * fl + fg * fg).sqrt().max(1e-18);
     g[0] = 0.0;
     g[1] = 0.0;
     g[2] = FWHM_PER_SIGMA * (fg / root);
@@ -51,12 +51,12 @@ fn grad_voigt_height(p: &[f64], g: &mut [f64]) {
     let (a, sig, gam) = (p[0], p[2], p[3]);
     let y = gam / (SQRT_2 * sig);
     let ex = crate::special::erfcx(y);
-    let dex_dy = (2.0 * y).mul_add(ex, -FRAC_2_SQRT_PI);
+    let dex_dy = (2.0 * y) * ex + -FRAC_2_SQRT_PI;
     let inv_s2pi_sig = 1.0 / (TAU.sqrt() * sig);
     g[0] = inv_s2pi_sig * ex;
     g[1] = 0.0;
     // dh/dsigma = -(a / (sqrt(2pi) sigma^2)) * (ex + y * dex_dy)
-    g[2] = -(a * inv_s2pi_sig / sig) * y.mul_add(dex_dy, ex);
+    g[2] = -(a * inv_s2pi_sig / sig) * (y * dex_dy + ex);
     // dh/dgamma = (a / (sqrt(2pi) sigma)) * dex_dy / (sqrt(2) sigma)
     g[3] = (a * inv_s2pi_sig / (SQRT_2 * sig)) * dex_dy;
 }
@@ -196,12 +196,12 @@ impl Component<f64> for Voigt {
 
             // w'(z) = 2(v L - u V) + i [2/sqrt(pi) - 2(u L + v V)]
             // dV/du = Re[w'(z)], dV/dv = -Im[w'(z)]
-            let dv_du = 2.0 * v.mul_add(li, -u * vr);
-            let dv_dv = 2.0f64.mul_add(u.mul_add(li, v * vr), -FRAC_2_SQRT_PI);
+            let dv_du = 2.0 * (v * li + -u * vr);
+            let dv_dv = 2.0f64 * (u * li + v * vr) + -FRAC_2_SQRT_PI;
 
             col_mu[i] = pre * dv_du * (-inv_s2_sig);
             col_gam[i] = pre * dv_dv * inv_s2_sig;
-            col_sig[i] = pre.mul_add(-dv_du.mul_add(u, dv_dv * v), -f) * inv_sig;
+            col_sig[i] = (pre * -(dv_du * u + dv_dv * v) + -f) * inv_sig;
         }
         true
     }
@@ -218,21 +218,18 @@ impl Component<f64> for Voigt {
             let (vr, li) = faddeeva_w(u0, v0);
 
             // w'(z0) = w1r + i * w1i
-            let w1r = 2.0 * v0.mul_add(li, -u0 * vr);
-            let w1i = (-2.0_f64).mul_add(u0.mul_add(li, v0 * vr), FRAC_2_SQRT_PI);
+            let w1r = 2.0 * (v0 * li + -u0 * vr);
+            let w1i = (-2.0_f64) * (u0 * li + v0 * vr) + FRAC_2_SQRT_PI;
 
             // w''(z0) = -2 * w(z0) - 2 * z0 * w'(z0)
-            let w2r = (-2.0_f64).mul_add(vr, -2.0 * u0.mul_add(w1r, -v0 * w1i));
-            let w2i = (-2.0_f64).mul_add(li, -2.0 * u0.mul_add(w1i, v0 * w1r));
+            let w2r = (-2.0_f64) * vr + -2.0 * (u0 * w1r + -v0 * w1i);
+            let w2i = (-2.0_f64) * li + -2.0 * (u0 * w1i + v0 * w1r);
 
             // Re[w(z(t))] via 2nd-order complex Taylor expansion
-            let d1 = w1r.mul_add(uj.d1, -w1i * vj.d1);
-            let z1_re2 = uj.d1.mul_add(uj.d1, -vj.d1 * vj.d1);
+            let d1 = w1r * uj.d1 + -w1i * vj.d1;
+            let z1_re2 = uj.d1 * uj.d1 + -vj.d1 * vj.d1;
             let z1_im2 = 2.0 * uj.d1 * vj.d1;
-            let d2 = w2r.mul_add(
-                z1_re2,
-                (-w2i).mul_add(z1_im2, w1r.mul_add(uj.d2, -w1i * vj.d2)),
-            );
+            let d2 = w2r * z1_re2 + (-w2i) * z1_im2 + w1r * uj.d2 + -w1i * vj.d2;
 
             *oi = pre * Jet2::new(vr, d1, d2);
         }

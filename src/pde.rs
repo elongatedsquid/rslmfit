@@ -360,7 +360,7 @@ impl<S: Scalar> TridiagFactor<S> {
         let alpha = diff * S::constant(1.0 / (dx * dx));
         let beta = adv * S::constant(0.5 / dx);
         let off_lo = -(tau_s * (alpha + beta)); // coefficient of u_{j-1}
-        let diag_mid = (two * tau_s).mul_add(alpha, one); // 1 + 2 * tau * alpha
+        let diag_mid = (two * tau_s) * alpha + one; // 1 + 2 * tau * alpha
         let off_hi = -(tau_s * (alpha - beta)); // coefficient of u_{j+1}
 
         self.is_periodic =
@@ -552,7 +552,7 @@ fn eval_1d_op<S: Scalar>(
         for j in 0..n {
             let jm = if j == 0 { n - 1 } else { j - 1 };
             let jp = if j + 1 == n { 0 } else { j + 1 };
-            out[j] = c_lo.mul_add(u[jm], c_mid.mul_add(u[j], c_hi * u[jp]));
+            out[j] = c_lo * u[jm] + c_mid * u[j] + c_hi * u[jp];
         }
         return;
     }
@@ -560,33 +560,33 @@ fn eval_1d_op<S: Scalar>(
     out[0] = match bc_lo {
         PdeBoundary::Dirichlet(_) => z,
         PdeBoundary::Neumann(q) => {
-            (two * alpha).mul_add(u[1] - u[0], two_dx * c_lo * q)
+            (two * alpha) * (u[1] - u[0]) + two_dx * c_lo * q
         }
         PdeBoundary::Robin {
             alpha: a_rob,
             beta: b_rob,
         } => {
             let diag0 = -(two * alpha + two_dx * c_lo * a_rob);
-            diag0.mul_add(u[0], (two * alpha).mul_add(u[1], two_dx * c_lo * b_rob))
+            diag0 * u[0] + (two * alpha) * u[1] + two_dx * c_lo * b_rob
         }
         PdeBoundary::Periodic => z,
     };
 
     for j in 1..n - 1 {
-        out[j] = c_lo.mul_add(u[j - 1], c_mid.mul_add(u[j], c_hi * u[j + 1]));
+        out[j] = c_lo * u[j - 1] + c_mid * u[j] + c_hi * u[j + 1];
     }
 
     out[n - 1] = match bc_hi {
         PdeBoundary::Dirichlet(_) => z,
         PdeBoundary::Neumann(q) => {
-            (two * alpha).mul_add(u[n - 2] - u[n - 1], two_dx * c_hi * q)
+            (two * alpha) * (u[n - 2] - u[n - 1]) + two_dx * c_hi * q
         }
         PdeBoundary::Robin {
             alpha: a_rob,
             beta: b_rob,
         } => {
             let diagn = -(two * alpha + two_dx * c_hi * a_rob);
-            (two * alpha).mul_add(u[n - 2], diagn.mul_add(u[n - 1], two_dx * c_hi * b_rob))
+            (two * alpha) * u[n - 2] + diagn * u[n - 1] + two_dx * c_hi * b_rob
         }
         PdeBoundary::Periodic => z,
     };
@@ -650,11 +650,11 @@ fn lagrange_1d_stencil(
 fn eval_hermite_time<S: Scalar>(theta: f64, h: f64, u0: S, du0: S, u1: S, du1: S) -> S {
     let t2 = theta * theta;
     let t3 = t2 * theta;
-    let h00 = S::constant(2.0f64.mul_add(t3, -(3.0 * t2)) + 1.0);
-    let h10 = S::constant(((-2.0f64).mul_add(t2, t3) + theta) * h);
-    let h01 = S::constant((-2.0f64).mul_add(t3, 3.0 * t2));
+    let h00 = S::constant(2.0f64 * t3 + -(3.0 * t2) + 1.0);
+    let h10 = S::constant(((-2.0f64) * t2 + t3 + theta) * h);
+    let h01 = S::constant((-2.0f64) * t3 + 3.0 * t2);
     let h11 = S::constant((t3 - t2) * h);
-    h00.mul_add(u0, h10.mul_add(du0, h01.mul_add(u1, h11 * du1)))
+    h00 * u0 + h10 * du0 + h01 * u1 + h11 * du1
 }
 
 // ============================================================================
@@ -707,7 +707,7 @@ fn eval_pde_1d_scalar<S: Scalar, Sys: Pde1DSystem>(
     } else {
         (x_max - x_min) / ((nx - 1) as f64)
     };
-    let x_grid: Vec<f64> = (0..nx).map(|j| (j as f64).mul_add(dx, x_min)).collect();
+    let x_grid: Vec<f64> = (0..nx).map(|j| (j as f64) * dx + x_min).collect();
 
     // Validate & sort valid queries by ascending time t
     let t_tol = 1e-12 * t0.abs().max(1.0);
@@ -746,13 +746,7 @@ fn eval_pde_1d_scalar<S: Scalar, Sys: Pde1DSystem>(
             q_cursor += 1;
             continue;
         };
-        out[qi] = S::constant(w[0]).mul_add(
-            u_curr[idx[0]],
-            S::constant(w[1]).mul_add(
-                u_curr[idx[1]],
-                S::constant(w[2]).mul_add(u_curr[idx[2]], S::constant(w[3]) * u_curr[idx[3]]),
-            ),
-        );
+        out[qi] = S::constant(w[0]) * u_curr[idx[0]] + S::constant(w[1]) * u_curr[idx[1]] + S::constant(w[2]) * u_curr[idx[2]] + S::constant(w[3]) * u_curr[idx[3]];
         q_cursor += 1;
     }
     if q_cursor >= order.len() {
@@ -837,15 +831,15 @@ fn eval_pde_1d_scalar<S: Scalar, Sys: Pde1DSystem>(
         factor.prepare(nx, dx, tau, diff, adv, (bc_np1_lo, bc_np1_hi));
 
         for j in 0..nx {
-            rhs_base[j] = expl_w.mul_add(lu_n[j], u_prev[j]);
-            rhs_work[j] = h_s.mul_add(r_n[j], rhs_base[j]);
+            rhs_base[j] = expl_w * lu_n[j] + u_prev[j];
+            rhs_work[j] = h_s * r_n[j] + rhs_base[j];
         }
         factor.solve(nx, &mut rhs_work, &mut u_pred);
 
         for j in 0..nx {
             let r1 = sys.reaction(x_grid[j], t_np1_s, u_pred[j], params);
-            let r_bar = omega_s.mul_add(r1, one_m_omega_s * r_n[j]);
-            rhs_work[j] = h_s.mul_add(r_bar, rhs_base[j]);
+            let r_bar = omega_s * r1 + one_m_omega_s * r_n[j];
+            rhs_work[j] = h_s * r_bar + rhs_base[j];
         }
         factor.solve(nx, &mut rhs_work, &mut u_curr);
 
@@ -896,7 +890,7 @@ fn eval_pde_1d_scalar<S: Scalar, Sys: Pde1DSystem>(
                         u_curr[g],
                         du_curr[g],
                     );
-                    acc = S::constant(w[k]).mul_add(ug, acc);
+                    acc = S::constant(w[k]) * ug + acc;
                 }
             }
             out[qi] = acc;
@@ -1001,7 +995,7 @@ impl<Sys: Pde1DSystem> Pde1DComponent<Sys> {
         } else {
             (x_max - x_min) / ((nx - 1) as f64)
         };
-        let x_grid: Vec<f64> = (0..nx).map(|j| (j as f64).mul_add(dx, x_min)).collect();
+        let x_grid: Vec<f64> = (0..nx).map(|j| (j as f64) * dx + x_min).collect();
         let queries: Vec<[f64; 2]> = x_grid.iter().map(|&xj| [xj, t_end]).collect();
         let mut u_out = vec![0.0_f64; nx];
         eval_pde_1d_scalar(&*self.system, local_params, &queries, &self.config, &mut u_out);
@@ -1149,8 +1143,8 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
     } else {
         (y_max - y_min) / ((ny - 1) as f64)
     };
-    let x_grid: Vec<f64> = (0..nx).map(|ix| (ix as f64).mul_add(dx, x_min)).collect();
-    let y_grid: Vec<f64> = (0..ny).map(|iy| (iy as f64).mul_add(dy, y_min)).collect();
+    let x_grid: Vec<f64> = (0..nx).map(|ix| (ix as f64) * dx + x_min).collect();
+    let y_grid: Vec<f64> = (0..ny).map(|iy| (iy as f64) * dy + y_min).collect();
 
     let t_tol = 1e-12 * t0.abs().max(1.0);
     let mut order: Vec<usize> = Vec::with_capacity(m);
@@ -1202,10 +1196,10 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
                 let mut acc_x = z;
                 for ax in 0..4 {
                     if wx[ax] != 0.0 {
-                        acc_x = S::constant(wx[ax]).mul_add(field[r_off + ix_s[ax]], acc_x);
+                        acc_x = S::constant(wx[ax]) * field[r_off + ix_s[ax]] + acc_x;
                     }
                 }
-                acc_y = S::constant(wy[ay]).mul_add(acc_x, acc_y);
+                acc_y = S::constant(wy[ay]) * acc_x + acc_y;
             }
         }
         acc_y
@@ -1316,7 +1310,7 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
     );
 
     for step in 0..n_steps {
-        let t_half = 0.5f64.mul_add(h, t_n);
+        let t_half = 0.5f64 * h + t_n;
         let t_np1 = if step + 1 == n_steps { t_max } else { t_n + h };
         let t_half_s = S::constant(t_half);
         let t_np1_s = S::constant(t_np1);
@@ -1373,20 +1367,20 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
             let r_off = iy * nx;
             let (mut xbc_lo, mut xbc_hi) = sys.x_boundaries(yv, t_half_s, params);
             if matches!(xbc_np1_rows[iy].0, PdeBoundary::Dirichlet(_)) {
-                let u_n_plus = tau_s.mul_add(ly_u[r_off], u_prev[r_off]);
-                let g_np1_minus = (-tau_s).mul_add(ly_g_lo[iy], g_lo_col[iy]);
+                let u_n_plus = tau_s * ly_u[r_off] + u_prev[r_off];
+                let g_np1_minus = (-tau_s) * ly_g_lo[iy] + g_lo_col[iy];
                 xbc_lo = PdeBoundary::Dirichlet(half * (u_n_plus + g_np1_minus));
             }
             if matches!(xbc_np1_rows[iy].1, PdeBoundary::Dirichlet(_)) {
                 let idx_hi = r_off + nx - 1;
-                let u_n_plus = tau_s.mul_add(ly_u[idx_hi], u_prev[idx_hi]);
-                let g_np1_minus = (-tau_s).mul_add(ly_g_hi[iy], g_hi_col[iy]);
+                let u_n_plus = tau_s * ly_u[idx_hi] + u_prev[idx_hi];
+                let g_np1_minus = (-tau_s) * ly_g_hi[iy] + g_hi_col[iy];
                 xbc_hi = PdeBoundary::Dirichlet(half * (u_n_plus + g_np1_minus));
             }
 
             for (ix, rhs_cell) in row_rhs.iter_mut().enumerate().take(nx) {
                 let idx = r_off + ix;
-                *rhs_cell = tau_s.mul_add(ly_u[idx] + r_n[idx], u_prev[idx]);
+                *rhs_cell = tau_s * (ly_u[idx] + r_n[idx]) + u_prev[idx];
             }
             factor_x.prepare(nx, dx, tau, diff_x, adv_x, (xbc_lo, xbc_hi));
             factor_x.solve(nx, &mut row_rhs, &mut row_out);
@@ -1414,8 +1408,8 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
             for (iy, &yv) in y_grid.iter().enumerate() {
                 let idx = iy * nx + ix;
                 let r_star = sys.reaction(xv, yv, t_half_s, u_star[idx], params);
-                let r_extrap = two.mul_add(r_star, -r_n[idx]);
-                col_buf[iy] = tau_s.mul_add(lx_u[idx] + r_extrap, u_star[idx]);
+                let r_extrap = two * r_star + -r_n[idx];
+                col_buf[iy] = tau_s * (lx_u[idx] + r_extrap) + u_star[idx];
             }
             factor_y.prepare(ny, dy, tau, diff_y, adv_y, (ybc_lo, ybc_hi));
             factor_y.solve(ny, &mut col_buf, &mut col_out);
@@ -1509,10 +1503,10 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
                                 u_curr[idx],
                                 du_curr[idx],
                             );
-                            acc_x = S::constant(wx[ax]).mul_add(ug, acc_x);
+                            acc_x = S::constant(wx[ax]) * ug + acc_x;
                         }
                     }
-                    acc_y = S::constant(wy[ay]).mul_add(acc_x, acc_y);
+                    acc_y = S::constant(wy[ay]) * acc_x + acc_y;
                 }
             }
             out[qi] = acc_y;
@@ -1622,8 +1616,8 @@ impl<Sys: Pde2DSystem> Pde2DComponent<Sys> {
         } else {
             (y_max - y_min) / ((ny - 1) as f64)
         };
-        let x_grid: Vec<f64> = (0..nx).map(|ix| (ix as f64).mul_add(dx, x_min)).collect();
-        let y_grid: Vec<f64> = (0..ny).map(|iy| (iy as f64).mul_add(dy, y_min)).collect();
+        let x_grid: Vec<f64> = (0..nx).map(|ix| (ix as f64) * dx + x_min).collect();
+        let y_grid: Vec<f64> = (0..ny).map(|iy| (iy as f64) * dy + y_min).collect();
         let mut queries = Vec::with_capacity(n_tot);
         for &yv in &y_grid {
             for &xv in &x_grid {

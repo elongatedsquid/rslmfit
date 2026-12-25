@@ -77,7 +77,7 @@ impl SparseJacobian {
             let end = self.row_ptr[i + 1];
             let mut acc = 0.0_f64;
             for idx in start..end {
-                acc = self.values[idx].mul_add(x[self.col_idx[idx]], acc);
+                acc += self.values[idx] * x[self.col_idx[idx]];
             }
             *yi = acc;
         }
@@ -94,7 +94,7 @@ impl SparseJacobian {
             let end = self.row_ptr[i + 1];
             for idx in start..end {
                 let c = self.col_idx[idx];
-                x_out[c] = self.values[idx].mul_add(yi, x_out[c]);
+                x_out[c] += self.values[idx] * yi;
             }
         }
     }
@@ -103,7 +103,7 @@ impl SparseJacobian {
     pub fn col_norms(&self, out: &mut [f64]) {
         out.fill(0.0);
         for (&c, &v) in self.col_idx.iter().zip(self.values.iter()) {
-            out[c] = v.mul_add(v, out[c]);
+            out[c] += v * v;
         }
         for s in out.iter_mut() {
             *s = s.sqrt();
@@ -124,9 +124,9 @@ impl SparseJacobian {
                 for ib in ia..end {
                     let cb = self.col_idx[ib];
                     if ca <= cb {
-                        h[(ca, cb)] = va.mul_add(self.values[ib], h[(ca, cb)]);
+                        h[(ca, cb)] += va * self.values[ib];
                     } else {
-                        h[(cb, ca)] = va.mul_add(self.values[ib], h[(cb, ca)]);
+                        h[(cb, ca)] += va * self.values[ib];
                     }
                 }
             }
@@ -392,7 +392,7 @@ impl SparseLm {
                     } else {
                         -1.0
                     };
-                    phi_probe[j] = (scale * sign).mul_add(phi0[j].abs().max(1.0), phi0[j]);
+                    phi_probe[j] = (scale * sign) * phi0[j].abs().max(1.0) + phi0[j];
                 }
                 if compiled
                     .eval_and_jacobian(&mut scratch, x, &phi_probe)
@@ -461,7 +461,7 @@ fn pcg_solve(
     let mut m_inv = vec![1.0_f64; p];
 
     for j in 0..p {
-        let diag_a = lambda.mul_add(diag_scale[j] * diag_scale[j], col_norms[j] * col_norms[j]);
+        let diag_a = lambda * diag_scale[j] * diag_scale[j] + col_norms[j] * col_norms[j];
         m_inv[j] = if diag_a > 1e-30 { 1.0 / diag_a } else { 1.0 };
         z[j] = m_inv[j] * r[j];
         d[j] = z[j];
@@ -479,7 +479,7 @@ fn pcg_solve(
         j_sparse.matvec(&d, &mut j_d);
         j_sparse.t_matvec(&j_d, &mut a_d);
         for j in 0..p {
-            a_d[j] = (lambda * diag_scale[j] * diag_scale[j]).mul_add(d[j], a_d[j]);
+            a_d[j] += (lambda * diag_scale[j] * diag_scale[j]) * d[j];
         }
 
         let dad: f64 = d.iter().zip(a_d.iter()).map(|(&di, &adi)| di * adi).sum();
@@ -489,9 +489,9 @@ fn pcg_solve(
         let alpha = rz / dad;
         let mut r_norm2 = 0.0_f64;
         for j in 0..p {
-            x_out[j] = alpha.mul_add(d[j], x_out[j]);
-            r[j] = alpha.mul_add(-a_d[j], r[j]);
-            r_norm2 = r[j].mul_add(r[j], r_norm2);
+            x_out[j] += alpha * d[j];
+            r[j] += alpha * -a_d[j];
+            r_norm2 += r[j] * r[j];
         }
         if r_norm2.sqrt() <= tol {
             break;
@@ -499,14 +499,14 @@ fn pcg_solve(
         let mut rz_next = 0.0_f64;
         for j in 0..p {
             z[j] = m_inv[j] * r[j];
-            rz_next = r[j].mul_add(z[j], rz_next);
+            rz_next += r[j] * z[j];
         }
         if rz.abs() <= 1e-300 {
             break;
         }
         let beta = rz_next / rz;
         for j in 0..p {
-            d[j] = beta.mul_add(d[j], z[j]);
+            d[j] = beta * d[j] + z[j];
         }
         rz = rz_next;
     }
@@ -530,7 +530,7 @@ fn compute_sparse_data_weights_and_residuals<X: Copy + Send + Sync + 'static>(
                     row_w[i] = swi;
                     let r = swi * (problem.y[i] - vals[i]);
                     rw_out[i] = r;
-                    cost_sum = r.mul_add(r, cost_sum);
+                    cost_sum += r * r;
                 }
             } else {
                 for i in 0..m {
@@ -595,7 +595,7 @@ fn compute_sparse_data_weights_and_residuals<X: Copy + Send + Sync + 'static>(
                     continue;
                 }
                 let fi = vals[i].max(POISSON_MODEL_FLOOR);
-                let inv_sqrt_v = 1.0 / (fi * alpha.mul_add(fi, 1.0)).sqrt();
+                let inv_sqrt_v = 1.0 / (fi * (alpha * fi + 1.0)).sqrt();
                 row_w[i] = inv_sqrt_v;
                 rw_out[i] = (problem.y[i] - fi) * inv_sqrt_v;
             }
@@ -645,8 +645,7 @@ fn compute_sparse_data_weights_and_residuals<X: Copy + Send + Sync + 'static>(
                 let fi = vals[i];
                 let s2 = bg_sigma[i] * bg_sigma[i];
                 let d = bg[i] - s2 - fi;
-                let disc = d
-                    .mul_add(d, 4.0 * s2.mul_add(yi, fi * (bg[i] - s2)))
+                let disc = (d * d + 4.0 * (s2 * yi + fi * (bg[i] - s2)))
                     .max(0.0);
                 let b_hat = (0.5 * (d + disc.sqrt())).max(0.0);
                 let mu = (fi + b_hat).max(POISSON_MODEL_FLOOR);
@@ -676,7 +675,7 @@ fn compute_sparse_data_weights_and_residuals<X: Copy + Send + Sync + 'static>(
                 let (cost_i, mu_s, b_hat) =
                     crate::solvers::common::wstat_bin_profile(vals[i], yi, bg_counts[i], alpha)?;
                 cost += cost_i;
-                let eff_var = a2.mul_add(b_hat, mu_s).max(POISSON_MODEL_FLOOR);
+                let eff_var = (a2 * b_hat + mu_s).max(POISSON_MODEL_FLOOR);
                 let fisher_sqrt = 1.0 / eff_var.sqrt();
                 let score_i = if yi > 0.0 {
                     (yi - mu_s) / mu_s.max(1e-300)
@@ -1011,14 +1010,14 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
                 let mut pred_red = 0.0_f64;
                 for j in 0..p {
                     let d2 = (diag_scale[j] * diag_scale[j]).max(1e-60);
-                    pred_red = dphi[j].mul_add(lambda.mul_add(d2 * dphi[j], grad[j]), pred_red);
+                    pred_red += dphi[j] * (lambda * d2 * dphi[j] + grad[j]);
                 }
                 pred_red *= 0.5;
 
                 if actual_red > 0.0 && pred_red > 0.0 {
                     let rho = actual_red / pred_red;
                     phi.copy_from_slice(&phi_try);
-                    let factor = (1.0 - 2.0f64.mul_add(rho, -1.0).powi(3)).max(1.0 / 3.0);
+                    let factor = (1.0 - (2.0f64 * rho + -1.0).powi(3)).max(1.0 / 3.0);
                     lambda = (lambda * factor).max(1e-15);
                     nu = 2.0;
                     accepted = true;

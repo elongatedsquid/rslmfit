@@ -457,7 +457,7 @@ impl<X: Copy + Send + Sync + 'static, const D: usize> MultiOutputModel<X, D> {
             if cp.channel < D {
                 y_ch[cp.channel].push(y_stacked[i]);
                 let r = y_stacked[i] - preds[i];
-                rss[cp.channel] = r.mul_add(r, rss[cp.channel]);
+                rss[cp.channel] += r * r;
             }
         }
         let mut r2 = [1.0_f64; D];

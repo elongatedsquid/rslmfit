@@ -141,7 +141,7 @@ impl BSpline {
         let span = x_max - x_min;
         let denom = (n_internal + 1) as f64;
         for i in 1..=n_internal {
-            knots.push(((i as f64) / denom).mul_add(span, x_min));
+            knots.push(((i as f64) / denom) * span + x_min);
         }
         for _ in 0..=degree {
             knots.push(x_max);
@@ -289,7 +289,7 @@ impl BSpline {
             for r in 0..j {
                 let denom = right[r + 1] + left[j - r];
                 let temp = if denom > 0.0 { basis[r] / denom } else { 0.0 };
-                basis[r] = right[r + 1].mul_add(temp, saved);
+                basis[r] = right[r + 1] * temp + saved;
                 saved = left[j - r] * temp;
             }
             basis[j] = saved;
@@ -321,7 +321,7 @@ impl BSpline {
             for r in 0..j {
                 let denom = right[r + 1] + left[j - r];
                 let temp = if denom > 0.0 { basis[r] / denom } else { 0.0 };
-                basis[r] = right[r + 1].mul_add(temp, saved);
+                basis[r] = right[r + 1] * temp + saved;
                 saved = left[j - r] * temp;
             }
             basis[j] = saved;
@@ -334,15 +334,15 @@ impl BSpline {
         for r in 0..d {
             let denom = right[r + 1] + left[d - r];
             let temp = if denom > 0.0 { basis[r] / denom } else { 0.0 };
-            deriv = (p[start + r + 1] - p[start + r]).mul_add(temp, deriv);
-            basis[r] = right[r + 1].mul_add(temp, saved);
+            deriv += (p[start + r + 1] - p[start + r]) * temp;
+            basis[r] = right[r + 1] * temp + saved;
             saved = left[d - r] * temp;
         }
         basis[d] = saved;
         deriv *= d as f64;
         let mut val = 0.0_f64;
         for (r, &br) in basis.iter().enumerate().take(d + 1) {
-            val = p[start + r].mul_add(br, val);
+            val += p[start + r] * br;
         }
         (val, deriv)
     }
@@ -419,7 +419,7 @@ impl Component<f64> for BSpline {
                     let start = span - d;
                     let mut sum = 0.0_f64;
                     for r in 0..=d {
-                        sum = p[start + r].mul_add(basis[r], sum);
+                        sum += p[start + r] * basis[r];
                     }
                     out[i] = sum;
                 } else {
@@ -436,7 +436,7 @@ impl Component<f64> for BSpline {
                     let start = span - d;
                     let mut sum = 0.0_f64;
                     for r in 0..=d {
-                        sum = p[start + r].mul_add(basis[r], sum);
+                        sum += p[start + r] * basis[r];
                     }
                     out[i] = sum;
                 } else {
@@ -468,7 +468,7 @@ impl Component<f64> for BSpline {
                     for (r, &br) in basis.iter().enumerate().take(d + 1) {
                         let col = start + r;
                         jac_col_major[col * m + i] = br;
-                        sum = p[col].mul_add(br, sum);
+                        sum += p[col] * br;
                     }
                     out[i] = sum;
                 } else {
@@ -487,7 +487,7 @@ impl Component<f64> for BSpline {
                     for (r, &br) in basis.iter().enumerate().take(d + 1) {
                         let col = start + r;
                         jac_col_major[col * m + i] = br;
-                        sum = p[col].mul_add(br, sum);
+                        sum += p[col] * br;
                     }
                     out[i] = sum;
                 } else {
@@ -513,9 +513,9 @@ impl Component<f64> for BSpline {
                     let mut d2 = 0.0_f64;
                     for (r, &br) in basis.iter().enumerate().take(d + 1) {
                         let jet = local_jets[start + r];
-                        v = jet.val.mul_add(br, v);
-                        d1 = jet.d1.mul_add(br, d1);
-                        d2 = jet.d2.mul_add(br, d2);
+                        v += jet.val * br;
+                        d1 += jet.d1 * br;
+                        d2 += jet.d2 * br;
                     }
                     out[i] = Jet2::new(v, d1, d2);
                 } else {
@@ -535,9 +535,9 @@ impl Component<f64> for BSpline {
                     let mut d2 = 0.0_f64;
                     for (r, &br) in basis.iter().enumerate().take(d + 1) {
                         let jet = local_jets[start + r];
-                        v = jet.val.mul_add(br, v);
-                        d1 = jet.d1.mul_add(br, d1);
-                        d2 = jet.d2.mul_add(br, d2);
+                        v += jet.val * br;
+                        d1 += jet.d1 * br;
+                        d2 += jet.d2 * br;
                     }
                     out[i] = Jet2::new(v, d1, d2);
                 } else {
@@ -923,9 +923,9 @@ impl Component<[f64; 2]> for TensorBSpline2D {
                 let row_off = (y0 + ry_i) * nx + x0;
                 let mut row_sum = 0.0_f64;
                 for (rx_i, &b_x) in bx.iter().enumerate() {
-                    row_sum = p[row_off + rx_i].mul_add(b_x, row_sum);
+                    row_sum += p[row_off + rx_i] * b_x;
                 }
-                sum = b_y.mul_add(row_sum, sum);
+                sum += b_y * row_sum;
             }
             out[i] = sum;
         }
@@ -972,7 +972,7 @@ impl Component<[f64; 2]> for TensorBSpline2D {
                     let col = row_off + rx_i;
                     let w = b_x * b_y;
                     jac_col_major[col * m + i] = w;
-                    sum = p[col].mul_add(w, sum);
+                    sum += p[col] * w;
                 }
             }
             out[i] = sum;
@@ -1012,9 +1012,9 @@ impl Component<[f64; 2]> for TensorBSpline2D {
                 for (rx_i, &b_x) in bx.iter().enumerate() {
                     let w = b_x * b_y;
                     let jet = local_jets[row_off + rx_i];
-                    v = jet.val.mul_add(w, v);
-                    d1 = jet.d1.mul_add(w, d1);
-                    d2 = jet.d2.mul_add(w, d2);
+                    v += jet.val * w;
+                    d1 += jet.d1 * w;
+                    d2 += jet.d2 * w;
                 }
             }
             out[i] = Jet2::new(v, d1, d2);

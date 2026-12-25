@@ -509,12 +509,12 @@ pub(crate) fn radix2_fft(buf: &mut [(f64, f64)], inverse: bool) {
             for k in 0..half {
                 let (u_re, u_im) = buf[base + k];
                 let (t_re, t_im) = buf[base + k + half];
-                let v_re = t_re.mul_add(w_re, -(t_im * w_im));
-                let v_im = t_re.mul_add(w_im, t_im * w_re);
+                let v_re = t_re * w_re + -(t_im * w_im);
+                let v_im = t_re * w_im + t_im * w_re;
                 buf[base + k] = (u_re + v_re, u_im + v_im);
                 buf[base + k + half] = (u_re - v_re, u_im - v_im);
-                let next_re = w_re.mul_add(wlen_re, -(w_im * wlen_im));
-                let next_im = w_re.mul_add(wlen_im, w_im * wlen_re);
+                let next_re = w_re * wlen_re + -(w_im * wlen_im);
+                let next_im = w_re * wlen_im + w_im * wlen_re;
                 w_re = next_re;
                 w_im = next_im;
             }
@@ -574,7 +574,7 @@ fn detect_uniform_oversampling(x: &[f64], du: f64) -> Option<usize> {
     let x0 = x[0];
     let tol = 1e-9 * dx;
     for (i, &xi) in x.iter().enumerate().skip(2) {
-        if (xi - dx.mul_add(i as f64, x0)).abs() > tol {
+        if (xi - (dx * (i as f64) + x0)).abs() > tol {
             return None;
         }
     }
@@ -717,7 +717,7 @@ impl Convolve1D {
         // Quadrature grid on [-half_width, +half_width]
         let du = (2.0 * half_width) / ((n_points - 1) as f64);
         let u_grid: Vec<f64> = (0..n_points)
-            .map(|q| du.mul_add(q as f64, -half_width))
+            .map(|q| du * (q as f64) + -half_width)
             .collect();
         let mut weights = vec![du; n_points];
         if n_points % 2 == 1 {
@@ -865,7 +865,7 @@ impl Component<f64> for Convolve1D {
             sc.x_work.resize(l_sig, 0.0);
             let z0 = x[0] - self.half_width;
             for (t, slot) in sc.x_work.iter_mut().enumerate() {
-                *slot = self.du.mul_add(t as f64, z0);
+                *slot = self.du * (t as f64) + z0;
             }
             let Ok(f_ext) = self
                 .signal_compiled
@@ -889,8 +889,8 @@ impl Component<f64> for Convolve1D {
             radix2_fft(&mut sc.fft_a, false);
             radix2_fft(&mut sc.fft_b, false);
             for ((ar, ai), &(br, bi)) in sc.fft_a.iter_mut().zip(sc.fft_b.iter()) {
-                let nr = ar.mul_add(br, -(*ai * bi));
-                let ni = ar.mul_add(bi, *ai * br);
+                let nr = *ar * br - *ai * bi;
+                let ni = *ar * bi + *ai * br;
                 *ar = nr;
                 *ai = ni;
             }
@@ -921,7 +921,7 @@ impl Component<f64> for Convolve1D {
                 return;
             };
             for (oi, &fi) in out.iter_mut().zip(f_vals.iter()) {
-                *oi = wk.mul_add(fi, *oi);
+                *oi += wk * fi;
             }
         }
         self.return_scratch(sc);
@@ -967,7 +967,7 @@ impl Component<f64> for Convolve1D {
             sc.x_work.resize(l_sig, 0.0);
             let z0 = x[0] - self.half_width;
             for (t, slot) in sc.x_work.iter_mut().enumerate() {
-                *slot = self.du.mul_add(t as f64, z0);
+                *slot = self.du * (t as f64) + z0;
             }
             let Ok((f_ext, f_jac_ext)) = self
                 .signal_compiled
@@ -997,7 +997,7 @@ impl Component<f64> for Convolve1D {
             for i in 0..n_fft {
                 let (ar, ai) = sc.fft_a[i];
                 let (br, bi) = sc.fft_b[i];
-                sc.fft_c[i] = (ar.mul_add(br, -(ai * bi)), ar.mul_add(bi, ai * br));
+                sc.fft_c[i] = (ar * br + -(ai * bi), ar * bi + ai * br);
             }
             radix2_fft(&mut sc.fft_c, true);
             let offset = n_q - 1;
@@ -1014,8 +1014,8 @@ impl Component<f64> for Convolve1D {
                 }
                 radix2_fft(&mut sc.fft_c, false);
                 for ((cr, ci), &(br, bi)) in sc.fft_c.iter_mut().zip(sc.fft_b.iter()) {
-                    let nr = cr.mul_add(br, -(*ci * bi));
-                    let ni = cr.mul_add(bi, *ci * br);
+                    let nr = *cr * br - *ci * bi;
+                    let ni = *cr * bi + *ci * br;
                     *cr = nr;
                     *ci = ni;
                 }
@@ -1035,8 +1035,8 @@ impl Component<f64> for Convolve1D {
                 }
                 radix2_fft(&mut sc.fft_c, false);
                 for ((cr, ci), &(ar, ai)) in sc.fft_c.iter_mut().zip(sc.fft_a.iter()) {
-                    let nr = ar.mul_add(*cr, -(ai * *ci));
-                    let ni = ar.mul_add(*ci, ai * *cr);
+                    let nr = ar * *cr + -(ai * *ci);
+                    let ni = ar * *ci + ai * *cr;
                     *cr = nr;
                     *ci = ni;
                 }
@@ -1067,13 +1067,13 @@ impl Component<f64> for Convolve1D {
             };
             let wk = wq * kq;
             for i in 0..m {
-                out[i] = wk.mul_add(f_vals[i], out[i]);
+                out[i] += wk * f_vals[i];
             }
             for (s_col, &slot) in self.sig_param_map.iter().enumerate() {
                 let dst = &mut jac_col_major[slot * m..(slot + 1) * m];
                 let src = &f_jac[s_col * m..(s_col + 1) * m];
                 for i in 0..m {
-                    dst[i] = wk.mul_add(src[i], dst[i]);
+                    dst[i] += wk * src[i];
                 }
             }
             for (k_col, &slot) in self.ker_param_map.iter().enumerate() {
@@ -1083,7 +1083,7 @@ impl Component<f64> for Convolve1D {
                 }
                 let dst = &mut jac_col_major[slot * m..(slot + 1) * m];
                 for i in 0..m {
-                    dst[i] = w_dk.mul_add(f_vals[i], dst[i]);
+                    dst[i] += w_dk * f_vals[i];
                 }
             }
         }
@@ -1396,7 +1396,7 @@ impl<X: BinDomain> Component<X> for IntegrateBins<X> {
             let (c, w) = bin.center_and_width(self.uniform_dx);
             sc.scale_per_bin[i] = if self.average { 1.0 } else { w };
             for q in 0..n_q {
-                sc.x_quad[q * m + i] = nodes[q].mul_add(w, c);
+                sc.x_quad[q * m + i] = nodes[q] * w + c;
             }
         }
         let Ok(f_all) = self
@@ -1411,7 +1411,7 @@ impl<X: BinDomain> Component<X> for IntegrateBins<X> {
             let wq = weights[q];
             let slice = &f_all[q * m..(q + 1) * m];
             for i in 0..m {
-                out[i] = wq.mul_add(slice[i], out[i]);
+                out[i] += wq * slice[i];
             }
         }
         if !self.average {
@@ -1446,7 +1446,7 @@ impl<X: BinDomain> Component<X> for IntegrateBins<X> {
             let (c, w) = bin.center_and_width(self.uniform_dx);
             sc.scale_per_bin[i] = if self.average { 1.0 } else { w };
             for q in 0..n_q {
-                sc.x_quad[q * m + i] = nodes[q].mul_add(w, c);
+                sc.x_quad[q * m + i] = nodes[q] * w + c;
             }
         }
         let Ok((f_all, j_all)) = self.inner_compiled.eval_and_jacobian(
@@ -1461,13 +1461,13 @@ impl<X: BinDomain> Component<X> for IntegrateBins<X> {
             let wq = weights[q];
             let f_slice = &f_all[q * m..(q + 1) * m];
             for i in 0..m {
-                out[i] = wq.mul_add(f_slice[i], out[i]);
+                out[i] += wq * f_slice[i];
             }
             for col in 0..p {
                 let dst = &mut jac_col_major[col * m..(col + 1) * m];
                 let src = &j_all[col * total + q * m..col * total + (q + 1) * m];
                 for i in 0..m {
-                    dst[i] = wq.mul_add(src[i], dst[i]);
+                    dst[i] += wq * src[i];
                 }
             }
         }
@@ -1501,7 +1501,7 @@ impl<X: BinDomain> Component<X> for IntegrateBins<X> {
             let (c, w) = bin.center_and_width(self.uniform_dx);
             sc.scale_per_bin[i] = if self.average { 1.0 } else { w };
             for q in 0..n_q {
-                sc.x_quad[q * m + i] = nodes[q].mul_add(w, c);
+                sc.x_quad[q * m + i] = nodes[q] * w + c;
             }
         }
         let Some(j_all) = self.inner_compiled.eval_unconstrained_jets(
@@ -1788,7 +1788,7 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for WarpX<X> {
                 let dst = &mut jac_col_major[slot * m..(slot + 1) * m];
                 let src = &sc.coord_jac[c_col * m..(c_col + 1) * m];
                 for i in 0..m {
-                    dst[i] = sc.df_du[i].mul_add(src[i], dst[i]);
+                    dst[i] += sc.df_du[i] * src[i];
                 }
             }
         }
@@ -1893,15 +1893,12 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for WarpX<X> {
         for i in 0..m {
             let h = hs[i];
             let fu = sc.df_du[i];
-            let fuu = 2.0f64.mul_add(-f0[i].val, fp[i].val + fm_slice[i].val) / (h * h);
+            let fuu = (2.0f64 * -f0[i].val + fp[i].val + fm_slice[i].val) / (h * h);
             let fut = (fp[i].d1 - fm_slice[i].d1) / (2.0 * h);
             let u1 = u_jets[i].d1;
             let u2 = u_jets[i].d2;
-            let d1 = fu.mul_add(u1, f0[i].d1);
-            let d2 = fu.mul_add(
-                u2,
-                fuu.mul_add(u1 * u1, (2.0 * fut).mul_add(u1, f0[i].d2)),
-            );
+            let d1 = fu * u1 + f0[i].d1;
+            let d2 = fu * u2 + fuu * u1 * u1 + (2.0 * fut) * u1 + f0[i].d2;
             out[i] = Jet2::new(f0[i].val, d1, d2);
         }
         self.checkin(sc);
@@ -2008,7 +2005,7 @@ impl Model<f64> {
 fn build_1d_quad_grid_and_weights(half_width: f64, n_points: usize) -> (f64, Vec<f64>, Vec<f64>) {
     let du = (2.0 * half_width) / ((n_points - 1) as f64);
     let grid: Vec<f64> = (0..n_points)
-        .map(|q| du.mul_add(q as f64, -half_width))
+        .map(|q| du * (q as f64) + -half_width)
         .collect();
     let mut weights = vec![du; n_points];
     if n_points % 2 == 1 {
@@ -2059,7 +2056,7 @@ fn detect_uniform_grid_2d(xy: &[[f64; 2]], du: f64, dv: f64) -> Option<UniformGr
             let tol_x = 1e-9 * dx;
             let mut nx = 1_usize;
             while nx < m && (xy[nx][1] - y0).abs() <= 1e-9 * dv.max(dx) {
-                if (xy[nx][0] - dx.mul_add(nx as f64, x0)).abs() > tol_x {
+                if (xy[nx][0] - (dx * (nx as f64) + x0)).abs() > tol_x {
                     nx = 0;
                     break;
                 }
@@ -2077,10 +2074,10 @@ fn detect_uniform_grid_2d(xy: &[[f64; 2]], du: f64, dv: f64) -> Option<UniformGr
                         let tol_y = 1e-9 * dy;
                         let mut ok = true;
                         'outer_rm: for iy in 0..ny {
-                            let y_exp = dy.mul_add(iy as f64, y0);
+                            let y_exp = dy * (iy as f64) + y0;
                             for ix in 0..nx {
                                 let [px, py] = xy[iy * nx + ix];
-                                if (px - dx.mul_add(ix as f64, x0)).abs() > tol_x
+                                if (px - (dx * (ix as f64) + x0)).abs() > tol_x
                                     || (py - y_exp).abs() > tol_y
                                 {
                                     ok = false;
@@ -2113,7 +2110,7 @@ fn detect_uniform_grid_2d(xy: &[[f64; 2]], du: f64, dv: f64) -> Option<UniformGr
             let tol_y = 1e-9 * dy;
             let mut ny = 1_usize;
             while ny < m && (xy[ny][0] - x0).abs() <= 1e-9 * du.max(dy) {
-                if (xy[ny][1] - dy.mul_add(ny as f64, y0)).abs() > tol_y {
+                if (xy[ny][1] - (dy * (ny as f64) + y0)).abs() > tol_y {
                     ny = 0;
                     break;
                 }
@@ -2131,11 +2128,11 @@ fn detect_uniform_grid_2d(xy: &[[f64; 2]], du: f64, dv: f64) -> Option<UniformGr
                         let tol_x = 1e-9 * dx;
                         let mut ok = true;
                         'outer_cm: for ix in 0..nx {
-                            let x_exp = dx.mul_add(ix as f64, x0);
+                            let x_exp = dx * (ix as f64) + x0;
                             for iy in 0..ny {
                                 let [px, py] = xy[ix * ny + iy];
                                 if (px - x_exp).abs() > tol_x
-                                    || (py - dy.mul_add(iy as f64, y0)).abs() > tol_y
+                                    || (py - (dy * (iy as f64) + y0)).abs() > tol_y
                                 {
                                     ok = false;
                                     break 'outer_cm;
@@ -2458,10 +2455,10 @@ impl Component<[f64; 2]> for Convolve2D {
             let zx0 = gs.x0 - self.half_width_x;
             let zy0 = gs.y0 - self.half_width_y;
             for ty in 0..ly {
-                let zv = self.dv.mul_add(ty as f64, zy0);
+                let zv = self.dv * (ty as f64) + zy0;
                 let row = ty * lx;
                 for tx in 0..lx {
-                    sc.xy_work[row + tx] = [self.du.mul_add(tx as f64, zx0), zv];
+                    sc.xy_work[row + tx] = [self.du * (tx as f64) + zx0, zv];
                 }
             }
             let Ok(f_ext) = self
@@ -2503,8 +2500,8 @@ impl Component<[f64; 2]> for Convolve2D {
             radix2_fft_2d(fft_a, n_fft_y, n_fft_x, false, col_tmp);
             radix2_fft_2d(fft_b, n_fft_y, n_fft_x, false, col_tmp);
             for ((ar, ai), &(br, bi)) in fft_a.iter_mut().zip(fft_b.iter()) {
-                let nr = ar.mul_add(br, -(*ai * bi));
-                let ni = ar.mul_add(bi, *ai * br);
+                let nr = *ar * br - *ai * bi;
+                let ni = *ar * bi + *ai * br;
                 *ar = nr;
                 *ai = ni;
             }
@@ -2545,7 +2542,7 @@ impl Component<[f64; 2]> for Convolve2D {
                 return;
             };
             for (oi, &fi) in out.iter_mut().zip(f_vals.iter()) {
-                *oi = wk.mul_add(fi, *oi);
+                *oi += wk * fi;
             }
         }
         self.checkin(sc);
@@ -2593,10 +2590,10 @@ impl Component<[f64; 2]> for Convolve2D {
             let zx0 = gs.x0 - self.half_width_x;
             let zy0 = gs.y0 - self.half_width_y;
             for ty in 0..ly {
-                let zv = self.dv.mul_add(ty as f64, zy0);
+                let zv = self.dv * (ty as f64) + zy0;
                 let row = ty * lx;
                 for tx in 0..lx {
-                    sc.xy_work[row + tx] = [self.du.mul_add(tx as f64, zx0), zv];
+                    sc.xy_work[row + tx] = [self.du * (tx as f64) + zx0, zv];
                 }
             }
             let Ok((f_ext, f_jac_ext)) =
@@ -2645,7 +2642,7 @@ impl Component<[f64; 2]> for Convolve2D {
                 for i in 0..n_fft_tot {
                     let (ar, ai) = fft_a[i];
                     let (br, bi) = fft_b[i];
-                    fft_c[i] = (ar.mul_add(br, -(ai * bi)), ar.mul_add(bi, ai * br));
+                    fft_c[i] = (ar * br + -(ai * bi), ar * bi + ai * br);
                 }
                 radix2_fft_2d(fft_c, n_fft_y, n_fft_x, true, col_tmp);
             }
@@ -2684,8 +2681,8 @@ impl Component<[f64; 2]> for Convolve2D {
                     } = &mut sc;
                     radix2_fft_2d(fft_c, n_fft_y, n_fft_x, false, col_tmp);
                     for ((cr, ci), &(br, bi)) in fft_c.iter_mut().zip(fft_b.iter()) {
-                        let nr = cr.mul_add(br, -(*ci * bi));
-                        let ni = cr.mul_add(bi, *ci * br);
+                        let nr = *cr * br - *ci * bi;
+                        let ni = *cr * bi + *ci * br;
                         *cr = nr;
                         *ci = ni;
                     }
@@ -2727,8 +2724,8 @@ impl Component<[f64; 2]> for Convolve2D {
                     } = &mut sc;
                     radix2_fft_2d(fft_c, n_fft_y, n_fft_x, false, col_tmp);
                     for ((cr, ci), &(ar, ai)) in fft_c.iter_mut().zip(fft_a.iter()) {
-                        let nr = ar.mul_add(*cr, -(ai * *ci));
-                        let ni = ar.mul_add(*ci, ai * *cr);
+                        let nr = ar * *cr + -(ai * *ci);
+                        let ni = ar * *ci + ai * *cr;
                         *cr = nr;
                         *ci = ni;
                     }
@@ -2769,13 +2766,13 @@ impl Component<[f64; 2]> for Convolve2D {
             };
             let wk = wq * kq;
             for i in 0..m {
-                out[i] = wk.mul_add(f_vals[i], out[i]);
+                out[i] += wk * f_vals[i];
             }
             for (s_col, &slot) in self.sig_param_map.iter().enumerate() {
                 let dst = &mut jac_col_major[slot * m..(slot + 1) * m];
                 let src = &f_jac[s_col * m..(s_col + 1) * m];
                 for i in 0..m {
-                    dst[i] = wk.mul_add(src[i], dst[i]);
+                    dst[i] += wk * src[i];
                 }
             }
             for (k_col, &slot) in self.ker_param_map.iter().enumerate() {
@@ -2785,7 +2782,7 @@ impl Component<[f64; 2]> for Convolve2D {
                 }
                 let dst = &mut jac_col_major[slot * m..(slot + 1) * m];
                 for i in 0..m {
-                    dst[i] = w_dk.mul_add(f_vals[i], dst[i]);
+                    dst[i] += w_dk * f_vals[i];
                 }
             }
         }
@@ -3030,10 +3027,10 @@ impl<X: BinDomain2D> Component<X> for IntegrateBins2D<X> {
             let (cx, cy, wx, wy) = bin.center_and_size(self.uniform_dxy);
             sc.area_per_bin[i] = if self.average { 1.0 } else { wx * wy };
             for (qy, &ny_node) in nodes.iter().enumerate() {
-                let py = ny_node.mul_add(wy, cy);
+                let py = ny_node * wy + cy;
                 for (qx, &nx_node) in nodes.iter().enumerate() {
                     let q = qy * n_q1 + qx;
-                    sc.xy_quad[q * m + i] = [nx_node.mul_add(wx, cx), py];
+                    sc.xy_quad[q * m + i] = [nx_node * wx + cx, py];
                 }
             }
         }
@@ -3051,7 +3048,7 @@ impl<X: BinDomain2D> Component<X> for IntegrateBins2D<X> {
                 let wq = weights[qx] * weights[qy];
                 let slice = &f_all[q * m..(q + 1) * m];
                 for i in 0..m {
-                    out[i] = wq.mul_add(slice[i], out[i]);
+                    out[i] += wq * slice[i];
                 }
             }
         }
@@ -3088,10 +3085,10 @@ impl<X: BinDomain2D> Component<X> for IntegrateBins2D<X> {
             let (cx, cy, wx, wy) = bin.center_and_size(self.uniform_dxy);
             sc.area_per_bin[i] = if self.average { 1.0 } else { wx * wy };
             for (qy, &ny_node) in nodes.iter().enumerate() {
-                let py = ny_node.mul_add(wy, cy);
+                let py = ny_node * wy + cy;
                 for (qx, &nx_node) in nodes.iter().enumerate() {
                     let q = qy * n_q1 + qx;
-                    sc.xy_quad[q * m + i] = [nx_node.mul_add(wx, cx), py];
+                    sc.xy_quad[q * m + i] = [nx_node * wx + cx, py];
                 }
             }
         }
@@ -3109,13 +3106,13 @@ impl<X: BinDomain2D> Component<X> for IntegrateBins2D<X> {
                 let wq = weights[qx] * weights[qy];
                 let f_slice = &f_all[q * m..(q + 1) * m];
                 for i in 0..m {
-                    out[i] = wq.mul_add(f_slice[i], out[i]);
+                    out[i] += wq * f_slice[i];
                 }
                 for col in 0..p {
                     let dst = &mut jac_col_major[col * m..(col + 1) * m];
                     let src = &j_all[col * total + q * m..col * total + (q + 1) * m];
                     for i in 0..m {
-                        dst[i] = wq.mul_add(src[i], dst[i]);
+                        dst[i] += wq * src[i];
                     }
                 }
             }
@@ -3151,10 +3148,10 @@ impl<X: BinDomain2D> Component<X> for IntegrateBins2D<X> {
             let (cx, cy, wx, wy) = bin.center_and_size(self.uniform_dxy);
             sc.area_per_bin[i] = if self.average { 1.0 } else { wx * wy };
             for (qy, &ny_node) in nodes.iter().enumerate() {
-                let py = ny_node.mul_add(wy, cy);
+                let py = ny_node * wy + cy;
                 for (qx, &nx_node) in nodes.iter().enumerate() {
                     let q = qy * n_q1 + qx;
-                    sc.xy_quad[q * m + i] = [nx_node.mul_add(wx, cx), py];
+                    sc.xy_quad[q * m + i] = [nx_node * wx + cx, py];
                 }
             }
         }

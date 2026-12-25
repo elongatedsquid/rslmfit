@@ -173,11 +173,11 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
                         ..
                     } => {
                         // Uniform in [-4.5, 4.5] covers ~98% of the physical box
-                        9.0f64.mul_add(u, -4.5)
+                        9.0f64 * u + -4.5
                     }
                     _ => {
                         let span = self.unconstrained_radius * phi0[free_idx].abs().max(1.0);
-                        (2.0 * span).mul_add(u, phi0[free_idx] - span)
+                        (2.0 * span) * u + phi0[free_idx] - span
                     }
                 };
                 ind.push(val);
@@ -242,10 +242,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
                 for j in 0..p {
                     if j == j_rand || rng.next_f64() < self.crossover_prob {
                         let base = pop[i][j];
-                        let mutant = f.mul_add(
-                            pop[r1][j] - pop[r2][j],
-                            f.mul_add(pop[best_idx][j] - base, base),
-                        );
+                        let mutant = f * (pop[r1][j] - pop[r2][j]) + f * (pop[best_idx][j] - base) + base;
                         let param_idx = compiled.mapping.free_to_param[j];
                         trials[i][j] = match compiled.mapping.roles[param_idx] {
                             ParamRole::Free {
@@ -362,7 +359,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DifferentialEvolution {
                 if polished.objective_cost().is_finite()
                     && (!best_de_cost.is_finite()
                         || (0.5 * polished.objective_cost())
-                            <= best_de_cost.mul_add(1.0 + 1e-12, 1e-15))
+                            <= best_de_cost * (1.0 + 1e-12) + 1e-15)
                 {
                     polished.nfev += nfev;
                     polished.niter += niter;

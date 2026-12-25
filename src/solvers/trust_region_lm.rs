@@ -405,8 +405,7 @@ impl TrustRegionLm {
                             let (_, rho_p) = problem.loss.eval_rho_and_deriv(r * r);
                             let wr = swi * swi * rho_p * (problem.y[i] - vals[i]);
                             for c_idx in 0..p {
-                                j_prev_tr[c_idx] =
-                                    prev_jac[c_idx * m + i].mul_add(wr, j_prev_tr[c_idx]);
+                                j_prev_tr[c_idx] += prev_jac[c_idx * m + i] * wr;
                             }
                         }
                         let y_sharp = &j_prev_tr - data_grad.as_ref().unwrap_or(&grad);
@@ -423,9 +422,9 @@ impl TrustRegionLm {
                             let alpha_dgw = v.dot(&s_vec) / (denom * denom);
                             for r in 0..p {
                                 for c_idx in 0..p {
-                                    let num = y_full[r].mul_add(v[c_idx], v[r] * y_full[c_idx]);
+                                    let num = y_full[r] * v[c_idx] + v[r] * y_full[c_idx];
                                     s_curv[(r, c_idx)] +=
-                                        (alpha_dgw * y_full[r]).mul_add(-y_full[c_idx], num / denom);
+                                        (alpha_dgw * y_full[r]) * -y_full[c_idx] + num / denom;
                                 }
                             }
                         }
@@ -653,7 +652,7 @@ impl TrustRegionLm {
                                 for c in 0..p {
                                     let mut dot = 0.0;
                                     for i in 0..m {
-                                        dot = jw_mat[(i, c)].mul_add(z_vv[i], dot);
+                                        dot += jw_mat[(i, c)] * z_vv[i];
                                     }
                                     rhs_a[c] = (-0.5 * dot) / diag_scale[c];
                                 }
@@ -667,7 +666,7 @@ impl TrustRegionLm {
                                         let col = &jac_ref[c * m..(c + 1) * m];
                                         let mut dot = 0.0;
                                         for (&jci, &fvvi) in col.iter().zip(f_vv.iter()) {
-                                            dot = jci.mul_add(fvvi, dot);
+                                            dot += jci * fvvi;
                                         }
                                         rhs_a[c] = (-0.5 * dot) / diag_scale[c];
                                     }
@@ -679,7 +678,7 @@ impl TrustRegionLm {
                                         for ((&jci, &fvvi), &swi) in
                                             col.iter().zip(f_vv.iter()).zip(sw.iter())
                                         {
-                                            dot = (jci * swi).mul_add(fvvi * swi, dot);
+                                            dot += (jci * swi) * fvvi * swi;
                                         }
                                         rhs_a[c] = (-0.5 * dot) / diag_scale[c];
                                     }
@@ -708,8 +707,8 @@ impl TrustRegionLm {
                     for j in 0..p {
                         let dv = diag_scale[j] * v_step[j];
                         let da = diag_scale[j] * a_step[j];
-                        dv_sq = dv.mul_add(dv, dv_sq);
-                        da_sq = da.mul_add(da, da_sq);
+                        dv_sq += dv * dv;
+                        da_sq += da * da;
                     }
                     let v_norm = dv_sq.sqrt();
                     let a_norm = da_sq.sqrt();
@@ -753,8 +752,7 @@ impl TrustRegionLm {
                 let mut pred_red = 0.0_f64;
                 for j in 0..p {
                     let d2 = (diag_scale[j] * diag_scale[j]).max(1e-60);
-                    pred_red =
-                        v_step[j].mul_add(lambda.mul_add(d2 * v_step[j], grad[j]), pred_red);
+                    pred_red += v_step[j] * (lambda * d2 * v_step[j] + grad[j]);
                 }
                 pred_red *= 0.5;
 
@@ -769,12 +767,11 @@ impl TrustRegionLm {
                                 let df_i = new_vals[i] - broyden_vals[i];
                                 let mut j_dphi_i = 0.0_f64;
                                 for c in 0..p {
-                                    j_dphi_i = broyden_jac[c * m + i].mul_add(dphi[c], j_dphi_i);
+                                    j_dphi_i += broyden_jac[c * m + i] * dphi[c];
                                 }
                                 let resid_i = (df_i - j_dphi_i) / step_norm_sq;
                                 for c in 0..p {
-                                    broyden_jac[c * m + i] =
-                                        resid_i.mul_add(dphi[c], broyden_jac[c * m + i]);
+                                    broyden_jac[c * m + i] += resid_i * dphi[c];
                                 }
                             }
                             broyden_vals.copy_from_slice(new_vals);
@@ -785,7 +782,7 @@ impl TrustRegionLm {
                     }
                     phi.copy_from_slice(&phi_try);
 
-                    let factor = (1.0 - 2.0f64.mul_add(rho, -1.0).powi(3)).max(1.0 / 3.0);
+                    let factor = (1.0 - (2.0f64 * rho - 1.0).powi(3)).max(1.0 / 3.0);
                     lambda = (lambda * factor).max(1e-30);
                     nu = 2.0;
                     accepted = true;

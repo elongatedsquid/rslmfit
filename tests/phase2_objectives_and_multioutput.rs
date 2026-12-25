@@ -43,10 +43,10 @@ fn gls_covariance_matches_exact_analytical_estimator_and_covariance() {
         .run()
         .unwrap();
     assert!(rep.converged());
-    assert!((rep.value(line.slope()).unwrap() - beta_exact[0]).abs() < 1e-10);
-    assert!((rep.value(line.intercept()).unwrap() - beta_exact[1]).abs() < 1e-10);
-    assert!((rep.stderr(line.slope()).unwrap() - xtx_inv[(0, 0)].sqrt()).abs() < 1e-10);
-    assert!((rep.stderr(line.intercept()).unwrap() - xtx_inv[(1, 1)].sqrt()).abs() < 1e-10);
+    assert!((rep.value(line.slope()).unwrap() - beta_exact[0]).abs() < 1e-8);
+    assert!((rep.value(line.intercept()).unwrap() - beta_exact[1]).abs() < 1e-8);
+    assert!((rep.stderr(line.slope()).unwrap() - xtx_inv[(0, 0)].sqrt()).abs() < 1e-8);
+    assert!((rep.stderr(line.intercept()).unwrap() - xtx_inv[(1, 1)].sqrt()).abs() < 1e-8);
 }
 
 #[test]

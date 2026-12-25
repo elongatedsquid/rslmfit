@@ -986,7 +986,7 @@ fn hypermet_peak_unit_f64(u: f64, sigma: f64, tail_frac: f64, tau: f64) -> f64 {
         let arg = u / tau + (sigma * sigma) / (2.0 * tau * tau);
         (0.5 / tau) * arg.exp() * crate::special::erfc(z_t)
     };
-    (1.0 - tail_frac).mul_add(gauss, tail_frac * tail)
+    (1.0 - tail_frac) * gauss + tail_frac * tail
 }
 
 fn hypermet_fwhm_f64(sigma: f64, tail_frac: f64, tau: f64) -> f64 {
@@ -1000,10 +1000,10 @@ fn hypermet_fwhm_f64(sigma: f64, tail_frac: f64, tau: f64) -> f64 {
 
     // Locate the unimodal peak maximum u_max in [-2*sig - 6*tau, 0.0] via golden-section search.
     let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
-    let mut a = -(2.0f64.mul_add(sig, 6.0 * t));
+    let mut a = -(2.0f64 * sig + 6.0 * t);
     let mut b = 0.0_f64;
-    let mut c = phi.mul_add(-(b - a), b);
-    let mut d = phi.mul_add(b - a, a);
+    let mut c = phi * -(b - a) + b;
+    let mut d = phi * (b - a) + a;
     let mut fc = hypermet_peak_unit_f64(c, sig, tf, t);
     let mut fd = hypermet_peak_unit_f64(d, sig, tf, t);
     for _ in 0..64 {
@@ -1011,13 +1011,13 @@ fn hypermet_fwhm_f64(sigma: f64, tail_frac: f64, tau: f64) -> f64 {
             b = d;
             d = c;
             fd = fc;
-            c = phi.mul_add(-(b - a), b);
+            c = phi * -(b - a) + b;
             fc = hypermet_peak_unit_f64(c, sig, tf, t);
         } else {
             a = c;
             c = d;
             fc = fd;
-            d = phi.mul_add(b - a, a);
+            d = phi * (b - a) + a;
             fd = hypermet_peak_unit_f64(d, sig, tf, t);
         }
     }
@@ -1029,8 +1029,8 @@ fn hypermet_fwhm_f64(sigma: f64, tail_frac: f64, tau: f64) -> f64 {
     let half = 0.5 * h_max;
 
     // Bracket and bisect left half-maximum crossing u_left < u_max.
-    let mut lo_l = u_max - 2.0f64.mul_add(sig, 2.0 * t);
-    let mut step_l = 2.0f64.mul_add(sig, 2.0 * t);
+    let mut lo_l = u_max - (2.0f64 * sig + 2.0 * t);
+    let mut step_l = 2.0f64 * sig + 2.0 * t;
     for _ in 0..40 {
         if hypermet_peak_unit_f64(lo_l, sig, tf, t) <= half {
             break;
@@ -1051,7 +1051,7 @@ fn hypermet_fwhm_f64(sigma: f64, tail_frac: f64, tau: f64) -> f64 {
 
     // Bracket and bisect right half-maximum crossing u_right > u_max.
     let mut lo_r = u_max;
-    let mut hi_r = 2.0f64.mul_add(sig, u_max);
+    let mut hi_r = 2.0f64 * sig + u_max;
     let mut step_r = 2.0 * sig;
     for _ in 0..40 {
         if hypermet_peak_unit_f64(hi_r, sig, tf, t) <= half {
@@ -1304,17 +1304,17 @@ impl Component<f64> for Hypermet {
             .max_by(|a, b| a.1.total_cmp(b.1))
             .unwrap_or((n / 2, &1.0));
         let center = x[max_idx];
-        let peak_height = 0.5f64.mul_add(-step_est, max_y - base_min).max(1e-6);
+        let peak_height = (0.5f64 * -step_est + max_y - base_min).max(1e-6);
 
         // Estimate Gaussian sigma from the high-energy (right) HWHM, which is uncontaminated
         // by both the low-energy incomplete-charge tail and the low-energy Compton step.
-        let half_target = 0.5f64.mul_add((max_y - y_right).max(1e-6), y_right);
+        let half_target = 0.5f64 * (max_y - y_right).max(1e-6) + y_right;
         let mut right_x = None;
         for i in max_idx..(n - 1) {
             if y[i] >= half_target && y[i + 1] <= half_target {
                 let denom = (y[i] - y[i + 1]).abs().max(1e-15);
                 let t = ((y[i] - half_target) / denom).clamp(0.0, 1.0);
-                right_x = Some(t.mul_add(x[i + 1] - x[i], x[i]));
+                right_x = Some(t * (x[i + 1] - x[i]) + x[i]);
                 break;
             }
         }
@@ -1328,11 +1328,10 @@ impl Component<f64> for Hypermet {
         for i in 0..(n - 1) {
             let dx = (x[i + 1] - x[i]).abs();
             let xm = 0.5 * (x[i] + x[i + 1]);
-            let step_bg = (0.5 * step_est)
-                .mul_add(crate::special::erfc((xm - center) / (SQRT_2 * sigma_est)), y_right);
+            let step_bg = (0.5 * step_est) * crate::special::erfc((xm - center) / (SQRT_2 * sigma_est)) + y_right;
             let yn0 = (y[i] - step_bg).max(0.0);
             let yn1 = (y[i + 1] - step_bg).max(0.0);
-            area_trap = (0.5 * dx).mul_add(yn0 + yn1, area_trap);
+            area_trap += (0.5 * dx) * (yn0 + yn1);
         }
         let area_est = if area_trap > 1e-6 {
             area_trap

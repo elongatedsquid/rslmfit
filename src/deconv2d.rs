@@ -472,8 +472,8 @@ impl Psf2DOperator {
             &mut self.col_tmp,
         );
         for ((wr, wi), &(hr, hi)) in self.work.iter_mut().zip(self.psf_hat.iter()) {
-            let nr = wr.mul_add(hr, -(*wi * hi));
-            let ni = wr.mul_add(hi, *wi * hr);
+            let nr = *wr * hr - *wi * hi;
+            let ni = *wr * hi + *wi * hr;
             *wr = nr;
             *wi = ni;
         }
@@ -513,8 +513,8 @@ impl Psf2DOperator {
             &mut self.col_tmp,
         );
         for ((wr, wi), &(hr, hi)) in self.work.iter_mut().zip(self.psf_rev_hat.iter()) {
-            let nr = wr.mul_add(hr, -(*wi * hi));
-            let ni = wr.mul_add(hi, *wi * hr);
+            let nr = *wr * hr - *wi * hi;
+            let ni = *wr * hi + *wi * hr;
             *wr = nr;
             *wi = ni;
         }
@@ -579,9 +579,9 @@ fn add_huber_tv_cost_and_grad(
             let (phi, weight) = if mag <= eps_safe {
                 (0.5 * (mag * mag) / eps_safe, lambda / eps_safe)
             } else {
-                (0.5f64.mul_add(-eps_safe, mag), lambda / mag)
+                (0.5f64 * -eps_safe + mag, lambda / mag)
             };
-            cost = lambda.mul_add(phi, cost);
+            cost += lambda * phi;
             if has_right {
                 let fx = weight * gx;
                 grad_out[row + ix] -= fx;
@@ -616,9 +616,9 @@ fn eval_huber_tv_cost(u: &[f64], ny: usize, nx: usize, lambda: f64, eps: f64) ->
             let phi = if mag <= eps_safe {
                 0.5 * (mag * mag) / eps_safe
             } else {
-                0.5f64.mul_add(-eps_safe, mag)
+                0.5f64 * -eps_safe + mag
             };
-            cost = lambda.mul_add(phi, cost);
+            cost += lambda * phi;
         }
     }
     cost
@@ -630,11 +630,11 @@ fn poisson_cash_deviance_2d(y: &[f64], mu: &[f64]) -> f64 {
     for (&yi, &mi) in y.iter().zip(mu.iter()) {
         let m_safe = mi.max(1e-30);
         let term = if yi > 0.0 {
-            yi.mul_add((yi / m_safe).ln(), m_safe - yi)
+            yi * (yi / m_safe).ln() + m_safe - yi
         } else {
             m_safe
         };
-        dev = 2.0f64.mul_add(term, dev);
+        dev += 2.0f64 * term;
     }
     dev
 }
@@ -730,10 +730,7 @@ pub fn richardson_lucy_2d(
             *mi += bi;
         }
     }
-    let mut cur_obj = 0.5f64.mul_add(
-        poisson_cash_deviance_2d(image, &mu),
-        eval_huber_tv_cost(&u, ny, nx, config.tv_lambda, config.tv_eps),
-    );
+    let mut cur_obj = 0.5f64 * poisson_cash_deviance_2d(image, &mu) + eval_huber_tv_cost(&u, ny, nx, config.tv_lambda, config.tv_eps);
 
     let mut cost_history = Vec::new();
     let mut termination = TerminationReason::MaxIterations;
@@ -755,10 +752,7 @@ pub fn richardson_lucy_2d(
                     *mi += bi;
                 }
             }
-            let acc_obj = 0.5f64.mul_add(
-                poisson_cash_deviance_2d(image, &mu_em),
-                eval_huber_tv_cost(&y_acc, ny, nx, config.tv_lambda, config.tv_eps),
-            );
+            let acc_obj = 0.5f64 * poisson_cash_deviance_2d(image, &mu_em) + eval_huber_tv_cost(&y_acc, ny, nx, config.tv_lambda, config.tv_eps);
             if acc_obj <= cur_obj {
                 mu.copy_from_slice(&mu_em);
                 cur_obj = acc_obj;
@@ -793,7 +787,7 @@ pub fn richardson_lucy_2d(
                 } else {
                     // Fallback preconditioned negative gradient step when tv_grad is strongly negative
                     let step = base_pt[i] / sens[i];
-                    u_dir[i] = step.mul_add(backproj[i] - denom, base_pt[i]).max(1e-18);
+                    u_dir[i] = (step * (backproj[i] - denom) + base_pt[i]).max(1e-18);
                 }
             }
         } else {
@@ -813,7 +807,7 @@ pub fn richardson_lucy_2d(
             } else {
                 let one_m = 1.0 - eta;
                 for i in 0..n {
-                    u_em[i] = one_m.mul_add(base_pt[i], eta * u_dir[i]).max(1e-18);
+                    u_em[i] = (one_m * base_pt[i] + eta * u_dir[i]).max(1e-18);
                 }
             }
             op.forward(&u_em, &mut mu_em);
@@ -822,11 +816,8 @@ pub fn richardson_lucy_2d(
                     *mi += bi;
                 }
             }
-            next_obj = 0.5f64.mul_add(
-                poisson_cash_deviance_2d(image, &mu_em),
-                eval_huber_tv_cost(&u_em, ny, nx, config.tv_lambda, config.tv_eps),
-            );
-            if next_obj <= 1e-12f64.mul_add(cur_obj.abs().max(1.0), cur_obj) {
+            next_obj = 0.5f64 * poisson_cash_deviance_2d(image, &mu_em) + eval_huber_tv_cost(&u_em, ny, nx, config.tv_lambda, config.tv_eps);
+            if next_obj <= 1e-12f64 * cur_obj.abs().max(1.0) + cur_obj {
                 break;
             }
             eta *= 0.5;
@@ -837,8 +828,8 @@ pub fn richardson_lucy_2d(
         let mut den_ba = 0.0_f64;
         for i in 0..n {
             let gi = u_em[i] - base_pt[i];
-            num_ba = gi.mul_add(g_prev[i], num_ba);
-            den_ba = g_prev[i].mul_add(g_prev[i], den_ba);
+            num_ba += gi * g_prev[i];
+            den_ba += g_prev[i] * g_prev[i];
             g_prev[i] = gi;
         }
         let alpha = if config.accelerate && iter >= 1 && den_ba > 1e-30 {
@@ -858,7 +849,7 @@ pub fn richardson_lucy_2d(
         mu.copy_from_slice(&mu_em);
         if alpha > 0.0 {
             for i in 0..n {
-                y_acc[i] = alpha.mul_add(u[i] - u_prev[i], u[i]).max(1e-18);
+                y_acc[i] = (alpha * (u[i] - u_prev[i]) + u[i]).max(1e-18);
             }
         } else {
             y_acc.copy_from_slice(&u);
@@ -972,13 +963,13 @@ pub fn fista_deconv_2d(
                 for i in 0..n {
                     let d = hu_b[i] - image[i];
                     res_b[i] = w[i] * d;
-                    data_cost = (0.5 * w[i]).mul_add(d * d, data_cost);
+                    data_cost += (0.5 * w[i]) * d * d;
                 }
             } else {
                 for i in 0..n {
                     let d = hu_b[i] - image[i];
                     res_b[i] = d;
-                    data_cost = 0.5f64.mul_add(d * d, data_cost);
+                    data_cost += 0.5f64 * d * d;
                 }
             }
             op.adjoint(res_b, g_b);
@@ -993,12 +984,12 @@ pub fn fista_deconv_2d(
         if let Some(ref w) = config.weights {
             for i in 0..n {
                 let d = hu_b[i] - image[i];
-                data_cost = (0.5 * w[i]).mul_add(d * d, data_cost);
+                data_cost += (0.5 * w[i]) * d * d;
             }
         } else {
             for i in 0..n {
                 let d = hu_b[i] - image[i];
-                data_cost = 0.5f64.mul_add(d * d, data_cost);
+                data_cost += 0.5f64 * d * d;
             }
         }
         data_cost + eval_huber_tv_cost(pt, ny, nx, config.tv_lambda, config.tv_eps)
@@ -1009,7 +1000,7 @@ pub fn fista_deconv_2d(
         let thresh = config.l1_lambda * step;
         let mut l1_sum = 0.0_f64;
         for i in 0..n {
-            let z = (-step).mul_add(g[i], pt[i]);
+            let z = (-step) * g[i] + pt[i];
             let shrunk = if thresh > 0.0 {
                 if z > thresh {
                     z - thresh
@@ -1037,15 +1028,11 @@ pub fn fista_deconv_2d(
         .weights
         .as_ref()
         .map_or(1.0, |w| w.iter().copied().fold(1.0_f64, f64::max));
-    let mut lip = (w_max * psf_l1)
-        .mul_add(psf_l1, 8.0 * config.tv_lambda / config.tv_eps.max(1e-12))
+    let mut lip = ((w_max * psf_l1) * psf_l1 + 8.0 * config.tv_lambda / config.tv_eps.max(1e-12))
         .max(1e-6)
         * 0.25;
 
-    let mut cur_total = config.l1_lambda.mul_add(
-        x.iter().map(|v| v.abs()).sum::<f64>(),
-        eval_smooth_only(&mut op, &x, &mut hu),
-    );
+    let mut cur_total = config.l1_lambda * x.iter().map(|v| v.abs()).sum::<f64>() + eval_smooth_only(&mut op, &x, &mut hu);
     let mut cost_history = Vec::new();
     let mut termination = TerminationReason::MaxIterations;
     let mut niter = 0_usize;
@@ -1066,11 +1053,11 @@ pub fn fista_deconv_2d(
             let mut norm_sq = 0.0_f64;
             for i in 0..n {
                 let d = x_next[i] - y_mom[i];
-                inner = grad[i].mul_add(d, inner);
-                norm_sq = d.mul_add(d, norm_sq);
+                inner += grad[i] * d;
+                norm_sq += d * d;
             }
-            let q_bound = (0.5 * lip).mul_add(norm_sq, f_y + inner);
-            if f_next <= 1e-12f64.mul_add(f_y.abs().max(1.0), q_bound) {
+            let q_bound = (0.5 * lip) * norm_sq + f_y + inner;
+            if f_next <= 1e-12f64 * f_y.abs().max(1.0) + q_bound {
                 break;
             }
             lip *= 2.0;
@@ -1083,7 +1070,7 @@ pub fn fista_deconv_2d(
         let mut step_max_rel = 0.0_f64;
         for i in 0..n {
             let dx = x_next[i] - x[i];
-            restart_dot = (y_mom[i] - x_next[i]).mul_add(dx, restart_dot);
+            restart_dot += (y_mom[i] - x_next[i]) * dx;
             step_max_rel = step_max_rel.max(dx.abs() / x_next[i].abs().max(1.0));
         }
 
@@ -1091,10 +1078,10 @@ pub fn fista_deconv_2d(
             t_fista = 1.0;
             y_mom.copy_from_slice(&x_next);
         } else {
-            let t_next = 0.5 * (1.0 + 4.0f64.mul_add(t_fista * t_fista, 1.0).sqrt());
+            let t_next = 0.5 * (1.0 + (4.0f64 * t_fista * t_fista + 1.0).sqrt());
             let beta = (t_fista - 1.0) / t_next;
             for i in 0..n {
-                let m_val = beta.mul_add(x_next[i] - x[i], x_next[i]);
+                let m_val = beta * (x_next[i] - x[i]) + x_next[i];
                 y_mom[i] = if config.non_negative {
                     m_val.max(0.0)
                 } else {
@@ -1260,12 +1247,12 @@ pub fn wiener_deconv_2d(
         for (fx, &cx) in cos_x.iter().enumerate() {
             let (yr, yi) = y_fft[row + fx];
             let (hr, hi) = h_fft[row + fx];
-            let h_mag2 = hr.mul_add(hr, hi * hi);
-            let lap2 = 2.0f64.mul_add(-(cx + cy), 4.0);
-            let denom = laplacian_reg.mul_add(lap2 * lap2, h_mag2 + noise_to_signal).max(1e-30);
+            let h_mag2 = hr * hr + hi * hi;
+            let lap2 = 2.0f64 * -(cx + cy) + 4.0;
+            let denom = (laplacian_reg * lap2 * lap2 + h_mag2 + noise_to_signal).max(1e-30);
             // conj(H) * Y = (hr - i hi) * (yr + i yi) = (hr*yr + hi*yi) + i (hr*yi - hi*yr)
-            let nr = hr.mul_add(yr, hi * yi) / denom;
-            let ni = hr.mul_add(yi, -(hi * yr)) / denom;
+            let nr = (hr * yr + hi * yi) / denom;
+            let ni = (hr * yi + -(hi * yr)) / denom;
             if !nr.is_finite() || !ni.is_finite() {
                 return Err(FitError::NonFiniteEvaluation);
             }
@@ -1344,13 +1331,13 @@ mod tests {
         let n = ny * nx;
         // Intentionally asymmetric non-separable PSF to catch any flip/offset bug!
         let psf: Vec<f64> = (0..(ky * kx))
-            .map(|i| (i as f64).mul_add(0.73, 0.4).sin().mul_add(0.4, 0.6))
+            .map(|i| ((i as f64) * 0.73 + 0.4).sin() * 0.4 + 0.6)
             .collect();
         let u: Vec<f64> = (0..n)
-            .map(|i| (i as f64).mul_add(1.17, 0.2).cos().mul_add(2.3, 1.1))
+            .map(|i| ((i as f64) * 1.17 + 0.2).cos() * 2.3 + 1.1)
             .collect();
         let r: Vec<f64> = (0..n)
-            .map(|i| (i as f64).mul_add(0.59, -0.8).sin().mul_add(1.7, -0.3))
+            .map(|i| ((i as f64) * 0.59 + -0.8).sin() * 1.7 + -0.3)
             .collect();
 
         for padding in [EdgePadding::Zero, EdgePadding::Clamp] {

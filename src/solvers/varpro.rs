@@ -248,7 +248,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
             for i in 0..n_rows {
                 let mut rhs = full_rw[i];
                 for (col, slot) in lin_slots.iter().enumerate() {
-                    rhs = phi_mat[(i, col)].mul_add(phi_vec[slot.free_idx], rhs);
+                    rhs += phi_mat[(i, col)] * phi_vec[slot.free_idx];
                 }
                 y_target[i] = rhs;
             }
@@ -279,7 +279,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
                         if !matches!(st, ActiveBound::Free) {
                             let c_act = c_vals[orig_c];
                             for i in 0..n_rows {
-                                y_rem[i] = (-c_act).mul_add(phi_mat[(i, orig_c)], y_rem[i]);
+                                y_rem[i] += (-c_act) * phi_mat[(i, orig_c)];
                             }
                         }
                     }
@@ -321,7 +321,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
                 for orig_c in 0..n_lin {
                     let cc = c_vals[orig_c];
                     for i in 0..n_rows {
-                        res[i] = (-cc).mul_add(phi_mat[(i, orig_c)], res[i]);
+                        res[i] += (-cc) * phi_mat[(i, orig_c)];
                     }
                 }
                 let res_norm = res.norm().max(1e-30);
@@ -512,8 +512,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
                 let mut pred_red = 0.0_f64;
                 for j in 0..n_nl {
                     let d2 = (diag_scale[j] * diag_scale[j]).max(1e-60);
-                    pred_red =
-                        d_alpha[j].mul_add(lambda.mul_add(d2 * d_alpha[j], grad_nl[j]), pred_red);
+                    pred_red += d_alpha[j] * (lambda * d2 * d_alpha[j] + grad_nl[j]);
                 }
                 pred_red *= 0.5;
 
@@ -524,7 +523,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for VarPro {
                     lin_state = state_try;
                     let prev_cost = cost;
                     cost = cost_try;
-                    let factor = (1.0 - 2.0f64.mul_add(rho, -1.0).powi(3)).max(1.0 / 3.0);
+                    let factor = (1.0 - (2.0f64 * rho + -1.0).powi(3)).max(1.0 / 3.0);
                     lambda = (lambda * factor).max(1e-15);
                     nu = 2.0;
                     accepted = true;

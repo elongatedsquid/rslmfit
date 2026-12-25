@@ -252,7 +252,7 @@ fn resolve_profile_threshold(
         FitReport::<f64>::validate_confidence(c)?;
         let norm = Normal::new(0.0, 1.0)
             .map_err(|_| FitError::InvalidConfig("failed to construct standard normal"))?;
-        let eq_s = norm.inverse_cdf(0.5f64.mul_add(c, 0.5));
+        let eq_s = norm.inverse_cdf(0.5f64 * c + 0.5);
         (c, eq_s)
     } else {
         if !options.sigma_level.is_finite() || options.sigma_level <= 0.0 {
@@ -358,7 +358,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 crate::prior::eval_priors_cost(&self.priors, compiled.mapping(), &sc).ok()?
             };
             return Some((
-                2.0f64.mul_add(c_data + c_prior, -self.objective_cost).max(0.0),
+                (2.0f64 * (c_data + c_prior) + -self.objective_cost).max(0.0),
                 p_fixed,
             ));
         }
@@ -505,7 +505,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                     && entry.vary
                     && entry.tie.is_none()
                 {
-                    let next_v = tangent[j].mul_add(d_psi, entry.value);
+                    let next_v = tangent[j] * d_psi + entry.value;
                     if next_v.is_finite() {
                         entry.value = next_v.clamp(entry.min, entry.max);
                     }
@@ -532,7 +532,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             let mut ever_hit_ceiling = false;
 
             for _ in 0..16 {
-                let raw_cand = dir.mul_add(step, best);
+                let raw_cand = dir * step + best;
                 let (cand, hit_limit, hit_ceiling) = if has_finite_limit
                     && ((dir > 0.0 && raw_cand >= limit) || (dir < 0.0 && raw_cand <= limit))
                 {
@@ -606,9 +606,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 };
                 let diff = hi_v - lo_v;
                 let trial = if diff.is_finite() {
-                    frac.mul_add(diff, lo_v)
+                    frac * diff + lo_v
                 } else {
-                    (1.0 - frac).mul_add(lo_v, frac * hi_v)
+                    (1.0 - frac) * lo_v + frac * hi_v
                 };
                 let warm = predict_warm(lo_v, &lo_params, trial);
                 if let Some((d, solved_p)) =
@@ -630,7 +630,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             if ever_hit_ceiling && hi_d.is_none() {
                 return Err(FitError::NonFiniteEvaluation);
             }
-            let mid = 0.5_f64.mul_add(lo_v, 0.5 * hi_v);
+            let mid = 0.5_f64 * lo_v + 0.5 * hi_v;
             if !mid.is_finite() {
                 return Err(FitError::NonFiniteEvaluation);
             }
@@ -711,11 +711,11 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             let mut acc = 0.0_f64;
             for j in 0..n_total {
                 if grad[j] != 0.0 {
-                    acc = self.covariance[(i, j)].mul_add(grad[j], acc);
+                    acc += self.covariance[(i, j)] * grad[j];
                 }
             }
             sigma_g[i] = acc;
-            var_g = grad[i].mul_add(acc, var_g);
+            var_g += grad[i] * acc;
         }
         if !var_g.is_finite() || var_g <= 1e-30 {
             return Err(FitError::InvalidConfig(
@@ -738,7 +738,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                         && entry.vary
                         && entry.tie.is_none()
                     {
-                        let next_v = tangent[j].mul_add(dc, entry.value);
+                        let next_v = tangent[j] * dc + entry.value;
                         if next_v.is_finite() {
                             entry.value = next_v.clamp(entry.min, entry.max);
                         }
@@ -819,7 +819,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             let mut ever_hit_ceiling = false;
 
             for _ in 0..14 {
-                let raw_cand = dir.mul_add(step, best);
+                let raw_cand = dir * step + best;
                 let (cand, hit_ceiling) = if !raw_cand.is_finite()
                     || (dir > 0.0 && raw_cand >= f64::MAX)
                     || (dir < 0.0 && raw_cand <= f64::MIN)
@@ -882,9 +882,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 };
                 let diff = hi_c - lo_c;
                 let trial = if diff.is_finite() {
-                    frac.mul_add(diff, lo_c)
+                    frac * diff + lo_c
                 } else {
-                    (1.0 - frac).mul_add(lo_c, frac * hi_c)
+                    (1.0 - frac) * lo_c + frac * hi_c
                 };
                 let warm = predict_warm(lo_c, &lo_params, trial);
                 if let Some((d, solved_p)) = eval_at_c(&warm, trial) {
@@ -909,7 +909,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             let (bound, at_bound) = if infeasible_wall && hi_d.is_none() {
                 (lo_c, true)
             } else {
-                (0.5_f64.mul_add(lo_c, 0.5 * hi_c), false)
+                (0.5_f64 * lo_c + 0.5 * hi_c, false)
             };
             if !bound.is_finite() {
                 return Err(FitError::NonFiniteEvaluation);
@@ -1005,7 +1005,8 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         let v_xx = self.covariance[(ix, ix)];
         let v_yy = self.covariance[(iy, iy)];
         let v_xy = 0.5 * (self.covariance[(ix, iy)] + self.covariance[(iy, ix)]);
-        let det = v_xx.mul_add(v_yy, -(v_xy * v_xy));
+        #[allow(clippy::suspicious_operation_groupings)]
+        let det = v_xx * v_yy - v_xy * v_xy;
         if !det.is_finite() || v_xx <= 0.0 || v_yy <= 0.0 || det <= 0.0 {
             return Err(FitError::SingularCovariance);
         }
@@ -1049,8 +1050,8 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             let (sin_t, cos_t) = angle.sin_cos();
             let u = a * cos_t;
             let w = b * sin_t;
-            let px = cos_p.mul_add(u, -(sin_p * w)) + center_x;
-            let py = sin_p.mul_add(u, cos_p * w) + center_y;
+            let px = cos_p * u + -(sin_p * w) + center_x;
+            let py = sin_p * u + cos_p * w + center_y;
             points.push((px, py));
         }
 
@@ -1198,23 +1199,23 @@ pub(crate) fn nudge_exact_bound_free_params(params: &mut crate::params::Paramete
             (true, true) if p.max > p.min => {
                 let span = p.max - p.min;
                 let eps = 1e-7 * span;
-                if p.value <= 1e-13f64.mul_add(span, p.min) {
+                if p.value <= 1e-13f64 * span + p.min {
                     p.value = (p.min + eps).min(0.5 * (p.min + p.max));
-                } else if p.value >= 1e-13f64.mul_add(-span, p.max) {
+                } else if p.value >= 1e-13f64 * -span + p.max {
                     p.value = (p.max - eps).max(0.5 * (p.min + p.max));
                 }
             }
             (true, false) => {
                 let s = p.min.abs().max(1.0);
                 let eps = 1e-7 * s;
-                if p.value <= 1e-13f64.mul_add(s, p.min) {
+                if p.value <= 1e-13f64 * s + p.min {
                     p.value = p.min + eps;
                 }
             }
             (false, true) => {
                 let s = p.max.abs().max(1.0);
                 let eps = 1e-7 * s;
-                if p.value >= 1e-13f64.mul_add(-s, p.max) {
+                if p.value >= 1e-13f64 * -s + p.max {
                     p.value = p.max - eps;
                 }
             }
@@ -1231,11 +1232,11 @@ fn eval_tie_value(expr: &Tie, params: &Parameters) -> Result<f64> {
             target,
             scale,
             offset,
-        } => scale.mul_add(params.value(target.as_str())?, *offset),
+        } => scale * params.value(target.as_str())? + *offset,
         Tie::LinearComb { terms, offset } => {
             let mut acc = *offset;
             for (name, coeff) in terms {
-                acc = coeff.mul_add(params.value(name.as_str())?, acc);
+                acc += coeff * params.value(name.as_str())?;
             }
             acc
         }
@@ -1285,14 +1286,14 @@ fn eval_tie_value_and_grad(
         } => {
             let idx = idx_of(target)?;
             grad[idx] = *scale;
-            scale.mul_add(params.value(target.as_str())?, *offset)
+            scale * params.value(target.as_str())? + *offset
         }
         Tie::LinearComb { terms, offset } => {
             let mut v = *offset;
             for (name, coeff) in terms {
                 let idx = idx_of(name)?;
                 grad[idx] += coeff;
-                v = coeff.mul_add(params.value(name.as_str())?, v);
+                v += coeff * params.value(name.as_str())?;
             }
             v
         }
@@ -1338,7 +1339,7 @@ impl ScalarTieKernel for ScaledLinearEqKernel {
     fn eval_f64(&self, args: &[f64]) -> f64 {
         let mut acc = self.shift;
         for (&a, &c) in args.iter().zip(self.coeffs.iter()) {
-            acc = c.mul_add(a, acc);
+            acc += c * a;
         }
         acc * self.inv_scale
     }

@@ -340,7 +340,8 @@ impl<'a> OdrBuilder<'a> {
             let vx = self.sigma_x[i] * self.sigma_x[i];
             let vy = self.sigma_y[i] * self.sigma_y[i];
             let c = self.cov_xy.map_or(0.0, |v| v[i]);
-            let det = vx.mul_add(vy, -(c * c));
+            #[allow(clippy::suspicious_operation_groupings)]
+            let det = vx * vy - c * c;
             w_xx.push(vy / det);
             w_yy.push(vx / det);
             s_xy.push(c / det);
@@ -369,10 +370,7 @@ impl<'a> OdrBuilder<'a> {
             for i in 0..m {
                 let e = self.y[i] - vals[i];
                 let d = del[i];
-                let qi = w_yy[i].mul_add(
-                    e * e,
-                    (2.0 * s_xy[i]).mul_add(d * e, w_xx[i] * d * d),
-                );
+                let qi = w_yy[i] * e * e + (2.0 * s_xy[i]) * d * e + w_xx[i] * d * d;
                 let qi_pos = qi.max(0.0);
                 raw_chisq += qi_pos;
                 loss_sum += if self.loss.is_linear() {
@@ -424,8 +422,7 @@ impl<'a> OdrBuilder<'a> {
                 let e = self.y[i] - vals_copy[i];
                 let d = delta[i];
                 let gi = df_dx[i];
-                let qi = w_yy[i]
-                    .mul_add(e * e, (2.0 * s_xy[i]).mul_add(d * e, w_xx[i] * d * d))
+                let qi = (w_yy[i] * e * e + (2.0 * s_xy[i]) * d * e + w_xx[i] * d * d)
                     .max(0.0);
                 let wr = if self.loss.is_linear() {
                     1.0
@@ -434,9 +431,9 @@ impl<'a> OdrBuilder<'a> {
                 };
                 w_rho[i] = wr;
 
-                let a_i = w_yy[i].mul_add(gi, -s_xy[i]);
-                let m0 = wr * w_yy[i].mul_add(gi * gi, (-2.0 * s_xy[i]).mul_add(gi, w_xx[i]));
-                let rd = wr * a_i.mul_add(e, -(w_xx[i].mul_add(1.0, -(s_xy[i] * gi)) * d));
+                let a_i = w_yy[i] * gi + -s_xy[i];
+                let m0 = wr * (w_yy[i] * gi * gi + (-2.0 * s_xy[i]) * gi + w_xx[i]);
+                let rd = wr * (a_i * e + -((w_xx[i] * 1.0 + -(s_xy[i] * gi)) * d));
                 g_delta_raw[i] = rd;
 
                 if cost > 1e-300 && m0 > 1e-300 {
@@ -446,15 +443,15 @@ impl<'a> OdrBuilder<'a> {
                 }
 
                 let w_eff0 = if m0 > 1e-300 {
-                    wr.mul_add(w_yy[i], -((wr * wr * a_i * a_i) / m0)).max(0.0)
+                    (wr * w_yy[i] + -((wr * wr * a_i * a_i) / m0)).max(0.0)
                 } else {
                     0.0
                 };
-                let rhs_phi_i = wr * w_yy[i].mul_add(e, s_xy[i] * d);
+                let rhs_phi_i = wr * (w_yy[i] * e + s_xy[i] * d);
                 for c in 0..p {
                     let jci = jac_copy[c * m + i];
-                    g_phi_raw[c] = jci.mul_add(rhs_phi_i, g_phi_raw[c]);
-                    h_phi_diag[c] = w_eff0.mul_add(jci * jci, h_phi_diag[c]);
+                    g_phi_raw[c] += jci * rhs_phi_i;
+                    h_phi_diag[c] += w_eff0 * jci * jci;
                 }
             }
 
@@ -524,36 +521,36 @@ impl<'a> OdrBuilder<'a> {
                     let d = delta[i];
                     let gi = df_dx[i];
                     let wr = w_rho[i];
-                    let a_i = w_yy[i].mul_add(gi, -s_xy[i]);
+                    let a_i = w_yy[i] * gi + -s_xy[i];
                     let m_undamped =
-                        wr * w_yy[i].mul_add(gi * gi, (-2.0 * s_xy[i]).mul_add(gi, w_xx[i]));
-                    let mi = (lambda * wr).mul_add(w_xx[i], m_undamped);
+                        wr * (w_yy[i] * gi * gi + (-2.0 * s_xy[i]) * gi + w_xx[i]);
+                    let mi = (lambda * wr) * w_xx[i] + m_undamped;
                     let rd = g_delta_raw[i];
                     let w_eff = if mi > 1e-300 {
-                        wr.mul_add(w_yy[i], -((wr * wr * a_i * a_i) / mi)).max(0.0)
+                        (wr * w_yy[i] + -((wr * wr * a_i * a_i) / mi)).max(0.0)
                     } else {
                         0.0
                     };
-                    let rhs_raw = wr * w_yy[i].mul_add(e, s_xy[i] * d);
+                    let rhs_raw = wr * (w_yy[i] * e + s_xy[i] * d);
                     let rhs_i = if mi > 1e-300 {
-                        ((wr * a_i) / mi).mul_add(-rd, rhs_raw)
+                        ((wr * a_i) / mi) * -rd + rhs_raw
                     } else {
                         rhs_raw
                     };
 
                     for c in 0..p {
                         let jci = jac_copy[c * m + i];
-                        g_s[c] = jci.mul_add(rhs_i, g_s[c]);
+                        g_s[c] += jci * rhs_i;
                         let jci_w = jci * w_eff;
                         for k in c..p {
-                            let v = jci_w.mul_add(jac_copy[k * m + i], s_mat[(c, k)]);
+                            let v = jci_w * jac_copy[k * m + i] + s_mat[(c, k)];
                             s_mat[(c, k)] = v;
                             s_mat[(k, c)] = v;
                         }
                     }
                 }
                 for j in 0..p {
-                    s_mat[(j, j)] = (lambda * diag_phi[j]).mul_add(diag_phi[j], s_mat[(j, j)]);
+                    s_mat[(j, j)] += (lambda * diag_phi[j]) * diag_phi[j];
                 }
 
                 // Column-equilibrate S before SVD so mixed parameter scales are never truncated
@@ -581,17 +578,17 @@ impl<'a> OdrBuilder<'a> {
                 for i in 0..m {
                     let gi = df_dx[i];
                     let wr = w_rho[i];
-                    let a_i = w_yy[i].mul_add(gi, -s_xy[i]);
+                    let a_i = w_yy[i] * gi + -s_xy[i];
                     let m_undamped =
-                        wr * w_yy[i].mul_add(gi * gi, (-2.0 * s_xy[i]).mul_add(gi, w_xx[i]));
-                    let mi = (lambda * wr).mul_add(w_xx[i], m_undamped);
+                        wr * (w_yy[i] * gi * gi + (-2.0 * s_xy[i]) * gi + w_xx[i]);
+                    let mi = (lambda * wr) * w_xx[i] + m_undamped;
                     let rd = g_delta_raw[i];
                     let mut j_dphi = 0.0_f64;
                     for c in 0..p {
-                        j_dphi = jac_copy[c * m + i].mul_add(dphi[c], j_dphi);
+                        j_dphi += jac_copy[c * m + i] * dphi[c];
                     }
                     d_delta[i] = if mi > 1e-300 {
-                        (wr * a_i).mul_add(-j_dphi, rd) / mi
+                        ((wr * a_i) * -j_dphi + rd) / mi
                     } else {
                         0.0
                     };
@@ -634,13 +631,11 @@ impl<'a> OdrBuilder<'a> {
                 let mut pred_red = 0.0_f64;
                 for j in 0..p {
                     let d2 = diag_phi[j] * diag_phi[j];
-                    pred_red =
-                        dphi[j].mul_add(lambda.mul_add(d2 * dphi[j], g_phi_raw[j]), pred_red);
+                    pred_red += dphi[j] * (lambda * d2 * dphi[j] + g_phi_raw[j]);
                 }
                 for i in 0..m {
                     let d2 = w_rho[i] * w_xx[i];
-                    pred_red = d_delta[i]
-                        .mul_add(lambda.mul_add(d2 * d_delta[i], g_delta_raw[i]), pred_red);
+                    pred_red += d_delta[i] * (lambda * d2 * d_delta[i] + g_delta_raw[i]);
                 }
                 pred_red *= 0.5;
 
@@ -648,7 +643,7 @@ impl<'a> OdrBuilder<'a> {
                     let rho = actual_red / pred_red;
                     phi.copy_from_slice(&phi_try);
                     delta.copy_from_slice(&delta_try);
-                    let factor = (1.0 - 2.0f64.mul_add(rho, -1.0).powi(3)).max(1.0 / 3.0);
+                    let factor = (1.0 - (2.0f64 * rho + -1.0).powi(3)).max(1.0 / 3.0);
                     lambda = (lambda * factor).max(1e-15);
                     nu = 2.0;
                     accepted = true;
@@ -699,8 +694,7 @@ impl<'a> OdrBuilder<'a> {
             .map(|i| {
                 let e = self.y[i] - vals_final[i];
                 let d = delta[i];
-                let qi = w_yy[i]
-                    .mul_add(e * e, (2.0 * s_xy[i]).mul_add(d * e, w_xx[i] * d * d))
+                let qi = (w_yy[i] * e * e + (2.0 * s_xy[i]) * d * e + w_xx[i] * d * d)
                     .max(0.0);
                 orth_dists.push(qi.sqrt());
                 let wr = if self.loss.is_linear() {
@@ -712,7 +706,7 @@ impl<'a> OdrBuilder<'a> {
                 let sx = self.sigma_x[i];
                 let sy = self.sigma_y[i];
                 let cxy = self.cov_xy.map_or(0.0, |c| c[i]);
-                let var = (g * sx).mul_add(g * sx, (-2.0 * g).mul_add(cxy, sy * sy));
+                let var = (g * sx) * g * sx + (-2.0 * g) * cxy + sy * sy;
                 (wr / var.max(1e-30)).sqrt()
             })
             .collect();
@@ -768,8 +762,8 @@ impl<'a> OdrBuilder<'a> {
             p as f64
         };
         let safe_stat = (odr_chisq / mf).max(1e-300);
-        report.aic = mf.mul_add(safe_stat.ln(), 2.0 * edf);
-        report.bic = mf.mul_add(safe_stat.ln(), edf * mf.ln());
+        report.aic = mf * safe_stat.ln() + 2.0 * edf;
+        report.bic = mf * safe_stat.ln() + edf * mf.ln();
         report.aicc = if mf > edf + 1.0 + 1e-9 {
             Some(report.aic + (2.0 * edf * (edf + 1.0)) / (mf - edf - 1.0))
         } else {
@@ -784,8 +778,8 @@ impl<'a> OdrBuilder<'a> {
             for (&yi, &fi) in self.y.iter().zip(vals_obs.iter()) {
                 let r = yi - fi;
                 let dy = yi - y_mean;
-                rss_obs = r.mul_add(r, rss_obs);
-                ss_tot = dy.mul_add(dy, ss_tot);
+                rss_obs += r * r;
+                ss_tot += dy * dy;
             }
             report.rss = rss_obs;
             report.r_squared = if ss_tot > 0.0 {
@@ -868,7 +862,7 @@ impl<'a> OdrBuilder<'a> {
                     let sx = self.sigma_x[i];
                     let sy = self.sigma_y[i];
                     let cxy = self.cov_xy.map_or(0.0, |c| c[i]);
-                    let var = (g * sx).mul_add(g * sx, (-2.0 * g).mul_add(cxy, sy * sy));
+                    let var = (g * sx) * g * sx + (-2.0 * g) * cxy + sy * sy;
                     var.max(1e-30).sqrt()
                 })
                 .collect();

@@ -541,7 +541,7 @@ where
             pairs.push((idx, pred));
             if is_active_pt[idx] {
                 let diff = y[idx] - pred;
-                se_sum = diff.mul_add(diff, se_sum);
+                se_sum += diff * diff;
                 act_cnt += 1;
             }
         }
@@ -563,7 +563,7 @@ where
                         for (yv, (&pv, &s)) in y_val.iter().zip(preds.iter().zip(sw_v.iter())) {
                             if s > 0.0 {
                                 let wr = s * (*yv - pv);
-                                acc = wr.mul_add(wr, acc);
+                                acc += wr * wr;
                             }
                         }
                         Some(acc)
@@ -673,7 +673,7 @@ where
     for i in 0..n {
         if is_active_pt[i] && predictions[i].is_finite() {
             let d = y[i] - predictions[i];
-            total_se = d.mul_add(d, total_se);
+            total_se += d * d;
             total_cnt += 1;
         }
     }

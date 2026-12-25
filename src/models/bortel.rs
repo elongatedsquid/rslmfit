@@ -64,11 +64,11 @@ fn bortel_mode_u(sig: f64, tau: f64) -> f64 {
             let zp = u + r; // sqrt(2) * z
             let inv_zp2 = 1.0 / (zp * zp); // 1 / (2 z^2)
             // S(z) = sqrt(pi) * z * erfcx(z) - 1 = sum_{k=1}^6 (-1)^k (2k-1)!! * inv_zp2^k
-            let h0 = inv_zp2.mul_add(10_395.0, -945.0);
-            let h1 = inv_zp2.mul_add(h0, 105.0);
-            let h2 = inv_zp2.mul_add(h1, -15.0);
-            let h3 = inv_zp2.mul_add(h2, 3.0);
-            let s = inv_zp2 * inv_zp2.mul_add(h3, -1.0);
+            let h0 = inv_zp2 * 10_395.0 + -945.0;
+            let h1 = inv_zp2 * h0 + 105.0;
+            let h2 = inv_zp2 * h1 + -15.0;
+            let h3 = inv_zp2 * h2 + 3.0;
+            let s = inv_zp2 * (inv_zp2 * h3 + -1.0);
             u = r * s;
         }
         return u;
@@ -82,7 +82,7 @@ fn bortel_mode_u(sig: f64, tau: f64) -> f64 {
         if z >= 0.0 {
             crate::special::erfcx(z).max(1e-300).ln()
         } else {
-            z.mul_add(z, crate::special::erfc(z).max(1e-300).ln())
+            z * z + crate::special::erfc(z).max(1e-300).ln()
         }
     };
     let mut lo = -r - 35.0;
@@ -103,7 +103,7 @@ fn bortel_mode_u(sig: f64, tau: f64) -> f64 {
 
 fn eval_bortel_mode(p: &[f64]) -> f64 {
     let (mu, sig, tau) = (p[1], p[2], p[3]);
-    sig.mul_add(bortel_mode_u(sig, tau), mu)
+    sig * bortel_mode_u(sig, tau) + mu
 }
 
 /// Unit-area, unit-sigma, zero-centered Bortel density at dimensionless $u = (x - \mu)/\sigma$
@@ -129,7 +129,7 @@ fn bortel_fwhm_over_sigma(q: f64) -> f64 {
 
     let mut l_out = u_m - scale;
     while bortel_unit_density(l_out, q) > half && (u_m - l_out) < 1e6 * scale {
-        l_out = 2.0_f64.mul_add(-(u_m - l_out), l_out);
+        l_out = 2.0_f64 * -(u_m - l_out) + l_out;
     }
     let mut lo = l_out;
     let mut hi = u_m;
@@ -145,7 +145,7 @@ fn bortel_fwhm_over_sigma(q: f64) -> f64 {
 
     let mut r_out = u_m + scale;
     while bortel_unit_density(r_out, q) > half && (r_out - u_m) < 1e6 * scale {
-        r_out = 2.0_f64.mul_add(r_out - u_m, r_out);
+        r_out = 2.0_f64 * (r_out - u_m) + r_out;
     }
     let mut lo_r = u_m;
     let mut hi_r = r_out;

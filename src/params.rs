@@ -766,8 +766,8 @@ impl BoundTransform {
                 let s = sigmoid(phi);
                 let ds = s * (1.0 - s);
                 let d1 = span * ds;
-                let d2 = span * ds * 2.0f64.mul_add(-s, 1.0);
-                (span.mul_add(s, min), d1, d2)
+                let d2 = span * ds * (2.0f64 * -s + 1.0);
+                (span * s + min, d1, d2)
             }
         }
     }
@@ -1148,7 +1148,7 @@ impl ParamMapping {
                 ParamRole::Tied(CompiledTie::Linear { terms, offset }) => {
                     let mut acc = *offset;
                     for &(ti, c) in terms {
-                        acc = c.mul_add(theta_out[ti], acc);
+                        acc += c * theta_out[ti];
                     }
                     theta_out[idx] = acc;
                 }
@@ -1192,14 +1192,14 @@ impl ParamMapping {
                 ParamRole::Tied(CompiledTie::Linear { terms, offset }) => {
                     let mut acc = *offset;
                     for &(ti, c) in terms {
-                        acc = c.mul_add(theta_out[ti], acc);
+                        acc += c * theta_out[ti];
                     }
                     theta_out[idx] = acc;
                     for f in 0..n_free {
                         let col_off = f * n_total;
                         let mut d = 0.0;
                         for &(ti, c) in terms {
-                            d = c.mul_add(m_col_major[col_off + ti], d);
+                            d += c * m_col_major[col_off + ti];
                         }
                         m_col_major[col_off + idx] = d;
                     }
@@ -1362,7 +1362,7 @@ impl ParamMapping {
                         let span_ln = (max - min).ln();
                         (
                             span_ln - softplus(-p_val) - softplus(p_val),
-                            2.0f64.mul_add(-sigmoid(p_val), 1.0),
+                            2.0f64 * -sigmoid(p_val) + 1.0,
                         )
                     }
                 };

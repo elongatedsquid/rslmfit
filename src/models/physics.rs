@@ -199,7 +199,7 @@ impl Component<f64> for BiExponential {
     fn eval_into(&self, x: &[f64], p: &[f64], out: &mut [f64]) {
         let (a1, k1, a2, k2) = (p[0], p[1], p[2], p[3]);
         for (&xi, oi) in x.iter().zip(out.iter_mut()) {
-            *oi = a1.mul_add((-k1 * xi).exp(), a2 * (-k2 * xi).exp());
+            *oi = a1 * (-k1 * xi).exp() + a2 * (-k2 * xi).exp();
         }
     }
 
@@ -493,7 +493,7 @@ impl Component<f64> for LogPolynomial {
             let u = (xi / self.pivot).ln();
             let mut acc = 0.0_f64;
             for &ck in p.iter().rev() {
-                acc = acc.mul_add(u, ck);
+                acc = acc * u + ck;
             }
             *oi = acc.exp();
         }
@@ -519,7 +519,7 @@ impl Component<f64> for LogPolynomial {
             let u = (x[i] / self.pivot).ln();
             let mut acc = 0.0_f64;
             for &ck in p.iter().rev() {
-                acc = acc.mul_add(u, ck);
+                acc = acc * u + ck;
             }
             let f = acc.exp();
             out[i] = f;
@@ -626,7 +626,7 @@ impl Component<f64> for ResolutionCurve {
     fn eval_into(&self, x: &[f64], p: &[f64], out: &mut [f64]) {
         let (a, b, c) = (p[0], p[1], p[2]);
         for (&xi, oi) in x.iter().zip(out.iter_mut()) {
-            *oi = c.mul_add(xi, b).mul_add(xi, a).max(RADICAND_FLOOR).sqrt();
+            *oi = ((c * xi + b) * xi + a).max(RADICAND_FLOOR).sqrt();
         }
     }
 
@@ -643,7 +643,7 @@ impl Component<f64> for ResolutionCurve {
         let (col_b, col_c) = rest.split_at_mut(m);
         for i in 0..m {
             let xi = x[i];
-            let rad = c.mul_add(xi, b).mul_add(xi, a);
+            let rad = (c * xi + b) * xi + a;
             if rad <= RADICAND_FLOOR {
                 out[i] = RADICAND_FLOOR.sqrt();
                 col_a[i] = 0.0;

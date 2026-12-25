@@ -251,7 +251,7 @@ impl<X: Copy + Send + Sync + 'static> WhitenedPosterior<'_, X> {
                 continue;
             }
             for r in c..p {
-                phi_out[r] = self.metric_l[(r, c)].mul_add(uc, phi_out[r]);
+                phi_out[r] += self.metric_l[(r, c)] * uc;
             }
         }
     }
@@ -337,14 +337,14 @@ impl<X: Copy + Send + Sync + 'static> WhitenedPosterior<'_, X> {
 
         for j in 0..p {
             work.grad_phi[j] =
-                ll_grad_mult.mul_add(work.grad_data[j], -work.grad_prior[j] + work.grad_jac[j]);
+                ll_grad_mult * work.grad_data[j] + -work.grad_prior[j] + work.grad_jac[j];
         }
 
         // grad_u = L^T * grad_phi (since L is lower triangular, row c of L^T sums r = c..p)
         for c in 0..p {
             let mut acc = 0.0_f64;
             for r in c..p {
-                acc = self.metric_l[(r, c)].mul_add(work.grad_phi[r], acc);
+                acc += self.metric_l[(r, c)] * work.grad_phi[r];
             }
             if !acc.is_finite() {
                 grad_u_out.fill(0.0);
@@ -361,7 +361,7 @@ impl<X: Copy + Send + Sync + 'static> WhitenedPosterior<'_, X> {
 fn kinetic_energy(r: &[f64]) -> f64 {
     let mut s = 0.0_f64;
     for &ri in r {
-        s = ri.mul_add(ri, s);
+        s += ri * ri;
     }
     0.5 * s
 }
@@ -372,8 +372,8 @@ fn is_uturn(u_minus: &[f64], r_minus: &[f64], u_plus: &[f64], r_plus: &[f64]) ->
     let mut dot_plus = 0.0_f64;
     for i in 0..u_minus.len() {
         let du = u_plus[i] - u_minus[i];
-        dot_minus = du.mul_add(r_minus[i], dot_minus);
-        dot_plus = du.mul_add(r_plus[i], dot_plus);
+        dot_minus += du * r_minus[i];
+        dot_plus += du * r_plus[i];
     }
     dot_minus <= 0.0 || dot_plus <= 0.0
 }
@@ -412,15 +412,15 @@ fn leapfrog_step<X: Copy + Send + Sync + 'static>(
     let mut r_half = vec![0.0_f64; p];
     let mut u_new = vec![0.0_f64; p];
     for j in 0..p {
-        r_half[j] = half_dt.mul_add(state.grad[j], state.r[j]);
-        u_new[j] = dt.mul_add(r_half[j], state.u[j]);
+        r_half[j] = half_dt * state.grad[j] + state.r[j];
+        u_new[j] = dt * r_half[j] + state.u[j];
     }
     let mut grad_new = vec![0.0_f64; p];
     let lp_new = post.log_prob_and_grad(&u_new, scratch, work, &mut grad_new);
     let mut r_new = r_half;
     if lp_new.is_finite() {
         for j in 0..p {
-            r_new[j] = half_dt.mul_add(grad_new[j], r_new[j]);
+            r_new[j] += half_dt * grad_new[j];
         }
     }
     PhaseState {
@@ -942,10 +942,10 @@ impl NutsSampler {
                 if step < cfg.n_warmup {
                     let m_f = (step + 1) as f64;
                     let w = 1.0 / (m_f + t0_da);
-                    h_bar = (1.0 - w).mul_add(h_bar, w * (cfg.target_accept - mean_alpha));
-                    log_eps = (m_f.sqrt() / gamma_da).mul_add(-h_bar, mu_da);
+                    h_bar = (1.0 - w) * h_bar + w * (cfg.target_accept - mean_alpha);
+                    log_eps = (m_f.sqrt() / gamma_da) * -h_bar + mu_da;
                     let m_pow = m_f.powf(-kappa_da);
-                    log_eps_bar = m_pow.mul_add(log_eps, (1.0 - m_pow) * log_eps_bar);
+                    log_eps_bar = m_pow * log_eps + (1.0 - m_pow) * log_eps_bar;
                 } else {
                     accept_sum += mean_alpha;
                     accept_count += 1;

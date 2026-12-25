@@ -158,7 +158,7 @@ fn van_der_corput(mut n: u64, base: u64) -> f64 {
     let mut result = 0.0_f64;
     let inv_b = inv_base;
     while n > 0 {
-        result = ((n % base) as f64).mul_add(inv_base, result);
+        result += ((n % base) as f64) * inv_base;
         n /= base;
         inv_base *= inv_b;
     }
@@ -223,11 +223,11 @@ fn map_unit_to_latent<X: Copy + Send + Sync + 'static>(
                 ..
             } => {
                 // Uniform in [-4.5, 4.5] covers ~98% of the physical box
-                9.0f64.mul_add(u, -4.5)
+                9.0f64 * u + -4.5
             }
             _ => {
                 let span = unconstrained_radius * phi0[free_idx].abs().max(1.0);
-                (2.0 * span).mul_add(u, phi0[free_idx] - span)
+                (2.0 * span) * u + phi0[free_idx] - span
             }
         };
         out.push(val);
@@ -402,7 +402,7 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for BasinHopping<S
         let mut cand_phi = vec![0.0_f64; p];
         for _ in 0..self.n_iter {
             for j in 0..p {
-                let delta = self.step_size * 2.0f64.mul_add(rng.next_f64(), -1.0);
+                let delta = self.step_size * (2.0f64 * rng.next_f64() + -1.0);
                 let raw = cur_phi[j] + delta;
                 let param_idx = compiled.mapping.free_to_param[j];
                 cand_phi[j] = match compiled.mapping.roles[param_idx] {

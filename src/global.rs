@@ -724,7 +724,7 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
 
                 let mut s_mat = u_sum.clone();
                 for j in 0..p_g {
-                    s_mat[(j, j)] = (lambda * diag_g[j]).mul_add(diag_g[j], s_mat[(j, j)]);
+                    s_mat[(j, j)] += (lambda * diag_g[j]) * diag_g[j];
                 }
                 let mut g_schur = g_g_sum.clone();
                 let mut v_inv_w: Vec<DMatrix<f64>> = Vec::with_capacity(k_count);
@@ -740,7 +740,7 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                     }
                     let mut v_d = v_blocks[k].clone();
                     for j in 0..p_lk {
-                        v_d[(j, j)] = (lambda * diag_l[k][j]).mul_add(diag_l[k][j], v_d[(j, j)]);
+                        v_d[(j, j)] += (lambda * diag_l[k][j]) * diag_l[k][j];
                     }
                     let Some(chol) = v_d.cholesky() else {
                         schur_ok = false;
@@ -860,13 +860,12 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                 let mut pred_red = 0.0_f64;
                 for j in 0..p_g {
                     let d2 = (diag_g[j] * diag_g[j]).max(1e-60);
-                    pred_red = d_g[j].mul_add(lambda.mul_add(d2 * d_g[j], g_g_sum[j]), pred_red);
+                    pred_red += d_g[j] * (lambda * d2 * d_g[j] + g_g_sum[j]);
                 }
                 for k in 0..k_count {
                     for j in 0..d_l[k].len() {
                         let d2 = (diag_l[k][j] * diag_l[k][j]).max(1e-60);
-                        pred_red = d_l[k][j]
-                            .mul_add(lambda.mul_add(d2 * d_l[k][j], g_l_blocks[k][j]), pred_red);
+                        pred_red += d_l[k][j] * (lambda * d2 * d_l[k][j] + g_l_blocks[k][j]);
                     }
                 }
                 pred_red *= 0.5;
@@ -875,7 +874,7 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                     let rho = actual_red / pred_red;
                     phi_g = phi_g_try;
                     phi_l = phi_l_try;
-                    let factor = (1.0 - 2.0f64.mul_add(rho, -1.0).powi(3)).max(1.0 / 3.0);
+                    let factor = (1.0 - (2.0f64 * rho + -1.0).powi(3)).max(1.0 / 3.0);
                     lambda = (lambda * factor).max(1e-15);
                     nu = 2.0;
                     accepted = true;
@@ -1010,7 +1009,7 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                     );
                     if let Some(z) = l.solve_lower_triangular(&diff) {
                         for &zi in z.iter() {
-                            chisq = zi.mul_add(zi, chisq);
+                            chisq += zi * zi;
                             if !self.loss.is_linear() {
                                 robust_abs_resids.push(zi.abs());
                             }
@@ -1023,14 +1022,14 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                             continue;
                         }
                         let r = swi * (cd.y[i] - scratches[k].reg_vals[i]);
-                        chisq = r.mul_add(r, chisq);
+                        chisq += r * r;
                         if !self.loss.is_linear() {
                             robust_abs_resids.push(r.abs());
                         }
                     }
                 }
             } else {
-                chisq = 2.0_f64.mul_add(ds_cost, chisq);
+                chisq += 2.0_f64 * ds_cost;
             }
 
             let p_lk = cd.local_col_map.len();
@@ -1097,7 +1096,7 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
             let mut edf_acc = 0.0_f64;
             for r in 0..p_g {
                 for c in 0..p_g {
-                    edf_acc = cov_phi_g[(r, c)].mul_add(u_data_sum[(r, c)], edf_acc);
+                    edf_acc += cov_phi_g[(r, c)] * u_data_sum[(r, c)];
                 }
             }
             for k in 0..k_count {
@@ -1110,12 +1109,12 @@ impl<'a, X: Copy + Send + Sync + 'static> GlobalFit<'a, X> {
                 let cov_ll_u = &v_inv_blocks[k] + (&vi_wt * &cov_phi_g * vi_wt.transpose());
                 for r in 0..p_g {
                     for c in 0..p_lk {
-                        edf_acc = (2.0 * cov_gl_u[(r, c)]).mul_add(w_data_blocks[k][(r, c)], edf_acc);
+                        edf_acc += (2.0 * cov_gl_u[(r, c)]) * w_data_blocks[k][(r, c)];
                     }
                 }
                 for r in 0..p_lk {
                     for c in 0..p_lk {
-                        edf_acc = cov_ll_u[(r, c)].mul_add(v_data_blocks[k][(r, c)], edf_acc);
+                        edf_acc += cov_ll_u[(r, c)] * v_data_blocks[k][(r, c)];
                     }
                 }
             }

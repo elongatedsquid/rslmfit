@@ -173,7 +173,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NelderMead {
 
             // Reflection
             for j in 0..p {
-                trial[j] = alpha.mul_add(centroid[j] - simplex[p].0[j], centroid[j]);
+                trial[j] = alpha * (centroid[j] - simplex[p].0[j]) + centroid[j];
             }
             let f_refl = eval_cost_fn(&trial, scratch, &mut nfev);
 
@@ -186,7 +186,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NelderMead {
             // Expansion
             if f_refl < f_best {
                 for j in 0..p {
-                    trial2[j] = gamma.mul_add(trial[j] - centroid[j], centroid[j]);
+                    trial2[j] = gamma * (trial[j] - centroid[j]) + centroid[j];
                 }
                 let f_exp = eval_cost_fn(&trial2, scratch, &mut nfev);
                 if f_exp < f_refl {
@@ -202,7 +202,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NelderMead {
             // Contraction (outside or inside)
             let do_shrink = if f_refl < f_worst {
                 for j in 0..p {
-                    trial2[j] = rho.mul_add(trial[j] - centroid[j], centroid[j]);
+                    trial2[j] = rho * (trial[j] - centroid[j]) + centroid[j];
                 }
                 let f_con = eval_cost_fn(&trial2, scratch, &mut nfev);
                 if f_con <= f_refl {
@@ -214,7 +214,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NelderMead {
                 }
             } else {
                 for j in 0..p {
-                    trial2[j] = rho.mul_add(simplex[p].0[j] - centroid[j], centroid[j]);
+                    trial2[j] = rho * (simplex[p].0[j] - centroid[j]) + centroid[j];
                 }
                 let f_con = eval_cost_fn(&trial2, scratch, &mut nfev);
                 if f_con < f_worst {
@@ -231,7 +231,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for NelderMead {
                 let best_v = simplex[0].0.clone();
                 for (v, fv) in &mut simplex[1..] {
                     for j in 0..p {
-                        v[j] = sigma.mul_add(v[j] - best_v[j], best_v[j]);
+                        v[j] = sigma * (v[j] - best_v[j]) + best_v[j];
                     }
                     *fv = eval_cost_fn(v, scratch, &mut nfev);
                 }

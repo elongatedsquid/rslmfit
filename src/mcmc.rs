@@ -269,7 +269,7 @@ impl McmcChain {
             } => {
                 let idx = idx_of(target)?;
                 for s in &self.samples {
-                    push_checked(&mut vals, scale.mul_add(get_col(s, idx)?, *offset))?;
+                    push_checked(&mut vals, scale * get_col(s, idx)? + *offset)?;
                 }
             }
             Tie::LinearComb { terms, offset } => {
@@ -280,7 +280,7 @@ impl McmcChain {
                 for s in &self.samples {
                     let mut v = *offset;
                     for &(idx, c) in &pairs {
-                        v = c.mul_add(get_col(s, idx)?, v);
+                        v += c * get_col(s, idx)?;
                     }
                     push_checked(&mut vals, v)?;
                 }
@@ -377,7 +377,7 @@ impl McmcChain {
             for b in a..n_params {
                 let mut acc = 0.0_f64;
                 for s in &self.samples {
-                    acc = (s[a] - means[a]).mul_add(s[b] - means[b], acc);
+                    acc += (s[a] - means[a]) * (s[b] - means[b]);
                 }
                 let c = acc / denom;
                 cov[(a, b)] = c;
@@ -732,19 +732,19 @@ impl EnsembleSampler {
                     );
                     let partner = partner_start + rng.next_usize(half);
                     let u = rng.next_f64();
-                    let z_sqrt = (a - 1.0).mul_add(u, 1.0);
+                    let z_sqrt = (a - 1.0) * u + 1.0;
                     let z = (z_sqrt * z_sqrt) / a;
 
                     let mut prop = vec![0.0_f64; p];
                     for j in 0..p {
                         let pj = walkers[partner][j];
-                        prop[j] = z.mul_add(walkers[wi][j] - pj, pj);
+                        prop[j] = z * (walkers[wi][j] - pj) + pj;
                     }
 
                     let mut scratch = EvalScratch::new(&compiled, m);
                     let lp_prop = eval_log_prob(&prop, &mut scratch);
                     let lp_curr = log_probs[wi];
-                    let log_acc = (pf - 1.0).mul_add(z.ln(), lp_prop - lp_curr);
+                    let log_acc = (pf - 1.0) * z.ln() + lp_prop - lp_curr;
                     let accept = lp_prop.is_finite()
                         && (log_acc >= 0.0 || rng.next_f64().ln() < log_acc);
                     if accept {
@@ -963,7 +963,7 @@ pub(crate) fn split_rhat_and_ess(chains: &[Vec<f64>]) -> (f64, f64) {
             (1.0, (m * half_len) as f64)
         };
     }
-    let var_plus = ((n - 1.0) / n).mul_add(w, b / n);
+    let var_plus = ((n - 1.0) / n) * w + b / n;
     let r_hat = (var_plus / w).max(1.0).sqrt();
 
     // Exact Geyer initial positive sequence over (0, 1), (2, 3), ... lag pairs
@@ -986,7 +986,7 @@ pub(crate) fn split_rhat_and_ess(chains: &[Vec<f64>]) -> (f64, f64) {
         prev_pair = clipped;
         lag += 2;
     }
-    let tau = 2.0f64.mul_add(pair_sum, -1.0).max(1.0);
+    let tau = (2.0f64 * pair_sum + -1.0).max(1.0);
     let ess = ((m * half_len) as f64 / tau).clamp(1.0, (m * half_len) as f64);
     (r_hat, ess)
 }
@@ -1007,7 +1007,7 @@ fn pooled_autocorr(
     for (s, &mu) in split.iter().zip(means.iter()) {
         let mut acc = 0.0_f64;
         for i in 0..(n - lag) {
-            acc = (s[i] - mu).mul_add(s[i + lag] - mu, acc);
+            acc += (s[i] - mu) * (s[i + lag] - mu);
         }
         cov_sum += acc / (n as f64);
     }

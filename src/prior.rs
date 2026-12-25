@@ -730,7 +730,7 @@ pub(crate) fn eval_priors_cost(
                     .index_of(param)
                     .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
                 let z = (theta[idx] - mean) / sigma;
-                total = 0.5f64.mul_add(z * z, total);
+                total += 0.5f64 * z * z;
             }
             Prior::HalfNormal { param, sigma } => {
                 let idx = mapping
@@ -741,7 +741,7 @@ pub(crate) fn eval_priors_cost(
                     return Err(FitError::NonFiniteEvaluation);
                 }
                 let z = x / sigma;
-                total = 0.5f64.mul_add(z * z, total);
+                total += 0.5f64 * z * z;
             }
             Prior::LogNormal { param, mu, sigma } => {
                 let idx = mapping
@@ -753,7 +753,7 @@ pub(crate) fn eval_priors_cost(
                 }
                 let lx = x.ln();
                 let z = (lx - mu) / sigma;
-                total += (0.5 * z).mul_add(z, lx);
+                total += (0.5 * z) * z + lx;
             }
             Prior::StudentT {
                 param,
@@ -765,7 +765,7 @@ pub(crate) fn eval_priors_cost(
                     .index_of(param)
                     .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
                 let z = (theta[idx] - mean) / scale;
-                total = (0.5 * (nu + 1.0)).mul_add(((z * z) / nu).ln_1p(), total);
+                total += (0.5 * (nu + 1.0)) * ((z * z) / nu).ln_1p();
             }
             Prior::Laplace { param, loc, scale } => {
                 let idx = mapping
@@ -805,13 +805,13 @@ pub(crate) fn eval_priors_cost(
                     1 => {
                         for w in idxs.windows(2) {
                             let d = theta[w[1]] - theta[w[0]];
-                            sum_sq = d.mul_add(d, sum_sq);
+                            sum_sq += d * d;
                         }
                     }
                     2 => {
                         for w in idxs.windows(3) {
-                            let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
-                            sum_sq = d.mul_add(d, sum_sq);
+                            let d = (-2.0_f64) * theta[w[1]] + theta[w[2]] + theta[w[0]];
+                            sum_sq += d * d;
                         }
                     }
                     _ => {
@@ -820,7 +820,7 @@ pub(crate) fn eval_priors_cost(
                         ));
                     }
                 }
-                total = (0.5 * lambda).mul_add(sum_sq, total);
+                total += (0.5 * lambda) * sum_sq;
             }
             Prior::SmoothnessGrid2D {
                 params,
@@ -840,13 +840,13 @@ pub(crate) fn eval_priors_cost(
                         1 => {
                             for w in idxs.windows(2) {
                                 let d = theta[w[1]] - theta[w[0]];
-                                sum_sq = d.mul_add(d, sum_sq);
+                                sum_sq += d * d;
                             }
                         }
                         2 => {
                             for w in idxs.windows(3) {
-                                let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
-                                sum_sq = d.mul_add(d, sum_sq);
+                                let d = (-2.0_f64) * theta[w[1]] + theta[w[2]] + theta[w[0]];
+                                sum_sq += d * d;
                             }
                         }
                         _ => {
@@ -856,7 +856,7 @@ pub(crate) fn eval_priors_cost(
                         }
                     }
                 }
-                total = (0.5 * lambda).mul_add(sum_sq, total);
+                total += (0.5 * lambda) * sum_sq;
             }
             Prior::Custom(nl) => {
                 let mut vals = Vec::with_capacity(nl.inputs.len());
@@ -907,12 +907,12 @@ pub(crate) fn add_priors_cost_and_grad(
                     .index_of(param)
                     .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
                 let z = (theta[idx] - mean) / sigma;
-                total = 0.5f64.mul_add(z * z, total);
+                total += 0.5f64 * z * z;
                 let du_dtheta = z / sigma;
                 for (f, g) in grad_out.iter_mut().enumerate() {
                     let mj = m_jac[f * n_total + idx];
                     if mj != 0.0 {
-                        *g = du_dtheta.mul_add(mj, *g);
+                        *g += du_dtheta * mj;
                     }
                 }
             }
@@ -925,12 +925,12 @@ pub(crate) fn add_priors_cost_and_grad(
                     return Err(FitError::NonFiniteEvaluation);
                 }
                 let z = x / sigma;
-                total = 0.5f64.mul_add(z * z, total);
+                total += 0.5f64 * z * z;
                 let du_dtheta = z / sigma;
                 for (f, g) in grad_out.iter_mut().enumerate() {
                     let mj = m_jac[f * n_total + idx];
                     if mj != 0.0 {
-                        *g = du_dtheta.mul_add(mj, *g);
+                        *g += du_dtheta * mj;
                     }
                 }
             }
@@ -944,12 +944,12 @@ pub(crate) fn add_priors_cost_and_grad(
                 }
                 let lx = x.ln();
                 let z = (lx - mu) / sigma;
-                total += (0.5 * z).mul_add(z, lx);
+                total += (0.5 * z) * z + lx;
                 let du_dtheta = (1.0 + z / sigma) / x;
                 for (f, g) in grad_out.iter_mut().enumerate() {
                     let mj = m_jac[f * n_total + idx];
                     if mj != 0.0 {
-                        *g = du_dtheta.mul_add(mj, *g);
+                        *g += du_dtheta * mj;
                     }
                 }
             }
@@ -965,12 +965,12 @@ pub(crate) fn add_priors_cost_and_grad(
                 let d = theta[idx] - mean;
                 let z = d / scale;
                 let z2_nu = (z * z) / nu;
-                total = (0.5 * (nu + 1.0)).mul_add(z2_nu.ln_1p(), total);
+                total += (0.5 * (nu + 1.0)) * z2_nu.ln_1p();
                 let du_dtheta = ((nu + 1.0) * (z / scale)) / (nu * (1.0 + z2_nu));
                 for (f, g) in grad_out.iter_mut().enumerate() {
                     let mj = m_jac[f * n_total + idx];
                     if mj != 0.0 {
-                        *g = du_dtheta.mul_add(mj, *g);
+                        *g += du_dtheta * mj;
                     }
                 }
             }
@@ -986,7 +986,7 @@ pub(crate) fn add_priors_cost_and_grad(
                 for (f, g) in grad_out.iter_mut().enumerate() {
                     let mj = m_jac[f * n_total + idx];
                     if mj != 0.0 {
-                        *g = du_dtheta.mul_add(mj, *g);
+                        *g += du_dtheta * mj;
                     }
                 }
             }
@@ -1020,25 +1020,22 @@ pub(crate) fn add_priors_cost_and_grad(
                     1 => {
                         for w in idxs.windows(2) {
                             let d = theta[w[1]] - theta[w[0]];
-                            sum_sq = d.mul_add(d, sum_sq);
+                            sum_sq += d * d;
                             let ld = lambda * d;
                             for (f, g) in grad_out.iter_mut().enumerate() {
                                 let dm = m_jac[f * n_total + w[1]] - m_jac[f * n_total + w[0]];
-                                *g = ld.mul_add(dm, *g);
+                                *g += ld * dm;
                             }
                         }
                     }
                     2 => {
                         for w in idxs.windows(3) {
-                            let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
-                            sum_sq = d.mul_add(d, sum_sq);
+                            let d = (-2.0_f64) * theta[w[1]] + theta[w[2]] + theta[w[0]];
+                            sum_sq += d * d;
                             let ld = lambda * d;
                             for (f, g) in grad_out.iter_mut().enumerate() {
-                                let dm = (-2.0_f64).mul_add(
-                                    m_jac[f * n_total + w[1]],
-                                    m_jac[f * n_total + w[2]] + m_jac[f * n_total + w[0]],
-                                );
-                                *g = ld.mul_add(dm, *g);
+                                let dm = (-2.0_f64) * m_jac[f * n_total + w[1]] + m_jac[f * n_total + w[2]] + m_jac[f * n_total + w[0]];
+                                *g += ld * dm;
                             }
                         }
                     }
@@ -1048,7 +1045,7 @@ pub(crate) fn add_priors_cost_and_grad(
                         ));
                     }
                 }
-                total = (0.5 * lambda).mul_add(sum_sq, total);
+                total += (0.5 * lambda) * sum_sq;
             }
             Prior::SmoothnessGrid2D {
                 params,
@@ -1068,25 +1065,22 @@ pub(crate) fn add_priors_cost_and_grad(
                         1 => {
                             for w in idxs.windows(2) {
                                 let d = theta[w[1]] - theta[w[0]];
-                                sum_sq = d.mul_add(d, sum_sq);
+                                sum_sq += d * d;
                                 let ld = lambda * d;
                                 for (f, g) in grad_out.iter_mut().enumerate() {
                                     let dm = m_jac[f * n_total + w[1]] - m_jac[f * n_total + w[0]];
-                                    *g = ld.mul_add(dm, *g);
+                                    *g += ld * dm;
                                 }
                             }
                         }
                         2 => {
                             for w in idxs.windows(3) {
-                                let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
-                                sum_sq = d.mul_add(d, sum_sq);
+                                let d = (-2.0_f64) * theta[w[1]] + theta[w[2]] + theta[w[0]];
+                                sum_sq += d * d;
                                 let ld = lambda * d;
                                 for (f, g) in grad_out.iter_mut().enumerate() {
-                                    let dm = (-2.0_f64).mul_add(
-                                        m_jac[f * n_total + w[1]],
-                                        m_jac[f * n_total + w[2]] + m_jac[f * n_total + w[0]],
-                                    );
-                                    *g = ld.mul_add(dm, *g);
+                                    let dm = (-2.0_f64) * m_jac[f * n_total + w[1]] + m_jac[f * n_total + w[2]] + m_jac[f * n_total + w[0]];
+                                    *g += ld * dm;
                                 }
                             }
                         }
@@ -1097,7 +1091,7 @@ pub(crate) fn add_priors_cost_and_grad(
                         }
                     }
                 }
-                total = (0.5 * lambda).mul_add(sum_sq, total);
+                total += (0.5 * lambda) * sum_sq;
             }
             Prior::Custom(nl) => {
                 let idxs: Vec<usize> = nl
@@ -1187,21 +1181,21 @@ fn add_priors_normal_equations_inner(
                     .index_of(param)
                     .ok_or_else(|| FitError::UnknownParameter(param.clone()))?;
                 let r = (mean - theta[idx]) / sigma; // pseudo-residual (target - model)/sigma
-                total = 0.5f64.mul_add(r * r, total);
+                total += 0.5f64 * r * r;
                 for c in 0..p {
                     let mc = m_jac[c * n_total + idx];
                     if mc == 0.0 {
                         continue;
                     }
                     let jc = mc / sigma;
-                    rhs[c] = jc.mul_add(r, rhs[c]);
+                    rhs[c] += jc * r;
                     for k in c..p {
                         let mk = m_jac[k * n_total + idx];
                         if mk == 0.0 {
                             continue;
                         }
                         let jk = mk / sigma;
-                        let v = jc.mul_add(jk, h_mat[(c, k)]);
+                        let v = jc * jk + h_mat[(c, k)];
                         h_mat[(c, k)] = v;
                         h_mat[(k, c)] = v;
                     }
@@ -1216,21 +1210,21 @@ fn add_priors_normal_equations_inner(
                     return Err(FitError::NonFiniteEvaluation);
                 }
                 let r = -x / sigma;
-                total = 0.5f64.mul_add(r * r, total);
+                total += 0.5f64 * r * r;
                 for c in 0..p {
                     let mc = m_jac[c * n_total + idx];
                     if mc == 0.0 {
                         continue;
                     }
                     let jc = mc / sigma;
-                    rhs[c] = jc.mul_add(r, rhs[c]);
+                    rhs[c] += jc * r;
                     for k in c..p {
                         let mk = m_jac[k * n_total + idx];
                         if mk == 0.0 {
                             continue;
                         }
                         let jk = mk / sigma;
-                        let v = jc.mul_add(jk, h_mat[(c, k)]);
+                        let v = jc * jk + h_mat[(c, k)];
                         h_mat[(c, k)] = v;
                         h_mat[(k, c)] = v;
                     }
@@ -1248,7 +1242,7 @@ fn add_priors_normal_equations_inner(
                 let inv_s = 1.0 / sigma;
                 let inv_s2 = inv_s * inv_s;
                 let z = (lx - mu) / sigma;
-                total += (0.5 * z).mul_add(z, lx);
+                total += (0.5 * z) * z + lx;
                 let du = (1.0 + z / sigma) / x;
                 // Exact PSD-clamped physical curvature d^2 U / d theta^2 = (1/sigma^2 - 1 - (ln x - mu)/sigma^2) / x^2
                 let x2 = x * x;
@@ -1258,13 +1252,13 @@ fn add_priors_normal_equations_inner(
                     if mc == 0.0 {
                         continue;
                     }
-                    rhs[c] = (-du).mul_add(mc, rhs[c]);
+                    rhs[c] += (-du) * mc;
                     for k in c..p {
                         let mk = m_jac[k * n_total + idx];
                         if mk == 0.0 {
                             continue;
                         }
-                        let v = (d2u * mc).mul_add(mk, h_mat[(c, k)]);
+                        let v = (d2u * mc) * mk + h_mat[(c, k)];
                         h_mat[(c, k)] = v;
                         h_mat[(k, c)] = v;
                     }
@@ -1283,7 +1277,7 @@ fn add_priors_normal_equations_inner(
                 let z = (theta[idx] - mean) / scale;
                 let z2_nu = (z * z) / nu;
                 let denom = 1.0 + z2_nu;
-                total = (0.5 * (nu + 1.0)).mul_add(z2_nu.ln_1p(), total);
+                total += (0.5 * (nu + 1.0)) * z2_nu.ln_1p();
                 let du = ((nu + 1.0) * (z / scale)) / (nu * denom);
                 // IRLS majorizer weight (nu + 1) / (nu * s^2 * (1 + z^2 / nu)) is strictly > 0 everywhere
                 let w_irls = ((nu + 1.0) * inv_s * inv_s) / (nu * denom);
@@ -1292,13 +1286,13 @@ fn add_priors_normal_equations_inner(
                     if mc == 0.0 {
                         continue;
                     }
-                    rhs[c] = (-du).mul_add(mc, rhs[c]);
+                    rhs[c] += (-du) * mc;
                     for k in c..p {
                         let mk = m_jac[k * n_total + idx];
                         if mk == 0.0 {
                             continue;
                         }
-                        let v = (w_irls * mc).mul_add(mk, h_mat[(c, k)]);
+                        let v = (w_irls * mc) * mk + h_mat[(c, k)];
                         h_mat[(c, k)] = v;
                         h_mat[(k, c)] = v;
                     }
@@ -1335,13 +1329,13 @@ fn add_priors_normal_equations_inner(
                     if mc == 0.0 {
                         continue;
                     }
-                    rhs[c] = (-du).mul_add(mc, rhs[c]);
+                    rhs[c] += (-du) * mc;
                     for k in c..p {
                         let mk = m_jac[k * n_total + idx];
                         if mk == 0.0 {
                             continue;
                         }
-                        let v = (d2u * mc).mul_add(mk, h_mat[(c, k)]);
+                        let v = (d2u * mc) * mk + h_mat[(c, k)];
                         h_mat[(c, k)] = v;
                         h_mat[(k, c)] = v;
                     }
@@ -1378,15 +1372,15 @@ fn add_priors_normal_equations_inner(
                     1 => {
                         for w in idxs.windows(2) {
                             let r = -sqrt_l * (theta[w[1]] - theta[w[0]]);
-                            total = 0.5f64.mul_add(r * r, total);
+                            total += 0.5f64 * r * r;
                             for (c, slot) in row_j.iter_mut().enumerate() {
                                 *slot = sqrt_l
                                     * (m_jac[c * n_total + w[1]] - m_jac[c * n_total + w[0]]);
                             }
                             for c in 0..p {
-                                rhs[c] = row_j[c].mul_add(r, rhs[c]);
+                                rhs[c] += row_j[c] * r;
                                 for k in c..p {
-                                    let v = row_j[c].mul_add(row_j[k], h_mat[(c, k)]);
+                                    let v = row_j[c] * row_j[k] + h_mat[(c, k)];
                                     h_mat[(c, k)] = v;
                                     h_mat[(k, c)] = v;
                                 }
@@ -1395,20 +1389,17 @@ fn add_priors_normal_equations_inner(
                     }
                     2 => {
                         for w in idxs.windows(3) {
-                            let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                            let d = (-2.0_f64) * theta[w[1]] + theta[w[2]] + theta[w[0]];
                             let r = -sqrt_l * d;
-                            total = 0.5f64.mul_add(r * r, total);
+                            total += 0.5f64 * r * r;
                             for (c, slot) in row_j.iter_mut().enumerate() {
                                 *slot = sqrt_l
-                                    * (-2.0_f64).mul_add(
-                                        m_jac[c * n_total + w[1]],
-                                        m_jac[c * n_total + w[2]] + m_jac[c * n_total + w[0]],
-                                    );
+                                    * ((-2.0_f64) * m_jac[c * n_total + w[1]] + m_jac[c * n_total + w[2]] + m_jac[c * n_total + w[0]]);
                             }
                             for c in 0..p {
-                                rhs[c] = row_j[c].mul_add(r, rhs[c]);
+                                rhs[c] += row_j[c] * r;
                                 for k in c..p {
-                                    let v = row_j[c].mul_add(row_j[k], h_mat[(c, k)]);
+                                    let v = row_j[c] * row_j[k] + h_mat[(c, k)];
                                     h_mat[(c, k)] = v;
                                     h_mat[(k, c)] = v;
                                 }
@@ -1441,15 +1432,15 @@ fn add_priors_normal_equations_inner(
                         1 => {
                             for w in idxs.windows(2) {
                                 let r = -sqrt_l * (theta[w[1]] - theta[w[0]]);
-                                total = 0.5f64.mul_add(r * r, total);
+                                total += 0.5f64 * r * r;
                                 for (c, slot) in row_j.iter_mut().enumerate() {
                                     *slot = sqrt_l
                                         * (m_jac[c * n_total + w[1]] - m_jac[c * n_total + w[0]]);
                                 }
                                 for c in 0..p {
-                                    rhs[c] = row_j[c].mul_add(r, rhs[c]);
+                                    rhs[c] += row_j[c] * r;
                                     for k in c..p {
-                                        let v = row_j[c].mul_add(row_j[k], h_mat[(c, k)]);
+                                        let v = row_j[c] * row_j[k] + h_mat[(c, k)];
                                         h_mat[(c, k)] = v;
                                         h_mat[(k, c)] = v;
                                     }
@@ -1458,20 +1449,17 @@ fn add_priors_normal_equations_inner(
                         }
                         2 => {
                             for w in idxs.windows(3) {
-                                let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                                let d = (-2.0_f64) * theta[w[1]] + theta[w[2]] + theta[w[0]];
                                 let r = -sqrt_l * d;
-                                total = 0.5f64.mul_add(r * r, total);
+                                total += 0.5f64 * r * r;
                                 for (c, slot) in row_j.iter_mut().enumerate() {
                                     *slot = sqrt_l
-                                        * (-2.0_f64).mul_add(
-                                            m_jac[c * n_total + w[1]],
-                                            m_jac[c * n_total + w[2]] + m_jac[c * n_total + w[0]],
-                                        );
+                                        * ((-2.0_f64) * m_jac[c * n_total + w[1]] + m_jac[c * n_total + w[2]] + m_jac[c * n_total + w[0]]);
                                 }
                                 for c in 0..p {
-                                    rhs[c] = row_j[c].mul_add(r, rhs[c]);
+                                    rhs[c] += row_j[c] * r;
                                     for k in c..p {
-                                        let v = row_j[c].mul_add(row_j[k], h_mat[(c, k)]);
+                                        let v = row_j[c] * row_j[k] + h_mat[(c, k)];
                                         h_mat[(c, k)] = v;
                                         h_mat[(k, c)] = v;
                                     }
@@ -1662,7 +1650,7 @@ pub(crate) fn append_quadratic_prior_rows(
                 for c in 0..p {
                     jw_mat[(row, c)] = inv_s * m_jac[c * n_total + idx];
                 }
-                total = 0.5f64.mul_add(r * r, total);
+                total += 0.5f64 * r * r;
                 row += 1;
             }
             Prior::HalfNormal { param, sigma } => {
@@ -1679,7 +1667,7 @@ pub(crate) fn append_quadratic_prior_rows(
                 for c in 0..p {
                     jw_mat[(row, c)] = inv_s * m_jac[c * n_total + idx];
                 }
-                total = 0.5f64.mul_add(r * r, total);
+                total += 0.5f64 * r * r;
                 row += 1;
             }
             Prior::SmoothnessL2 {
@@ -1708,23 +1696,20 @@ pub(crate) fn append_quadratic_prior_rows(
                                 jw_mat[(row, c)] = sqrt_l
                                     * (m_jac[c * n_total + w[1]] - m_jac[c * n_total + w[0]]);
                             }
-                            total = 0.5f64.mul_add(r * r, total);
+                            total += 0.5f64 * r * r;
                             row += 1;
                         }
                     }
                     2 => {
                         for w in idxs.windows(3) {
-                            let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                            let d = (-2.0_f64) * theta[w[1]] + theta[w[2]] + theta[w[0]];
                             let r = -sqrt_l * d;
                             rw_vec[row] = r;
                             for c in 0..p {
                                 jw_mat[(row, c)] = sqrt_l
-                                    * (-2.0_f64).mul_add(
-                                        m_jac[c * n_total + w[1]],
-                                        m_jac[c * n_total + w[2]] + m_jac[c * n_total + w[0]],
-                                    );
+                                    * ((-2.0_f64) * m_jac[c * n_total + w[1]] + m_jac[c * n_total + w[2]] + m_jac[c * n_total + w[0]]);
                             }
-                            total = 0.5f64.mul_add(r * r, total);
+                            total += 0.5f64 * r * r;
                             row += 1;
                         }
                     }
@@ -1758,23 +1743,20 @@ pub(crate) fn append_quadratic_prior_rows(
                                     jw_mat[(row, c)] = sqrt_l
                                         * (m_jac[c * n_total + w[1]] - m_jac[c * n_total + w[0]]);
                                 }
-                                total = 0.5f64.mul_add(r * r, total);
+                                total += 0.5f64 * r * r;
                                 row += 1;
                             }
                         }
                         2 => {
                             for w in idxs.windows(3) {
-                                let d = (-2.0_f64).mul_add(theta[w[1]], theta[w[2]] + theta[w[0]]);
+                                let d = (-2.0_f64) * theta[w[1]] + theta[w[2]] + theta[w[0]];
                                 let r = -sqrt_l * d;
                                 rw_vec[row] = r;
                                 for c in 0..p {
                                     jw_mat[(row, c)] = sqrt_l
-                                        * (-2.0_f64).mul_add(
-                                            m_jac[c * n_total + w[1]],
-                                            m_jac[c * n_total + w[2]] + m_jac[c * n_total + w[0]],
-                                        );
+                                        * ((-2.0_f64) * m_jac[c * n_total + w[1]] + m_jac[c * n_total + w[2]] + m_jac[c * n_total + w[0]]);
                                 }
-                                total = 0.5f64.mul_add(r * r, total);
+                                total += 0.5f64 * r * r;
                                 row += 1;
                             }
                         }

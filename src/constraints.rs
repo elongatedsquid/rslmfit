@@ -211,7 +211,7 @@ impl ScalarTieKernel for LinearConstraintKernel {
     fn eval_f64(&self, inputs: &[f64]) -> f64 {
         let mut acc = self.offset;
         for (&c, &v) in self.coeffs.iter().zip(inputs.iter()) {
-            acc = c.mul_add(v, acc);
+            acc += c * v;
         }
         acc
     }
@@ -245,7 +245,7 @@ struct AlPenaltyKernel {
 impl ScalarTieKernel for AlPenaltyKernel {
     fn eval_f64(&self, inputs: &[f64]) -> f64 {
         let c = self.inner.eval_f64(inputs);
-        let shifted = self.rho.mul_add(c, self.mult);
+        let shifted = self.rho * c + self.mult;
         if self.is_eq || shifted > 0.0 {
             0.5 * (shifted * shifted) / self.rho
         } else {
@@ -431,11 +431,11 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
                 match c {
                     Constraint::Eq(_) => {
                         max_viol = max_viol.max(cv.abs());
-                        mults[idx] = rho.mul_add(cv, mults[idx]);
+                        mults[idx] += rho * cv;
                     }
                     Constraint::Leq(_) => {
                         max_viol = max_viol.max(cv.max(0.0));
-                        mults[idx] = rho.mul_add(cv, mults[idx]).max(0.0);
+                        mults[idx] = (rho * cv + mults[idx]).max(0.0);
                     }
                 }
             }

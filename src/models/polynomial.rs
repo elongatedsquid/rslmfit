@@ -216,11 +216,11 @@ impl Component<f64> for Linear {
         let (mut num, mut den) = (0.0_f64, 0.0_f64);
         for (&xi, &yi) in x.iter().zip(y.iter()) {
             let du = (xi - self.pivot) - u_mean;
-            num = du.mul_add(yi - y_mean, num);
-            den = du.mul_add(du, den);
+            num += du * (yi - y_mean);
+            den += du * du;
         }
         let slope = if den > 0.0 { num / den } else { 0.0 };
-        let intercept = slope.mul_add(-u_mean, y_mean);
+        let intercept = slope * -u_mean + y_mean;
         drop(params.set(self.slope(), slope));
         drop(params.set(self.intercept(), intercept));
     }
@@ -229,7 +229,7 @@ impl Component<f64> for Linear {
         let m = local_params[0];
         let b = local_params[1];
         for (&xi, oi) in x.iter().zip(out.iter_mut()) {
-            *oi = m.mul_add(xi - self.pivot, b);
+            *oi = m * (xi - self.pivot) + b;
         }
     }
 
@@ -246,7 +246,7 @@ impl Component<f64> for Linear {
         let (col_m, col_b) = jac_col_major.split_at_mut(n);
         for i in 0..n {
             let u = x[i] - self.pivot;
-            out[i] = m.mul_add(u, b);
+            out[i] = m * u + b;
             col_m[i] = u;
             col_b[i] = 1.0;
         }
@@ -343,7 +343,7 @@ impl Component<f64> for Quadratic {
         let (c0, c1, c2) = (p[0], p[1], p[2]);
         for (&xi, oi) in x.iter().zip(out.iter_mut()) {
             let u = xi - self.pivot;
-            *oi = c2.mul_add(u, c1).mul_add(u, c0);
+            *oi = (c2 * u + c1) * u + c0;
         }
     }
 
@@ -360,7 +360,7 @@ impl Component<f64> for Quadratic {
         let (col1, col2) = rest.split_at_mut(m);
         for i in 0..m {
             let u = x[i] - self.pivot;
-            out[i] = c2.mul_add(u, c1).mul_add(u, c0);
+            out[i] = (c2 * u + c1) * u + c0;
             col0[i] = 1.0;
             col1[i] = u;
             col2[i] = u * u;
@@ -467,7 +467,7 @@ impl Component<f64> for Polynomial {
             let u = xi - self.pivot;
             let mut acc = 0.0_f64;
             for &ck in p.iter().rev() {
-                acc = acc.mul_add(u, ck);
+                acc = acc * u + ck;
             }
             *oi = acc;
         }
@@ -488,7 +488,7 @@ impl Component<f64> for Polynomial {
             let mut acc = 0.0_f64;
             for (k, &ck) in p.iter().enumerate() {
                 jac_col_major[k * m + i] = pow;
-                acc = ck.mul_add(pow, acc);
+                acc += ck * pow;
                 if k + 1 < n_terms {
                     pow *= u;
                 }
@@ -601,7 +601,7 @@ impl Chebyshev {
     fn norm_x(&self, x: f64) -> f64 {
         let span = self.x_max - self.x_min;
         if span.abs() > 1e-30 {
-            (2.0f64.mul_add(x, -(self.x_max + self.x_min))) / span
+            (2.0f64 * x + -(self.x_max + self.x_min)) / span
         } else {
             0.0
         }
@@ -637,7 +637,7 @@ impl Component<f64> for Chebyshev {
                 a[(i, 1)] = u;
             }
             for k in 2..n_terms {
-                let t_next = (2.0 * u).mul_add(t_curr, -t_prev);
+                let t_next = (2.0 * u) * t_curr + -t_prev;
                 a[(i, k)] = t_next;
                 t_prev = t_curr;
                 t_curr = t_next;
@@ -656,12 +656,12 @@ impl Component<f64> for Chebyshev {
             let u = self.norm_x(xi);
             let mut acc = p[0];
             if n_terms > 1 {
-                acc = p[1].mul_add(u, acc);
+                acc += p[1] * u;
                 let mut t_prev = 1.0_f64;
                 let mut t_curr = u;
                 for &ck in &p[2..] {
-                    let t_next = (2.0 * u).mul_add(t_curr, -t_prev);
-                    acc = ck.mul_add(t_next, acc);
+                    let t_next = (2.0 * u) * t_curr + -t_prev;
+                    acc += ck * t_next;
                     t_prev = t_curr;
                     t_curr = t_next;
                 }
@@ -685,13 +685,13 @@ impl Component<f64> for Chebyshev {
             let mut acc = p[0];
             if n_terms > 1 {
                 jac_col_major[m + i] = u;
-                acc = p[1].mul_add(u, acc);
+                acc += p[1] * u;
                 let mut t_prev = 1.0_f64;
                 let mut t_curr = u;
                 for (k, &ck) in p.iter().enumerate().skip(2) {
-                    let t_next = (2.0 * u).mul_add(t_curr, -t_prev);
+                    let t_next = (2.0 * u) * t_curr + -t_prev;
                     jac_col_major[k * m + i] = t_next;
-                    acc = ck.mul_add(t_next, acc);
+                    acc += ck * t_next;
                     t_prev = t_curr;
                     t_curr = t_next;
                 }
@@ -711,7 +711,7 @@ impl Component<f64> for Chebyshev {
                 let mut t_prev = 1.0_f64;
                 let mut t_curr = u;
                 for &ck in &local_jets[2..] {
-                    let t_next = (2.0 * u).mul_add(t_curr, -t_prev);
+                    let t_next = (2.0 * u) * t_curr + -t_prev;
                     acc += ck * Jet2::constant(t_next);
                     t_prev = t_curr;
                     t_curr = t_next;

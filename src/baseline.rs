@@ -74,7 +74,7 @@ pub fn snip(
             for p in (1..=m_eff).rev() {
                 next[..p].copy_from_slice(&cur[..p]);
                 for i in p..(n - p) {
-                    let avg = 0.5f64.mul_add(cur[i - p], 0.5 * cur[i + p]);
+                    let avg = 0.5f64 * cur[i - p] + 0.5 * cur[i + p];
                     next[i] = cur[i].min(avg);
                 }
                 next[(n - p)..].copy_from_slice(&cur[(n - p)..]);
@@ -84,7 +84,7 @@ pub fn snip(
             for p in 1..=m_eff {
                 next[..p].copy_from_slice(&cur[..p]);
                 for i in p..(n - p) {
-                    let avg = 0.5f64.mul_add(cur[i - p], 0.5 * cur[i + p]);
+                    let avg = 0.5f64 * cur[i - p] + 0.5 * cur[i + p];
                     next[i] = cur[i].min(avg);
                 }
                 next[(n - p)..].copy_from_slice(&cur[(n - p)..]);
@@ -96,7 +96,7 @@ pub fn snip(
     if lls_transform {
         for v in &mut cur {
             let s = v.exp_m1().exp_m1();
-            let u = (s - 1.0).mul_add(s + 1.0, 0.0).max(0.0);
+            let u = ((s - 1.0) * (s + 1.0) + 0.0).max(0.0);
             *v = u + offset;
         }
     }
@@ -125,12 +125,12 @@ fn solve_pentadiagonal_whittaker(
 ) {
     let n = y.len();
     for i in 0..n {
-        let mut di = lambda.mul_add(s0[i], w[i]).max(1e-14);
+        let mut di = (lambda * s0[i] + w[i]).max(1e-14);
         if i >= 1 {
-            di = (-d[i - 1]).mul_add(l1[i - 1] * l1[i - 1], di);
+            di += (-d[i - 1]) * l1[i - 1] * l1[i - 1];
         }
         if i >= 2 {
-            di = (-d[i - 2]).mul_add(l2[i - 2] * l2[i - 2], di);
+            di += (-d[i - 2]) * l2[i - 2] * l2[i - 2];
         }
         di = di.max(1e-15);
         d[i] = di;
@@ -138,7 +138,7 @@ fn solve_pentadiagonal_whittaker(
         if i + 1 < n {
             let mut num1 = lambda * s1[i];
             if i >= 1 {
-                num1 = (-d[i - 1] * l2[i - 1]).mul_add(l1[i - 1], num1);
+                num1 += (-d[i - 1] * l2[i - 1]) * l1[i - 1];
             }
             l1[i] = num1 / di;
         }
@@ -151,10 +151,10 @@ fn solve_pentadiagonal_whittaker(
     for i in 0..n {
         let mut ui = w[i] * y[i];
         if i >= 1 {
-            ui = (-l1[i - 1]).mul_add(z[i - 1], ui);
+            ui += (-l1[i - 1]) * z[i - 1];
         }
         if i >= 2 {
-            ui = (-l2[i - 2]).mul_add(z[i - 2], ui);
+            ui += (-l2[i - 2]) * z[i - 2];
         }
         z[i] = ui;
     }
@@ -163,10 +163,10 @@ fn solve_pentadiagonal_whittaker(
     for i in (0..n).rev() {
         let mut zi = z[i] / d[i];
         if i + 1 < n {
-            zi = (-l1[i]).mul_add(z[i + 1], zi);
+            zi += (-l1[i]) * z[i + 1];
         }
         if i + 2 < n {
-            zi = (-l2[i]).mul_add(z[i + 2], zi);
+            zi += (-l2[i]) * z[i + 2];
         }
         z[i] = zi;
     }
@@ -275,7 +275,7 @@ pub fn arpls(y: &[f64], lambda: f64, max_iter: usize, tol: f64) -> Result<Vec<f6
             let di = y[i] - z[i];
             if di < 0.0 {
                 let diff = di - mean_neg;
-                var_acc = diff.mul_add(diff, var_acc);
+                var_acc += diff * diff;
             }
         }
         let std_neg = (var_acc / ((count_neg - 1) as f64)).sqrt();
@@ -283,7 +283,7 @@ pub fn arpls(y: &[f64], lambda: f64, max_iter: usize, tol: f64) -> Result<Vec<f6
             break;
         }
 
-        let cutoff = 2.0f64.mul_add(std_neg, -mean_neg);
+        let cutoff = 2.0f64 * std_neg + -mean_neg;
         if !cutoff.is_finite() {
             break;
         }
@@ -295,8 +295,8 @@ pub fn arpls(y: &[f64], lambda: f64, max_iter: usize, tol: f64) -> Result<Vec<f6
             let wi = 1.0 / (1.0 + arg.exp());
             w_new[i] = wi;
             let dw = wi - w[i];
-            diff_sq = dw.mul_add(dw, diff_sq);
-            w_sq = w[i].mul_add(w[i], w_sq);
+            diff_sq += dw * dw;
+            w_sq += w[i] * w[i];
         }
         w.copy_from_slice(&w_new);
         if w_sq > 0.0 && (diff_sq / w_sq).sqrt() < tol {

@@ -96,9 +96,9 @@ fn reflect_into_box(x: &[f64], d: &[f64], lo: &[f64], hi: &[f64], out: &mut [f64
     for j in 0..x.len() {
         let mut cand = x[j] + d[j];
         if lo[j].is_finite() && cand < lo[j] {
-            cand = 2.0f64.mul_add(lo[j], -cand);
+            cand = 2.0f64 * lo[j] + -cand;
         } else if hi[j].is_finite() && cand > hi[j] {
-            cand = 2.0f64.mul_add(hi[j], -cand);
+            cand = 2.0f64 * hi[j] + -cand;
         }
         out[j] = cand.clamp(lo[j], hi[j]);
     }
@@ -257,10 +257,10 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                     diag_scale[j] = diag_scale[j].max(col_norm);
                 }
                 let at_lo = lo[j].is_finite()
-                    && x[j] <= 1e-15f64.mul_add(lo[j].abs().max(1.0), lo[j])
+                    && x[j] <= 1e-15f64 * lo[j].abs().max(1.0) + lo[j]
                     && g_min[j] >= 0.0;
                 let at_hi = hi[j].is_finite()
-                    && x[j] >= 1e-15f64.mul_add(-hi[j].abs().max(1.0), hi[j])
+                    && x[j] >= 1e-15f64 * -hi[j].abs().max(1.0) + hi[j]
                     && g_min[j] <= 0.0;
                 if !(at_lo || at_hi) && cost > 1e-300 && col_norm > 1e-300 {
                     max_kkt_cos = max_kkt_cos.max(grad[j].abs() / (col_norm * r_norm));
@@ -427,7 +427,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                 } else {
                     s_vec.dot(&(&h_mat * &s_vec))
                 };
-                let pred_red = 0.5f64.mul_add(-quad_term, grad.dot(&s_vec));
+                let pred_red = 0.5f64 * -quad_term + grad.dot(&s_vec);
 
                 if actual_red > 0.0 {
                     let rho = if pred_red > 0.0 {
@@ -436,7 +436,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                         1.0
                     };
                     x.copy_from_slice(best_cand);
-                    let factor = (1.0 - 2.0f64.mul_add(rho, -1.0).powi(3)).max(1.0 / 3.0);
+                    let factor = (1.0 - (2.0f64 * rho + -1.0).powi(3)).max(1.0 / 3.0);
                     lambda = (lambda * factor).max(1e-15);
                     nu = 2.0;
                     accepted = true;

@@ -471,9 +471,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 let ja = jac_phi[a * m + i];
                 let mut sum_b = 0.0;
                 for b in 0..n_free {
-                    sum_b = self.cov_phi[(a, b)].mul_add(jac_phi[b * m + i], sum_b);
+                    sum_b += self.cov_phi[(a, b)] * jac_phi[b * m + i];
                 }
-                var_i = ja.mul_add(sum_b, var_i);
+                var_i += ja * sum_b;
             }
             let half = sigma_level * var_i.max(0.0).sqrt();
             lower.push(vals[i] - half);
@@ -503,7 +503,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 "Student-t interval requires residual degrees of freedom dof > 0",
             ));
         }
-        let p = 0.5f64.mul_add(confidence, 0.5);
+        let p = 0.5f64 * confidence + 0.5;
         if !(0.5..=1.0 - 1e-15).contains(&p) {
             return Err(FitError::InvalidConfig(
                 "confidence level too close to 1.0 for finite Student-t quantile",
@@ -522,7 +522,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
 
     fn normal_critical(confidence: f64) -> Result<f64> {
         Self::validate_confidence(confidence)?;
-        let p = 0.5f64.mul_add(confidence, 0.5);
+        let p = 0.5f64 * confidence + 0.5;
         if !(0.5..=1.0 - 1e-15).contains(&p) {
             return Err(FitError::InvalidConfig(
                 "confidence level too close to 1.0 for finite Normal quantile",
@@ -600,7 +600,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         let val = self.value(name)?;
         let se = self.stderr(name)?;
         let crit = self.critical_multiplier(confidence)?;
-        Ok((crit.mul_add(-se, val), crit.mul_add(se, val)))
+        Ok((crit * -se + val, crit * se + val))
     }
 
     /// Explicit small-sample Student-$t_{\text{dof}}$ symmetric confidence interval
@@ -610,7 +610,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
         let val = self.value(name)?;
         let se = self.stderr(name)?;
         let crit = Self::student_t_critical(self.dof, confidence)?;
-        Ok((crit.mul_add(-se, val), crit.mul_add(se, val)))
+        Ok((crit * -se + val, crit * se + val))
     }
 
     /// Pointwise confidence band `(lower, upper)` around the fitted mean curve at coverage
@@ -670,9 +670,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 let ja = jac_phi[a * m + i];
                 let mut sum_b = 0.0;
                 for b in 0..n_free {
-                    sum_b = self.cov_phi[(a, b)].mul_add(jac_phi[b * m + i], sum_b);
+                    sum_b += self.cov_phi[(a, b)] * jac_phi[b * m + i];
                 }
-                var_i = ja.mul_add(sum_b, var_i);
+                var_i += ja * sum_b;
             }
             let half = crit * (var_i.max(0.0) + obs_var.max(0.0)).sqrt();
             lower.push(vals[i] - half);
@@ -733,9 +733,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 let ja = jac_phi[a * m + i];
                 let mut sum_b = 0.0;
                 for b in 0..n_free {
-                    sum_b = self.cov_phi[(a, b)].mul_add(jac_phi[b * m + i], sum_b);
+                    sum_b += self.cov_phi[(a, b)] * jac_phi[b * m + i];
                 }
-                var_i = ja.mul_add(sum_b, var_i);
+                var_i += ja * sum_b;
             }
             let obs_var_i = scale_factor.max(0.0) * sigma_new[i] * sigma_new[i];
             let half = crit * (var_i.max(0.0) + obs_var_i).sqrt();
@@ -886,14 +886,14 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             } => {
                 let idx = self.param_index(target)?;
                 grad[idx] = *scale;
-                scale.mul_add(self.params.value(target.as_str())?, *offset)
+                scale * self.params.value(target.as_str())? + *offset
             }
             Tie::LinearComb { terms, offset } => {
                 let mut v = *offset;
                 for (name, coeff) in terms {
                     let idx = self.param_index(name)?;
                     grad[idx] += coeff;
-                    v = coeff.mul_add(self.params.value(name.as_str())?, v);
+                    v += coeff * self.params.value(name.as_str())?;
                 }
                 v
             }
@@ -931,10 +931,10 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             let mut sum_j = 0.0_f64;
             for j in 0..n_total {
                 if grad[j] != 0.0 {
-                    sum_j = self.covariance[(i, j)].mul_add(grad[j], sum_j);
+                    sum_j += self.covariance[(i, j)] * grad[j];
                 }
             }
-            var = grad[i].mul_add(sum_j, var);
+            var += grad[i] * sum_j;
         }
         if !value.is_finite() || !var.is_finite() {
             return Err(FitError::NonFiniteEvaluation);
@@ -1072,7 +1072,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                 }
                 _ => {
                     let (_, d1, d2) = loss.eval_rho_d1_d2(s);
-                    let hw = 2.0f64.mul_add(s * d2, d1);
+                    let hw = 2.0f64 * s * d2 + d1;
                     (hw, d1 * ri)
                 }
             };
@@ -1081,7 +1081,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             for a in 0..p {
                 let ja = j_w[(i, a)];
                 for b in a..p {
-                    bread[(a, b)] = (h_w * ja).mul_add(j_w[(i, b)], bread[(a, b)]);
+                    bread[(a, b)] += (h_w * ja) * j_w[(i, b)];
                 }
             }
         }
@@ -1123,7 +1123,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                         for j in 0..k {
                             if svd.singular_values[j] > tol {
                                 let uij = u[(i, j)];
-                                hii = uij.mul_add(uij, hii);
+                                hii += uij * uij;
                             }
                         }
                         h[i] = hii.clamp(0.0, 1.0 - 1e-12);
@@ -1136,9 +1136,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                         let ja = j_w[(i, a)];
                         let mut s_b = 0.0_f64;
                         for b in 0..p {
-                            s_b = h_inv[(a, b)].mul_add(j_w[(i, b)], s_b);
+                            s_b += h_inv[(a, b)] * j_w[(i, b)];
                         }
-                        quad = ja.mul_add(s_b, quad);
+                        quad += ja * s_b;
                     }
                     let w_h = row_hw[i].max(0.0);
                     h[i] = (w_h * quad).clamp(0.0, 1.0 - 1e-12);
@@ -1164,7 +1164,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             for a in 0..p {
                 let ja = j_w[(i, a)];
                 for b in a..p {
-                    meat[(a, b)] = (b_w * ja).mul_add(j_w[(i, b)], meat[(a, b)]);
+                    meat[(a, b)] += (b_w * ja) * j_w[(i, b)];
                 }
             }
         }
@@ -1442,7 +1442,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                         continue;
                     }
                     let fi = vals[i].max(1e-12);
-                    let inv_sqrt_v = 1.0 / (fi * alpha.mul_add(fi, 1.0)).sqrt();
+                    let inv_sqrt_v = 1.0 / (fi * (alpha * fi + 1.0)).sqrt();
                     r_w[i] = (y[i] - fi) * inv_sqrt_v;
                     for c in 0..p {
                         j_w[(i, c)] = jac_phi[c * m + i] * inv_sqrt_v;
@@ -1480,9 +1480,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                         bg_counts[i],
                         alpha,
                     )?;
-                    let eff_var = a2.mul_add(b_hat, mu_s).max(1e-12);
+                    let eff_var = (a2 * b_hat + mu_s).max(1e-12);
                     let fisher_sqrt = 1.0 / eff_var.sqrt();
-                    r_w[i] = (y[i] - alpha.mul_add(bg_counts[i], vals[i])) * fisher_sqrt;
+                    r_w[i] = (y[i] - (alpha * bg_counts[i] + vals[i])) * fisher_sqrt;
                     for c in 0..p {
                         j_w[(i, c)] = jac_phi[c * m + i] * fisher_sqrt;
                     }
@@ -1517,7 +1517,7 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                         for j in 0..k {
                             if svd.singular_values[j] > tol {
                                 let uij = u[(i, j)];
-                                hii = uij.mul_add(uij, hii);
+                                hii += uij * uij;
                             }
                         }
                         leverage[i] = hii.clamp(0.0, 1.0);
@@ -1540,9 +1540,9 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
                         let ja = j_w[(i, a)];
                         let mut s_b = 0.0_f64;
                         for b in 0..p {
-                            s_b = h_inv[(a, b)].mul_add(j_w[(i, b)], s_b);
+                            s_b += h_inv[(a, b)] * j_w[(i, b)];
                         }
-                        quad = ja.mul_add(s_b, quad);
+                        quad += ja * s_b;
                     }
                     leverage[i] = quad.clamp(0.0, 1.0);
                 }
@@ -1797,7 +1797,7 @@ pub(crate) fn compute_gof_p_value(
 /// Cash statistic $c(k; \mu) = 2(\mu - k + k \ln(k/\mu))$ (Kaastra 2017, A&A 605, A51).
 pub(crate) fn kaastra_bin_moments(mu: f64) -> (f64, f64) {
     if mu < 25.0 {
-        let k_max = (mu + 12.0f64.mul_add(mu.sqrt(), 30.0)).ceil() as usize;
+        let k_max = (mu + 12.0f64 * mu.sqrt() + 30.0).ceil() as usize;
         let ln_mu = mu.ln();
         let mut p_k = (-mu).exp();
         let mut e1 = 0.0_f64;
@@ -1807,27 +1807,21 @@ pub(crate) fn kaastra_bin_moments(mu: f64) -> (f64, f64) {
             let c_k = if k == 0 {
                 2.0 * mu
             } else {
-                2.0 * kf.mul_add(kf.ln() - ln_mu, mu - kf)
+                2.0 * (kf * (kf.ln() - ln_mu) + mu - kf)
             };
-            e1 = p_k.mul_add(c_k, e1);
-            e2 = p_k.mul_add(c_k * c_k, e2);
+            e1 += p_k * c_k;
+            e2 += p_k * c_k * c_k;
             p_k *= mu / ((k + 1) as f64);
             if p_k < 1e-300 && kf > mu {
                 break;
             }
         }
-        (e1, e1.mul_add(-e1, e2).max(0.0))
+        (e1, (e1 * -e1 + e2).max(0.0))
     } else {
         // High-count asymptotic series (Kaastra 2017 Eq. 11 & 16), accurate to < 1e-6 for mu >= 25.
         let inv = 1.0 / mu;
-        let ce = inv.mul_add(
-            inv.mul_add(
-                inv.mul_add(inv.mul_add(9.0 / 10.0, 19.0 / 60.0), 1.0 / 6.0),
-                1.0 / 6.0,
-            ),
-            1.0,
-        );
-        let cv = inv.mul_add(inv.mul_add(inv.mul_add(4.0, 4.0 / 3.0), 2.0 / 3.0), 2.0);
+        let ce = inv * (inv * (inv * (inv * 9.0 / 10.0 + 19.0 / 60.0) + 1.0 / 6.0) + 1.0 / 6.0) + 1.0;
+        let cv = inv * (inv * (inv * 4.0 + 4.0 / 3.0) + 2.0 / 3.0) + 2.0;
         (ce, cv)
     }
 }
@@ -1861,7 +1855,7 @@ fn wald_wolfowitz_runs(res: &[f64]) -> (f64, f64) {
     let n2 = n_neg as f64;
     let n = n1 + n2;
     let mu_r = (2.0 * n1 * n2) / n + 1.0;
-    let var_r = (2.0 * n1 * n2 * (2.0 * n1).mul_add(n2, -n)) / (n * n * (n - 1.0));
+    let var_r = (2.0 * n1 * n2 * ((2.0 * n1) * n2 + -n)) / (n * n * (n - 1.0));
     if var_r <= 0.0 {
         return (0.0, 1.0);
     }
@@ -1896,7 +1890,7 @@ fn anderson_darling_normal(res: &[f64]) -> f64 {
         let f_i = norm.cdf(z[i]).clamp(1e-300, 1.0 - 1e-16);
         let sf_rev = norm.sf(z[n - 1 - i]).clamp(1e-300, 1.0 - 1e-16);
         let coeff = (2 * i + 1) as f64;
-        s = coeff.mul_add(f_i.ln() + sf_rev.ln(), s);
+        s += coeff * (f_i.ln() + sf_rev.ln());
     }
     let a2 = (-nf - s / nf).max(0.0);
     a2 * (1.0 + 0.75 / nf + 2.25 / (nf * nf))
