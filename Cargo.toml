@@ -60,6 +60,10 @@ harness = false
 name = "specialized_fits"
 harness = false
 
+[[bench]]
+name = "inference_and_sampling"
+harness = false
+
 [lints.clippy]
 cargo = "warn"
 complexity = "deny"
