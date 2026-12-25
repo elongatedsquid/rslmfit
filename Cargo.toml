@@ -52,6 +52,10 @@ harness = false
 name = "solvers_and_smoothing"
 harness = false
 
+[[bench]]
+name = "ode_pde_deconv_gp"
+harness = false
+
 [lints.clippy]
 cargo = "warn"
 complexity = "deny"
