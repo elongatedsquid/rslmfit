@@ -479,55 +479,189 @@ fn spec_table_for_model<X: Copy + Send + Sync + 'static>(
     table
 }
 
-/// In-place Cooley–Tukey radix-2 complex FFT (`n` must be a power of two $\ge 2$).
-pub(crate) fn radix2_fft(buf: &mut [(f64, f64)], inverse: bool) {
+/// Thread-local contiguous twiddle table for power-of-two radix-2 FFTs.
+///
+/// For every stage `len = 8, 16, ..., max_n` (`half = len / 2`), stores
+/// `half` contiguous `(cos(TAU * k / len), sin(TAU * k / len))` pairs at
+/// slice `[half - 4 .. 2 * half - 4]`. Forward FFT negates `sin`; inverse
+/// FFT uses `+sin` directly.
+struct FftTwiddleCache {
+    max_len: usize,
+    table: Vec<(f64, f64)>,
+}
+
+impl FftTwiddleCache {
+    const fn new() -> Self {
+        Self {
+            max_len: 4,
+            table: Vec::new(),
+        }
+    }
+
+    fn ensure(&mut self, n: usize) {
+        if n <= self.max_len {
+            return;
+        }
+        let mut len = self.max_len << 1;
+        while len <= n {
+            let half = len >> 1;
+            let step = TAU / (len as f64);
+            self.table.reserve(half);
+            for k in 0..half {
+                let (s, c) = (step * (k as f64)).sin_cos();
+                self.table.push((c, s));
+            }
+            self.max_len = len;
+            len <<= 1;
+        }
+    }
+}
+
+std::thread_local! {
+    static FFT_TWIDDLES: std::cell::RefCell<FftTwiddleCache> =
+        const { std::cell::RefCell::new(FftTwiddleCache::new()) };
+}
+
+/// Core in-place radix-2 FFT using a pre-populated contiguous twiddle table.
+fn radix2_fft_with_twiddles(buf: &mut [(f64, f64)], inverse: bool, table: &[(f64, f64)]) {
     let n = buf.len();
     if n <= 1 {
         return;
     }
-    let mut j = 0_usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
+
+    // Branchless bit-reversal permutation.
+    let shift = usize::BITS - n.trailing_zeros();
+    for i in 0..n {
+        let j = i.reverse_bits() >> shift;
         if i < j {
             buf.swap(i, j);
         }
     }
-    let sign = if inverse { 1.0 } else { -1.0 };
-    let mut len = 2_usize;
-    while len <= n {
-        let half = len >> 1;
-        let ang = (sign * TAU) / (len as f64);
-        let (wlen_im, wlen_re) = ang.sin_cos();
-        let mut base = 0_usize;
-        while base < n {
-            let (mut w_re, mut w_im) = (1.0_f64, 0.0_f64);
-            for k in 0..half {
-                let (u_re, u_im) = buf[base + k];
-                let (t_re, t_im) = buf[base + k + half];
-                let v_re = t_re * w_re + -(t_im * w_im);
-                let v_im = t_re * w_im + t_im * w_re;
-                buf[base + k] = (u_re + v_re, u_im + v_im);
-                buf[base + k + half] = (u_re - v_re, u_im - v_im);
-                let next_re = w_re * wlen_re + -(w_im * wlen_im);
-                let next_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
-                w_im = next_im;
-            }
-            base += len;
-        }
-        len <<= 1;
+
+    // Specialized stage len = 2 (twiddle = 1, zero multiplications).
+    for chunk in buf.as_chunks_mut::<2>().0 {
+        let (u_re, u_im) = chunk[0];
+        let (v_re, v_im) = chunk[1];
+        chunk[0] = (u_re + v_re, u_im + v_im);
+        chunk[1] = (u_re - v_re, u_im - v_im);
     }
+
+    // Specialized stage len = 4 (twiddles = 1 and +-i, zero multiplications).
+    if n >= 4 {
+        if inverse {
+            for chunk in buf.as_chunks_mut::<4>().0 {
+                let (u0r, u0i) = chunk[0];
+                let (v0r, v0i) = chunk[2];
+                chunk[0] = (u0r + v0r, u0i + v0i);
+                chunk[2] = (u0r - v0r, u0i - v0i);
+
+                let (u1r, u1i) = chunk[1];
+                let (t1r, t1i) = chunk[3];
+                // t1 * (+i) = (-t1i, t1r)
+                chunk[1] = (u1r - t1i, u1i + t1r);
+                chunk[3] = (u1r + t1i, u1i - t1r);
+            }
+        } else {
+            for chunk in buf.as_chunks_mut::<4>().0 {
+                let (u0r, u0i) = chunk[0];
+                let (v0r, v0i) = chunk[2];
+                chunk[0] = (u0r + v0r, u0i + v0i);
+                chunk[2] = (u0r - v0r, u0i - v0i);
+
+                let (u1r, u1i) = chunk[1];
+                let (t1r, t1i) = chunk[3];
+                // t1 * (-i) = (t1i, -t1r)
+                chunk[1] = (u1r + t1i, u1i - t1r);
+                chunk[3] = (u1r - t1i, u1i + t1r);
+            }
+        }
+    }
+
+    // General stages len >= 8 using contiguous cached twiddles (no serial recurrence).
+    if n >= 8 {
+        let mut len = 8_usize;
+        while len <= n {
+            let half = len >> 1;
+            let tw = &table[half - 4..2 * half - 4];
+            if inverse {
+                for chunk in buf.chunks_exact_mut(len) {
+                    let (lo, hi) = chunk.split_at_mut(half);
+                    for ((u, t), &(w_re, w_im)) in lo.iter_mut().zip(hi.iter_mut()).zip(tw) {
+                        let (u_re, u_im) = *u;
+                        let (t_re, t_im) = *t;
+                        let v_re = t_re * w_re - t_im * w_im;
+                        let v_im = t_re * w_im + t_im * w_re;
+                        *u = (u_re + v_re, u_im + v_im);
+                        *t = (u_re - v_re, u_im - v_im);
+                    }
+                }
+            } else {
+                for chunk in buf.chunks_exact_mut(len) {
+                    let (lo, hi) = chunk.split_at_mut(half);
+                    for ((u, t), &(w_re, w_im)) in lo.iter_mut().zip(hi.iter_mut()).zip(tw) {
+                        let (u_re, u_im) = *u;
+                        let (t_re, t_im) = *t;
+                        // Forward twiddle is (w_re, -w_im)
+                        let v_re = t_re * w_re + t_im * w_im;
+                        let v_im = t_im * w_re - t_re * w_im;
+                        *u = (u_re + v_re, u_im + v_im);
+                        *t = (u_re - v_re, u_im - v_im);
+                    }
+                }
+            }
+            len <<= 1;
+        }
+    }
+
     if inverse {
         let inv_n = 1.0 / (n as f64);
         for (re, im) in buf.iter_mut() {
             *re *= inv_n;
             *im *= inv_n;
         }
+    }
+}
+
+/// In-place Cooley–Tukey radix-2 complex FFT (`n` must be a power of two $\ge 2$).
+pub(crate) fn radix2_fft(buf: &mut [(f64, f64)], inverse: bool) {
+    let n = buf.len();
+    if n <= 1 {
+        return;
+    }
+    if n < 8 {
+        radix2_fft_with_twiddles(buf, inverse, &[]);
+        return;
+    }
+    FFT_TWIDDLES.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.ensure(n);
+        radix2_fft_with_twiddles(buf, inverse, &cache.table);
+    });
+}
+
+/// Cache-blocked 2D transpose of `src` (`src_rows x src_cols`) into `dst` (`src_cols x src_rows`).
+fn transpose_complex_blocked(
+    src: &[(f64, f64)],
+    dst: &mut [(f64, f64)],
+    src_rows: usize,
+    src_cols: usize,
+) {
+    const TILE: usize = 16;
+    let mut r0 = 0;
+    while r0 < src_rows {
+        let r_end = (r0 + TILE).min(src_rows);
+        let mut c0 = 0;
+        while c0 < src_cols {
+            let c_end = (c0 + TILE).min(src_cols);
+            for r in r0..r_end {
+                let src_row = r * src_cols;
+                for c in c0..c_end {
+                    dst[c * src_rows + r] = src[src_row + c];
+                }
+            }
+            c0 += TILE;
+        }
+        r0 += TILE;
     }
 }
 
@@ -541,19 +675,23 @@ pub(crate) fn radix2_fft_2d(
     col_scratch: &mut Vec<(f64, f64)>,
 ) {
     debug_assert_eq!(buf.len(), n_rows * n_cols);
-    for r in 0..n_rows {
-        radix2_fft(&mut buf[r * n_cols..(r + 1) * n_cols], inverse);
-    }
-    col_scratch.resize(n_rows, (0.0, 0.0));
-    for c in 0..n_cols {
-        for r in 0..n_rows {
-            col_scratch[r] = buf[r * n_cols + c];
+    let max_dim = n_rows.max(n_cols);
+    let total = n_rows * n_cols;
+    col_scratch.resize(total, (0.0, 0.0));
+
+    FFT_TWIDDLES.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.ensure(max_dim);
+        let table = &cache.table;
+        for row in buf.chunks_exact_mut(n_cols) {
+            radix2_fft_with_twiddles(row, inverse, table);
         }
-        radix2_fft(&mut col_scratch[..n_rows], inverse);
-        for r in 0..n_rows {
-            buf[r * n_cols + c] = col_scratch[r];
+        transpose_complex_blocked(buf, &mut col_scratch[..total], n_rows, n_cols);
+        for col in col_scratch[..total].chunks_exact_mut(n_rows) {
+            radix2_fft_with_twiddles(col, inverse, table);
         }
-    }
+        transpose_complex_blocked(&col_scratch[..total], buf, n_cols, n_rows);
+    });
 }
 
 /// Detect whether `x` is a uniform grid with spacing `dx = r * du` for integer `r in 1..=8`.
