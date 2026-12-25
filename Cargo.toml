@@ -44,6 +44,10 @@ debug = true
 name = "zero_alloc_stress"
 harness = false
 
+[[bench]]
+name = "models_and_operators"
+harness = false
+
 [lints.clippy]
 cargo = "warn"
 complexity = "deny"
