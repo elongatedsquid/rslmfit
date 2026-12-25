@@ -33,7 +33,6 @@
 use std::any::TypeId;
 use std::sync::Arc;
 
-use nalgebra::{DMatrix, DVector};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
@@ -469,18 +468,122 @@ fn eval_hermite_state<S: Scalar, const D: usize>(
         + S::constant(h11) * f1[channel]
 }
 
+/// Zero-allocation stack-resident LU factorization with partial pivoting for small
+/// compile-time-sized ODE systems (`const D: usize`).
+#[derive(Debug, Clone, Copy)]
+struct StackLu<const D: usize> {
+    lu: [[f64; D]; D],
+    piv: [usize; D],
+}
+
+impl<const D: usize> StackLu<D> {
+    fn factorize(mut a: [[f64; D]; D]) -> Option<Self> {
+        let mut piv = [0_usize; D];
+        for (i, slot) in piv.iter_mut().enumerate() {
+            *slot = i;
+        }
+        for k in 0..D {
+            let mut p_row = k;
+            let mut max_val = a[k][k].abs();
+            for (r, row) in a.iter().enumerate().skip(k + 1) {
+                let v = row[k].abs();
+                if v > max_val {
+                    max_val = v;
+                    p_row = r;
+                }
+            }
+            if !max_val.is_finite() || max_val <= 1e-300 {
+                return None;
+            }
+            if p_row != k {
+                a.swap(k, p_row);
+                piv.swap(k, p_row);
+            }
+            let pivot = a[k][k];
+            for i in (k + 1)..D {
+                let factor = a[i][k] / pivot;
+                if !factor.is_finite() {
+                    return None;
+                }
+                a[i][k] = factor;
+                for j in (k + 1)..D {
+                    a[i][j] -= factor * a[k][j];
+                }
+            }
+        }
+        Some(Self { lu: a, piv })
+    }
+
+    fn solve_f64(&self, rhs: &[f64; D]) -> Option<[f64; D]> {
+        let mut x = [0.0_f64; D];
+        for i in 0..D {
+            let mut sum = rhs[self.piv[i]];
+            for j in 0..i {
+                sum -= self.lu[i][j] * x[j];
+            }
+            x[i] = sum;
+        }
+        for i in (0..D).rev() {
+            let mut sum = x[i];
+            for j in (i + 1)..D {
+                sum -= self.lu[i][j] * x[j];
+            }
+            let xi = sum / self.lu[i][i];
+            if !xi.is_finite() {
+                return None;
+            }
+            x[i] = xi;
+        }
+        Some(x)
+    }
+
+    fn solve_scalar<S: Scalar>(&self, rhs: &[S; D]) -> Option<[S; D]> {
+        let mut x = [S::constant(0.0); D];
+        for i in 0..D {
+            let mut sum = rhs[self.piv[i]];
+            for j in 0..i {
+                sum -= S::constant(self.lu[i][j]) * x[j];
+            }
+            x[i] = sum;
+        }
+        for i in (0..D).rev() {
+            let mut sum = x[i];
+            for j in (i + 1)..D {
+                sum -= S::constant(self.lu[i][j]) * x[j];
+            }
+            let xi = sum / S::constant(self.lu[i][i]);
+            if !xi.value().is_finite() {
+                return None;
+            }
+            x[i] = xi;
+        }
+        Some(x)
+    }
+}
+
+fn build_trbdf2_lu<const D: usize>(jy: &[[f64; D]; D], beta: f64) -> Option<StackLu<D>> {
+    let mut m_mat = [[0.0_f64; D]; D];
+    for r in 0..D {
+        for c in 0..D {
+            let diag = if r == c { 1.0 } else { 0.0 };
+            m_mat[r][c] = diag - beta * jy[r][c];
+        }
+    }
+    StackLu::factorize(m_mat)
+}
+
 fn compute_ode_state_jacobian<const D: usize, Sys: OdeSystem<D>>(
     sys: &Sys,
     t: f64,
     y: &[f64; D],
     params_dual: &[Dual],
-) -> Option<DMatrix<f64>> {
+) -> Option<[[f64; D]; D]> {
     let t_d = Dual::constant(t);
     let mut y_d = [Dual::constant(0.0); D];
     for c in 0..D {
         y_d[c] = Dual::constant(y[c]);
     }
-    let mut jac = DMatrix::<f64>::zeros(D, D);
+    let mut jac = [[0.0_f64; D]; D];
     for col in 0..D {
         y_d[col] = Dual::variable(y[col]);
         let f_d = sys.rhs(t_d, &y_d, params_dual);
@@ -489,7 +592,7 @@ fn compute_ode_state_jacobian<const D: usize, Sys: OdeSystem<D>>(
             if !f_d[row].re.is_finite() || !f_d[row].eps.is_finite() {
                 return None;
             }
-            jac[(row, col)] = f_d[row].eps;
+            jac[row][col] = f_d[row].eps;
         }
     }
     Some(jac)
@@ -510,7 +613,7 @@ fn solve_trbdf2_stage<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
     params_dual: &[Dual],
     rtol: f64,
     atol: f64,
-    cached_lu: &mut Option<nalgebra::LU<f64, nalgebra::Dyn, nalgebra::Dyn>>,
+    cached_lu: &mut Option<StackLu<D>>,
 ) -> Option<[S; D]> {
     let mut r_val = [0.0_f64; D];
     for c in 0..D {
@@ -520,8 +623,7 @@ fn solve_trbdf2_stage<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
     let mut y_cur = *y_guess;
     let mut jac_fresh = if cached_lu.is_none() {
         let jy = compute_ode_state_jacobian(sys, t_stage, &y_cur, params_dual)?;
-        let m_mat = DMatrix::<f64>::identity(D, D) - (&jy * beta);
-        *cached_lu = Some(m_mat.lu());
+        *cached_lu = Some(build_trbdf2_lu(&jy, beta)?);
         true
     } else {
         false
@@ -532,7 +634,7 @@ fn solve_trbdf2_stage<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
     let newton_tol = (10.0 * f64::EPSILON / rtol).max(1e-4_f64.min(0.03 * rtol.sqrt()));
     let mut prev_norm = f64::INFINITY;
     let mut converged = false;
-    let mut res_vec = DVector::<f64>::zeros(D);
+    let mut res_vec = [0.0_f64; D];
 
     for iter in 0..12 {
         let f_cur = sys.rhs(t_stage, &y_cur, params_val);
@@ -553,12 +655,9 @@ fn solve_trbdf2_stage<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
             break;
         }
 
-        let delta = cached_lu.as_ref()?.solve(&res_vec)?;
+        let delta = cached_lu.as_ref()?.solve_f64(&res_vec)?;
         let mut step_sq = 0.0_f64;
         for c in 0..D {
-            if !delta[c].is_finite() {
-                return None;
-            }
             let sc = rtol * y_cur[c].abs().max((y_cur[c] - delta[c]).abs()) + atol;
             let sn = delta[c] / sc;
             step_sq += sn * sn;
@@ -568,14 +667,10 @@ fn solve_trbdf2_stage<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
         // Refresh Jacobian if cached matrix is converging too slowly.
         if iter >= 1 && !jac_fresh && step_norm > 0.35 * prev_norm {
             let jy = compute_ode_state_jacobian(sys, t_stage, &y_cur, params_dual)?;
-            let m_mat = DMatrix::<f64>::identity(D, D) - (&jy * beta);
-            let fresh_lu = m_mat.lu();
-            let fresh_delta = fresh_lu.solve(&res_vec)?;
+            let fresh_lu = build_trbdf2_lu(&jy, beta)?;
+            let fresh_delta = fresh_lu.solve_f64(&res_vec)?;
             let mut fresh_sq = 0.0_f64;
             for c in 0..D {
-                if !fresh_delta[c].is_finite() {
-                    return None;
-                }
                 y_cur[c] -= fresh_delta[c];
                 let sc = rtol * y_cur[c].abs() + atol;
                 let sn = fresh_delta[c] / sc;
@@ -618,9 +713,7 @@ fn solve_trbdf2_stage<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
     // Exact Implicit-Function-Theorem lift for Dual (1 pass) and Jet2 (2 passes)
     // using the exact state Jacobian J_y(y_*) at the converged primal root y_*.
     let jy_exact = compute_ode_state_jacobian(sys, t_stage, &y_cur, params_dual)?;
-    let m_exact = DMatrix::<f64>::identity(D, D) - (&jy_exact * beta);
-    let lu_exact = m_exact.lu();
-    let w_inv = lu_exact.try_inverse()?;
+    let lu_exact = build_trbdf2_lu(&jy_exact, beta)?;
     *cached_lu = Some(lu_exact);
 
     let n_lifts = if TypeId::of::<S>() == TypeId::of::<Jet2>() {
@@ -636,12 +729,9 @@ fn solve_trbdf2_stage<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
         for c in 0..D {
             g_s[c] = y_s[c] - beta_s * f_s[c] - r_stage[c];
         }
+        let corr = lu_exact.solve_scalar(&g_s)?;
         for row in 0..D {
-            let mut corr = S::constant(0.0);
-            for col in 0..D {
-                corr += S::constant(w_inv[(row, col)]) * g_s[col];
-            }
-            y_s[row] -= corr;
+            y_s[row] -= corr[row];
         }
     }
     if y_s.iter().any(|v| !v.value().is_finite()) {
@@ -731,7 +821,7 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
     let zero = S::constant(0.0);
     let mut r1 = [zero; D];
     let mut r2 = [zero; D];
-    let mut e_raw_vec = DVector::<f64>::zeros(D);
+    let mut e_raw_vec = [0.0_f64; D];
 
     for _step in 0..cfg.max_steps {
         let rem = (t_end - t) * dir;
@@ -758,7 +848,7 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
             r1[c] = y[c] + beta_s * f_n[c];
             y_guess1[c] = (gamma * h) * f_n[c].value() + y[c].value();
         }
-        let mut stage_lu: Option<nalgebra::LU<f64, nalgebra::Dyn, nalgebra::Dyn>> = None;
+        let mut stage_lu: Option<StackLu<D>> = None;
         let Some(y_gamma) = solve_trbdf2_stage(
             sys,
             t_gamma,
@@ -833,8 +923,8 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
         }
         let e_filt = stage_lu
             .as_ref()
-            .and_then(|lu| lu.solve(&e_raw_vec))
-            .unwrap_or_else(|| e_raw_vec.clone());
+            .and_then(|lu| lu.solve_f64(&e_raw_vec))
+            .unwrap_or(e_raw_vec);
         let mut err_sq = 0.0_f64;
         for c in 0..D {
             let scale = rtol * y[c].value().abs().max(y_next[c].value().abs()) + atol;
