@@ -31,6 +31,7 @@
 //!   Differential-Algebraic Problems*, 2nd ed., Springer (<https://doi.org/10.1007/978-3-642-05221-7>).
 
 use std::any::TypeId;
+use std::cell::RefCell;
 use std::sync::Arc;
 
 #[cfg(feature = "serde")]
@@ -41,6 +42,36 @@ use crate::component::{Component, ParamSpec};
 use crate::expr::Model;
 use crate::multi_output::ChannelPoint;
 use crate::params::ParamId;
+
+/// Thread-local reusable buffers for [`OdeComponent`] evaluation so repeated
+/// `eval`, `eval_and_jacobian`, and `eval_jet2` calls perform zero heap allocations.
+struct OdeScratch {
+    reqs: Vec<(f64, usize)>,
+    fwd: Vec<(f64, usize, usize)>,
+    bwd: Vec<(f64, usize, usize)>,
+    dual_p: Vec<Dual>,
+    dual_out: Vec<Dual>,
+    trbdf2_params_val: Vec<f64>,
+    trbdf2_params_dual: Vec<Dual>,
+}
+
+impl OdeScratch {
+    const fn new() -> Self {
+        Self {
+            reqs: Vec::new(),
+            fwd: Vec::new(),
+            bwd: Vec::new(),
+            dual_p: Vec::new(),
+            dual_out: Vec::new(),
+            trbdf2_params_val: Vec::new(),
+            trbdf2_params_dual: Vec::new(),
+        }
+    }
+}
+
+std::thread_local! {
+    static ODE_SCRATCH: RefCell<OdeScratch> = const { RefCell::new(OdeScratch::new()) };
+}
 
 // Dormand & Prince (1980) RK5(4)7M Butcher tableau constants.
 const C2: f64 = 1.0 / 5.0;
@@ -741,6 +772,10 @@ fn solve_trbdf2_stage<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
 }
 
 /// Integrate `sys` with $L$-stable implicit `TR-BDF2` (Hosea & Shampine 1996) in direction `dir`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal TR-BDF2 integrator passes caller-owned scratch buffers to avoid allocations"
+)]
 fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
     sys: &Sys,
     params: &[S],
@@ -748,6 +783,8 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
     dir: f64,
     targets: &[(f64, usize, usize)],
     cfg: &OdeConfig,
+    params_val: &mut Vec<f64>,
+    params_dual: &mut Vec<Dual>,
     out: &mut [S],
 ) -> bool {
     if targets.is_empty() {
@@ -756,8 +793,10 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
     let rtol = cfg.rtol.max(1e-13);
     let atol = cfg.atol.max(1e-15);
 
-    let params_val: Vec<f64> = params.iter().map(|p| p.value()).collect();
-    let params_dual: Vec<Dual> = params_val.iter().map(|&v| Dual::constant(v)).collect();
+    params_val.clear();
+    params_val.extend(params.iter().map(|p| p.value()));
+    params_dual.clear();
+    params_dual.extend(params_val.iter().map(|&v| Dual::constant(v)));
 
     let mut y = sys.initial_state(params);
     if y.iter().any(|v| !v.value().is_finite()) {
@@ -856,8 +895,8 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
             &r1,
             &y_guess1,
             params,
-            &params_val,
-            &params_dual,
+            params_val,
+            params_dual,
             rtol,
             atol,
             &mut stage_lu,
@@ -894,8 +933,8 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
             &r2,
             &y_guess2,
             params,
-            &params_val,
-            &params_dual,
+            params_val,
+            params_dual,
             rtol,
             atol,
             &mut stage_lu,
@@ -988,11 +1027,19 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
     false
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal ODE evaluator passes caller-owned scratch buffers to avoid allocations"
+)]
 fn eval_requests_scalar<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
     sys: &Sys,
     params: &[S],
     requests: &[(f64, usize)],
     cfg: &OdeConfig,
+    fwd: &mut Vec<(f64, usize, usize)>,
+    bwd: &mut Vec<(f64, usize, usize)>,
+    params_val: &mut Vec<f64>,
+    params_dual: &mut Vec<Dual>,
     out: &mut [S],
 ) {
     if requests.is_empty() {
@@ -1013,8 +1060,8 @@ fn eval_requests_scalar<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
         out.fill(S::constant(f64::NAN));
         return;
     }
-    let mut fwd: Vec<(f64, usize, usize)> = Vec::with_capacity(requests.len());
-    let mut bwd: Vec<(f64, usize, usize)> = Vec::new();
+    fwd.clear();
+    bwd.clear();
     let mut fwd_sorted = true;
     let mut prev_fwd = t0;
 
@@ -1038,12 +1085,32 @@ fn eval_requests_scalar<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
 
     let (ok_f, ok_b) = match cfg.method {
         OdeMethod::Dopri5 => (
-            integrate_direction(sys, params, t0, 1.0, &fwd, cfg, out),
-            integrate_direction(sys, params, t0, -1.0, &bwd, cfg, out),
+            integrate_direction(sys, params, t0, 1.0, fwd, cfg, out),
+            integrate_direction(sys, params, t0, -1.0, bwd, cfg, out),
         ),
         OdeMethod::StiffTrBdf2 => (
-            integrate_direction_trbdf2(sys, params, t0, 1.0, &fwd, cfg, out),
-            integrate_direction_trbdf2(sys, params, t0, -1.0, &bwd, cfg, out),
+            integrate_direction_trbdf2(
+                sys,
+                params,
+                t0,
+                1.0,
+                fwd,
+                cfg,
+                params_val,
+                params_dual,
+                out,
+            ),
+            integrate_direction_trbdf2(
+                sys,
+                params,
+                t0,
+                -1.0,
+                bwd,
+                cfg,
+                params_val,
+                params_dual,
+                out,
+            ),
         ),
     };
     if !ok_f || !ok_b {
@@ -1163,8 +1230,30 @@ impl<const D: usize, Sys: OdeSystem<D>> Component<f64> for OdeComponent<D, Sys> 
     }
 
     fn eval_into(&self, x: &[f64], local_params: &[f64], out: &mut [f64]) {
-        let reqs: Vec<(f64, usize)> = x.iter().map(|&t| (t, self.output_state)).collect();
-        eval_requests_scalar(&*self.system, local_params, &reqs, &self.config, out);
+        ODE_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let OdeScratch {
+                reqs,
+                fwd,
+                bwd,
+                trbdf2_params_val,
+                trbdf2_params_dual,
+                ..
+            } = &mut *sc;
+            reqs.clear();
+            reqs.extend(x.iter().map(|&t| (t, self.output_state)));
+            eval_requests_scalar(
+                &*self.system,
+                local_params,
+                reqs,
+                &self.config,
+                fwd,
+                bwd,
+                trbdf2_params_val,
+                trbdf2_params_dual,
+                out,
+            );
+        });
     }
 
     fn eval_and_jacobian_into(
@@ -1176,31 +1265,87 @@ impl<const D: usize, Sys: OdeSystem<D>> Component<f64> for OdeComponent<D, Sys> 
     ) -> bool {
         let m = x.len();
         let k = local_params.len();
-        let reqs: Vec<(f64, usize)> = x.iter().map(|&t| (t, self.output_state)).collect();
-        if k == 0 {
-            eval_requests_scalar(&*self.system, local_params, &reqs, &self.config, out);
-            return true;
-        }
-        let mut dual_p: Vec<Dual> = local_params.iter().map(|&v| Dual::constant(v)).collect();
-        let mut dual_out = vec![Dual::constant(0.0); m];
-        for j in 0..k {
-            dual_p[j] = Dual::variable(local_params[j]);
-            eval_requests_scalar(&*self.system, &dual_p, &reqs, &self.config, &mut dual_out);
-            let col = &mut jac_col_major[j * m..(j + 1) * m];
-            for i in 0..m {
-                if j == 0 {
-                    out[i] = dual_out[i].re;
-                }
-                col[i] = dual_out[i].eps;
+        ODE_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let OdeScratch {
+                reqs,
+                fwd,
+                bwd,
+                dual_p,
+                dual_out,
+                trbdf2_params_val,
+                trbdf2_params_dual,
+            } = &mut *sc;
+            reqs.clear();
+            reqs.extend(x.iter().map(|&t| (t, self.output_state)));
+            if k == 0 {
+                eval_requests_scalar(
+                    &*self.system,
+                    local_params,
+                    reqs,
+                    &self.config,
+                    fwd,
+                    bwd,
+                    trbdf2_params_val,
+                    trbdf2_params_dual,
+                    out,
+                );
+                return;
             }
-            dual_p[j] = Dual::constant(local_params[j]);
-        }
+            dual_p.clear();
+            dual_p.extend(local_params.iter().map(|&v| Dual::constant(v)));
+            dual_out.resize(m, Dual::constant(0.0));
+            for j in 0..k {
+                dual_p[j] = Dual::variable(local_params[j]);
+                eval_requests_scalar(
+                    &*self.system,
+                    dual_p,
+                    reqs,
+                    &self.config,
+                    fwd,
+                    bwd,
+                    trbdf2_params_val,
+                    trbdf2_params_dual,
+                    &mut dual_out[..m],
+                );
+                let col = &mut jac_col_major[j * m..(j + 1) * m];
+                for i in 0..m {
+                    if j == 0 {
+                        out[i] = dual_out[i].re;
+                    }
+                    col[i] = dual_out[i].eps;
+                }
+                dual_p[j] = Dual::constant(local_params[j]);
+            }
+        });
         true
     }
 
     fn eval_jet2_into(&self, x: &[f64], local_jets: &[Jet2], out: &mut [Jet2]) -> bool {
-        let reqs: Vec<(f64, usize)> = x.iter().map(|&t| (t, self.output_state)).collect();
-        eval_requests_scalar(&*self.system, local_jets, &reqs, &self.config, out);
+        ODE_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let OdeScratch {
+                reqs,
+                fwd,
+                bwd,
+                trbdf2_params_val,
+                trbdf2_params_dual,
+                ..
+            } = &mut *sc;
+            reqs.clear();
+            reqs.extend(x.iter().map(|&t| (t, self.output_state)));
+            eval_requests_scalar(
+                &*self.system,
+                local_jets,
+                reqs,
+                &self.config,
+                fwd,
+                bwd,
+                trbdf2_params_val,
+                trbdf2_params_dual,
+                out,
+            );
+        });
         true
     }
 }
@@ -1219,8 +1364,30 @@ impl<const D: usize, Sys: OdeSystem<D>> Component<ChannelPoint<f64>> for OdeComp
     }
 
     fn eval_into(&self, x: &[ChannelPoint<f64>], local_params: &[f64], out: &mut [f64]) {
-        let reqs: Vec<(f64, usize)> = x.iter().map(|cp| (cp.point, cp.channel)).collect();
-        eval_requests_scalar(&*self.system, local_params, &reqs, &self.config, out);
+        ODE_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let OdeScratch {
+                reqs,
+                fwd,
+                bwd,
+                trbdf2_params_val,
+                trbdf2_params_dual,
+                ..
+            } = &mut *sc;
+            reqs.clear();
+            reqs.extend(x.iter().map(|cp| (cp.point, cp.channel)));
+            eval_requests_scalar(
+                &*self.system,
+                local_params,
+                reqs,
+                &self.config,
+                fwd,
+                bwd,
+                trbdf2_params_val,
+                trbdf2_params_dual,
+                out,
+            );
+        });
     }
 
     fn eval_and_jacobian_into(
@@ -1232,25 +1399,59 @@ impl<const D: usize, Sys: OdeSystem<D>> Component<ChannelPoint<f64>> for OdeComp
     ) -> bool {
         let m = x.len();
         let k = local_params.len();
-        let reqs: Vec<(f64, usize)> = x.iter().map(|cp| (cp.point, cp.channel)).collect();
-        if k == 0 {
-            eval_requests_scalar(&*self.system, local_params, &reqs, &self.config, out);
-            return true;
-        }
-        let mut dual_p: Vec<Dual> = local_params.iter().map(|&v| Dual::constant(v)).collect();
-        let mut dual_out = vec![Dual::constant(0.0); m];
-        for j in 0..k {
-            dual_p[j] = Dual::variable(local_params[j]);
-            eval_requests_scalar(&*self.system, &dual_p, &reqs, &self.config, &mut dual_out);
-            let col = &mut jac_col_major[j * m..(j + 1) * m];
-            for i in 0..m {
-                if j == 0 {
-                    out[i] = dual_out[i].re;
-                }
-                col[i] = dual_out[i].eps;
+        ODE_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let OdeScratch {
+                reqs,
+                fwd,
+                bwd,
+                dual_p,
+                dual_out,
+                trbdf2_params_val,
+                trbdf2_params_dual,
+            } = &mut *sc;
+            reqs.clear();
+            reqs.extend(x.iter().map(|cp| (cp.point, cp.channel)));
+            if k == 0 {
+                eval_requests_scalar(
+                    &*self.system,
+                    local_params,
+                    reqs,
+                    &self.config,
+                    fwd,
+                    bwd,
+                    trbdf2_params_val,
+                    trbdf2_params_dual,
+                    out,
+                );
+                return;
             }
-            dual_p[j] = Dual::constant(local_params[j]);
-        }
+            dual_p.clear();
+            dual_p.extend(local_params.iter().map(|&v| Dual::constant(v)));
+            dual_out.resize(m, Dual::constant(0.0));
+            for j in 0..k {
+                dual_p[j] = Dual::variable(local_params[j]);
+                eval_requests_scalar(
+                    &*self.system,
+                    dual_p,
+                    reqs,
+                    &self.config,
+                    fwd,
+                    bwd,
+                    trbdf2_params_val,
+                    trbdf2_params_dual,
+                    &mut dual_out[..m],
+                );
+                let col = &mut jac_col_major[j * m..(j + 1) * m];
+                for i in 0..m {
+                    if j == 0 {
+                        out[i] = dual_out[i].re;
+                    }
+                    col[i] = dual_out[i].eps;
+                }
+                dual_p[j] = Dual::constant(local_params[j]);
+            }
+        });
         true
     }
 
@@ -1260,8 +1461,30 @@ impl<const D: usize, Sys: OdeSystem<D>> Component<ChannelPoint<f64>> for OdeComp
         local_jets: &[Jet2],
         out: &mut [Jet2],
     ) -> bool {
-        let reqs: Vec<(f64, usize)> = x.iter().map(|cp| (cp.point, cp.channel)).collect();
-        eval_requests_scalar(&*self.system, local_jets, &reqs, &self.config, out);
+        ODE_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let OdeScratch {
+                reqs,
+                fwd,
+                bwd,
+                trbdf2_params_val,
+                trbdf2_params_dual,
+                ..
+            } = &mut *sc;
+            reqs.clear();
+            reqs.extend(x.iter().map(|cp| (cp.point, cp.channel)));
+            eval_requests_scalar(
+                &*self.system,
+                local_jets,
+                reqs,
+                &self.config,
+                fwd,
+                bwd,
+                trbdf2_params_val,
+                trbdf2_params_dual,
+                out,
+            );
+        });
         true
     }
 }

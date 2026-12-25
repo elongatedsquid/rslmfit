@@ -551,7 +551,7 @@ fn main() {
         let vel_dp = vec![0.01_f64; c_dp.n_free()];
         let mut sc_dp = EvalScratch::new(&c_dp, t_grid.len());
 
-        runner.run_checked("audit_ode_dormand_prince", false, scale.pick(10, 30, 80), || {
+        runner.run_checked("ode_dormand_prince", true, scale.pick(10, 30, 80), || {
             eval_all_tape_modes(&c_dp, &mut sc_dp, &t_grid, &phi_dp, &vel_dp)
         });
 
@@ -578,7 +578,7 @@ fn main() {
         let vel_st = vec![0.01_f64; c_st.n_free()];
         let mut sc_st = EvalScratch::new(&c_st, t_grid.len());
 
-        runner.run_checked("audit_ode_stiff_trbdf2", false, scale.pick(5, 15, 40), || {
+        runner.run_checked("ode_stiff_trbdf2", true, scale.pick(5, 15, 40), || {
             eval_all_tape_modes(&c_st, &mut sc_st, &t_grid, &phi_st, &vel_st)
         });
     }
@@ -617,7 +617,7 @@ fn main() {
         let xt: Vec<[f64; 2]> = (1..=8).map(|i| [0.5, 0.05 * (i as f64)]).collect();
         let mut sc_p1 = EvalScratch::new(&c_p1, xt.len());
 
-        runner.run_checked("audit_pde_1d", false, scale.pick(5, 15, 40), || {
+        runner.run_checked("pde_1d", true, scale.pick(5, 15, 40), || {
             eval_all_tape_modes(&c_p1, &mut sc_p1, &xt, &phi_p1, &vel_p1)
         });
 
@@ -662,7 +662,7 @@ fn main() {
         let xyt: Vec<[f64; 3]> = (1..=6).map(|i| [0.5, 0.5, 0.05 * (i as f64)]).collect();
         let mut sc_p2 = EvalScratch::new(&c_p2, xyt.len());
 
-        runner.run_checked("audit_pde_2d", false, scale.pick(3, 10, 25), || {
+        runner.run_checked("pde_2d", true, scale.pick(3, 10, 25), || {
             eval_all_tape_modes(&c_p2, &mut sc_p2, &xyt, &phi_p2, &vel_p2)
         });
     }

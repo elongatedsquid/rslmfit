@@ -40,6 +40,7 @@
 //!   Advection-Diffusion-Reaction Equations*, Springer Series in Computational Mathematics,
 //!   Vol. 33 (<https://doi.org/10.1007/978-3-662-09017-6>).
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 #[cfg(feature = "serde")]
@@ -338,6 +339,15 @@ impl<S: Scalar> TridiagFactor<S> {
             dirichlet_lo: None,
             dirichlet_hi: None,
         }
+    }
+
+    fn resize(&mut self, n: usize) {
+        let z = S::constant(0.0);
+        self.lower.resize(n, z);
+        self.inv_denom.resize(n, z);
+        self.c_prime.resize(n, z);
+        self.u_sm.resize(n, z);
+        self.q_sm.resize(n, z);
     }
 
     /// Pre-factor `(I - tau * A)` and record boundary source shifts `tau * s` for step weight `tau > 0`.
@@ -661,13 +671,230 @@ fn eval_hermite_time<S: Scalar>(theta: f64, h: f64, u0: S, du0: S, u1: S, du1: S
 // 1D Spatial PDE Solver & Component<[f64; 2]>
 // ============================================================================
 
-#[expect(clippy::too_many_lines, reason = "unified Rannacher + Crank-Nicolson time marching with sorted space-time interpolation")]
-fn eval_pde_1d_scalar<S: Scalar, Sys: Pde1DSystem>(
+// ============================================================================
+// Thread-local scratch pools for zero-allocation PDE evaluation
+// ============================================================================
+
+struct Pde1DScratch<S: Scalar> {
+    x_grid: Vec<f64>,
+    order: Vec<usize>,
+    u_curr: Vec<S>,
+    u_prev: Vec<S>,
+    lu_n: Vec<S>,
+    r_n: Vec<S>,
+    du_prev: Vec<S>,
+    du_curr: Vec<S>,
+    rhs_base: Vec<S>,
+    rhs_work: Vec<S>,
+    u_pred: Vec<S>,
+    lu_next: Vec<S>,
+    r_next: Vec<S>,
+    factor: TridiagFactor<S>,
+}
+
+impl<S: Scalar> Pde1DScratch<S> {
+    fn new() -> Self {
+        Self {
+            x_grid: Vec::new(),
+            order: Vec::new(),
+            u_curr: Vec::new(),
+            u_prev: Vec::new(),
+            lu_n: Vec::new(),
+            r_n: Vec::new(),
+            du_prev: Vec::new(),
+            du_curr: Vec::new(),
+            rhs_base: Vec::new(),
+            rhs_work: Vec::new(),
+            u_pred: Vec::new(),
+            lu_next: Vec::new(),
+            r_next: Vec::new(),
+            factor: TridiagFactor::new(0),
+        }
+    }
+}
+
+struct Pde2DScratch<S: Scalar> {
+    x_grid: Vec<f64>,
+    y_grid: Vec<f64>,
+    order: Vec<usize>,
+    u_curr: Vec<S>,
+    u_prev: Vec<S>,
+    u_star: Vec<S>,
+    ly_u: Vec<S>,
+    lx_u: Vec<S>,
+    r_n: Vec<S>,
+    du_prev: Vec<S>,
+    du_curr: Vec<S>,
+    col_buf: Vec<S>,
+    col_op: Vec<S>,
+    col_out: Vec<S>,
+    row_rhs: Vec<S>,
+    row_out: Vec<S>,
+    g_lo_col: Vec<S>,
+    g_hi_col: Vec<S>,
+    ly_g_lo: Vec<S>,
+    ly_g_hi: Vec<S>,
+    xbc_np1_rows: Vec<(PdeBoundary<S>, PdeBoundary<S>)>,
+    ybc_np1_cols: Vec<(PdeBoundary<S>, PdeBoundary<S>)>,
+    factor_x: TridiagFactor<S>,
+    factor_y: TridiagFactor<S>,
+}
+
+impl<S: Scalar> Pde2DScratch<S> {
+    fn new() -> Self {
+        Self {
+            x_grid: Vec::new(),
+            y_grid: Vec::new(),
+            order: Vec::new(),
+            u_curr: Vec::new(),
+            u_prev: Vec::new(),
+            u_star: Vec::new(),
+            ly_u: Vec::new(),
+            lx_u: Vec::new(),
+            r_n: Vec::new(),
+            du_prev: Vec::new(),
+            du_curr: Vec::new(),
+            col_buf: Vec::new(),
+            col_op: Vec::new(),
+            col_out: Vec::new(),
+            row_rhs: Vec::new(),
+            row_out: Vec::new(),
+            g_lo_col: Vec::new(),
+            g_hi_col: Vec::new(),
+            ly_g_lo: Vec::new(),
+            ly_g_hi: Vec::new(),
+            xbc_np1_rows: Vec::new(),
+            ybc_np1_cols: Vec::new(),
+            factor_x: TridiagFactor::new(0),
+            factor_y: TridiagFactor::new(0),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PdeDualIoScratch {
+    dual_p: Vec<Dual>,
+    dual_out: Vec<Dual>,
+}
+
+thread_local! {
+    static PDE_DUAL_IO: RefCell<PdeDualIoScratch> = RefCell::new(PdeDualIoScratch::default());
+    static PDE1D_F64: RefCell<Pde1DScratch<f64>> = RefCell::new(Pde1DScratch::new());
+    static PDE1D_DUAL: RefCell<Pde1DScratch<Dual>> = RefCell::new(Pde1DScratch::new());
+    static PDE1D_JET2: RefCell<Pde1DScratch<Jet2>> = RefCell::new(Pde1DScratch::new());
+    static PDE2D_F64: RefCell<Pde2DScratch<f64>> = RefCell::new(Pde2DScratch::new());
+    static PDE2D_DUAL: RefCell<Pde2DScratch<Dual>> = RefCell::new(Pde2DScratch::new());
+    static PDE2D_JET2: RefCell<Pde2DScratch<Jet2>> = RefCell::new(Pde2DScratch::new());
+}
+
+fn with_pde_dual_io<R>(f: impl FnOnce(&mut PdeDualIoScratch) -> R) -> R {
+    PDE_DUAL_IO.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            f(&mut guard)
+        } else {
+            let mut fallback = PdeDualIoScratch::default();
+            f(&mut fallback)
+        }
+    })
+}
+
+trait PdeScratchScalar: Scalar {
+    fn with_pde_1d_scratch<R>(f: impl FnOnce(&mut Pde1DScratch<Self>) -> R) -> R;
+    fn with_pde_2d_scratch<R>(f: impl FnOnce(&mut Pde2DScratch<Self>) -> R) -> R;
+}
+
+impl PdeScratchScalar for f64 {
+    fn with_pde_1d_scratch<R>(f: impl FnOnce(&mut Pde1DScratch<Self>) -> R) -> R {
+        PDE1D_F64.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                f(&mut guard)
+            } else {
+                let mut fallback = Pde1DScratch::new();
+                f(&mut fallback)
+            }
+        })
+    }
+
+    fn with_pde_2d_scratch<R>(f: impl FnOnce(&mut Pde2DScratch<Self>) -> R) -> R {
+        PDE2D_F64.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                f(&mut guard)
+            } else {
+                let mut fallback = Pde2DScratch::new();
+                f(&mut fallback)
+            }
+        })
+    }
+}
+
+impl PdeScratchScalar for Dual {
+    fn with_pde_1d_scratch<R>(f: impl FnOnce(&mut Pde1DScratch<Self>) -> R) -> R {
+        PDE1D_DUAL.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                f(&mut guard)
+            } else {
+                let mut fallback = Pde1DScratch::new();
+                f(&mut fallback)
+            }
+        })
+    }
+
+    fn with_pde_2d_scratch<R>(f: impl FnOnce(&mut Pde2DScratch<Self>) -> R) -> R {
+        PDE2D_DUAL.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                f(&mut guard)
+            } else {
+                let mut fallback = Pde2DScratch::new();
+                f(&mut fallback)
+            }
+        })
+    }
+}
+
+impl PdeScratchScalar for Jet2 {
+    fn with_pde_1d_scratch<R>(f: impl FnOnce(&mut Pde1DScratch<Self>) -> R) -> R {
+        PDE1D_JET2.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                f(&mut guard)
+            } else {
+                let mut fallback = Pde1DScratch::new();
+                f(&mut fallback)
+            }
+        })
+    }
+
+    fn with_pde_2d_scratch<R>(f: impl FnOnce(&mut Pde2DScratch<Self>) -> R) -> R {
+        PDE2D_JET2.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                f(&mut guard)
+            } else {
+                let mut fallback = Pde2DScratch::new();
+                f(&mut fallback)
+            }
+        })
+    }
+}
+
+fn eval_pde_1d_scalar<S: PdeScratchScalar, Sys: Pde1DSystem>(
     sys: &Sys,
     params: &[S],
     queries: &[[f64; 2]],
     config: &Pde1DConfig,
     out: &mut [S],
+) {
+    S::with_pde_1d_scratch(|ws| {
+        eval_pde_1d_scalar_with_scratch(sys, params, queries, config, out, ws);
+    });
+}
+
+#[expect(clippy::too_many_lines, reason = "unified Rannacher + Crank-Nicolson time marching with sorted space-time interpolation")]
+fn eval_pde_1d_scalar_with_scratch<S: Scalar, Sys: Pde1DSystem>(
+    sys: &Sys,
+    params: &[S],
+    queries: &[[f64; 2]],
+    config: &Pde1DConfig,
+    out: &mut [S],
+    ws: &mut Pde1DScratch<S>,
 ) {
     let m = queries.len();
     if m == 0 {
@@ -707,11 +934,32 @@ fn eval_pde_1d_scalar<S: Scalar, Sys: Pde1DSystem>(
     } else {
         (x_max - x_min) / ((nx - 1) as f64)
     };
-    let x_grid: Vec<f64> = (0..nx).map(|j| (j as f64) * dx + x_min).collect();
+    let Pde1DScratch {
+        x_grid,
+        order,
+        u_curr,
+        u_prev,
+        lu_n,
+        r_n,
+        du_prev,
+        du_curr,
+        rhs_base,
+        rhs_work,
+        u_pred,
+        lu_next,
+        r_next,
+        factor,
+    } = ws;
+
+    x_grid.clear();
+    x_grid.extend((0..nx).map(|j| (j as f64) * dx + x_min));
 
     // Validate & sort valid queries by ascending time t
     let t_tol = 1e-12 * t0.abs().max(1.0);
-    let mut order: Vec<usize> = Vec::with_capacity(m);
+    order.clear();
+    if order.capacity() < m {
+        order.reserve(m - order.capacity());
+    }
     let mut t_max = t0;
     for (i, &[xq, tq]) in queries.iter().enumerate() {
         if !xq.is_finite()
@@ -732,10 +980,8 @@ fn eval_pde_1d_scalar<S: Scalar, Sys: Pde1DSystem>(
     }
     order.sort_by(|&a, &b| queries[a][1].total_cmp(&queries[b][1]));
 
-    let mut u_curr: Vec<S> = x_grid
-        .iter()
-        .map(|&xj| sys.initial_condition(xj, params))
-        .collect();
+    u_curr.clear();
+    u_curr.extend(x_grid.iter().map(|&xj| sys.initial_condition(xj, params)));
 
     // Answer any queries sitting directly at t <= t0
     let mut q_cursor = 0_usize;
@@ -776,21 +1022,21 @@ fn eval_pde_1d_scalar<S: Scalar, Sys: Pde1DSystem>(
     };
 
     let z = S::constant(0.0);
-    let mut u_prev = vec![z; nx];
-    let mut lu_n = vec![z; nx];
-    let mut r_n = vec![z; nx];
-    let mut du_prev = vec![z; nx];
-    let mut du_curr = vec![z; nx];
-    let mut rhs_base = vec![z; nx];
-    let mut rhs_work = vec![z; nx];
-    let mut u_pred = vec![z; nx];
-    let mut lu_next = vec![z; nx];
-    let mut r_next = vec![z; nx];
-    let mut factor = TridiagFactor::<S>::new(nx);
+    u_prev.resize(nx, z);
+    lu_n.resize(nx, z);
+    r_n.resize(nx, z);
+    du_prev.resize(nx, z);
+    du_curr.resize(nx, z);
+    rhs_base.resize(nx, z);
+    rhs_work.resize(nx, z);
+    u_pred.resize(nx, z);
+    lu_next.resize(nx, z);
+    r_next.resize(nx, z);
+    factor.resize(nx);
 
     let mut t_n = t0;
     let (mut bc_n_lo, mut bc_n_hi) = sys.boundaries(S::constant(t_n), params);
-    eval_1d_op(&u_curr, dx, diff, adv, bc_n_lo, bc_n_hi, &mut lu_n);
+    eval_1d_op(u_curr, dx, diff, adv, bc_n_lo, bc_n_hi, lu_n);
     for j in 0..nx {
         r_n[j] = sys.reaction(x_grid[j], S::constant(t_n), u_curr[j], params);
         du_curr[j] = lu_n[j] + r_n[j];
@@ -819,8 +1065,8 @@ fn eval_pde_1d_scalar<S: Scalar, Sys: Pde1DSystem>(
         let t_np1_s = S::constant(t_np1);
         let (bc_np1_lo, bc_np1_hi) = sys.boundaries(t_np1_s, params);
 
-        u_prev.copy_from_slice(&u_curr);
-        du_prev.copy_from_slice(&du_curr);
+        u_prev.copy_from_slice(u_curr);
+        du_prev.copy_from_slice(du_curr);
 
         let tau = omega * h;
         let expl_w = S::constant((1.0 - omega) * h);
@@ -834,14 +1080,14 @@ fn eval_pde_1d_scalar<S: Scalar, Sys: Pde1DSystem>(
             rhs_base[j] = expl_w * lu_n[j] + u_prev[j];
             rhs_work[j] = h_s * r_n[j] + rhs_base[j];
         }
-        factor.solve(nx, &mut rhs_work, &mut u_pred);
+        factor.solve(nx, rhs_work, u_pred);
 
         for j in 0..nx {
             let r1 = sys.reaction(x_grid[j], t_np1_s, u_pred[j], params);
             let r_bar = omega_s * r1 + one_m_omega_s * r_n[j];
             rhs_work[j] = h_s * r_bar + rhs_base[j];
         }
-        factor.solve(nx, &mut rhs_work, &mut u_curr);
+        factor.solve(nx, rhs_work, u_curr);
 
         if u_curr.iter().any(|v| !v.value().is_finite()) {
             for &qi in &order[q_cursor..] {
@@ -850,7 +1096,7 @@ fn eval_pde_1d_scalar<S: Scalar, Sys: Pde1DSystem>(
             return;
         }
 
-        eval_1d_op(&u_curr, dx, diff, adv, bc_np1_lo, bc_np1_hi, &mut lu_next);
+        eval_1d_op(u_curr, dx, diff, adv, bc_np1_lo, bc_np1_hi, lu_next);
         for j in 0..nx {
             r_next[j] = sys.reaction(x_grid[j], t_np1_s, u_curr[j], params);
             du_curr[j] = lu_next[j] + r_next[j];
@@ -903,8 +1149,8 @@ fn eval_pde_1d_scalar<S: Scalar, Sys: Pde1DSystem>(
         t_n = t_np1;
         bc_n_lo = bc_np1_lo;
         bc_n_hi = bc_np1_hi;
-        lu_n.copy_from_slice(&lu_next);
-        r_n.copy_from_slice(&r_next);
+        lu_n.copy_from_slice(lu_next);
+        r_n.copy_from_slice(r_next);
     }
     let _ = (bc_n_lo, bc_n_hi);
 }
@@ -1045,20 +1291,29 @@ impl<Sys: Pde1DSystem> Component<[f64; 2]> for Pde1DComponent<Sys> {
             eval_pde_1d_scalar(&*self.system, local_params, x, &self.config, out);
             return true;
         }
-        let mut dual_p: Vec<Dual> = local_params.iter().map(|&v| Dual::constant(v)).collect();
-        let mut dual_out = vec![Dual::constant(0.0); m];
-        for j in 0..k {
-            dual_p[j] = Dual::variable(local_params[j]);
-            eval_pde_1d_scalar(&*self.system, &dual_p, x, &self.config, &mut dual_out);
-            let col = &mut jac_col_major[j * m..(j + 1) * m];
-            for i in 0..m {
-                if j == 0 {
-                    out[i] = dual_out[i].re;
+        with_pde_dual_io(|io| {
+            io.dual_p.clear();
+            io.dual_p.extend(local_params.iter().map(|&v| Dual::constant(v)));
+            io.dual_out.resize(m, Dual::constant(0.0));
+            for j in 0..k {
+                io.dual_p[j] = Dual::variable(local_params[j]);
+                eval_pde_1d_scalar(
+                    &*self.system,
+                    &io.dual_p,
+                    x,
+                    &self.config,
+                    &mut io.dual_out[..m],
+                );
+                let col = &mut jac_col_major[j * m..(j + 1) * m];
+                for i in 0..m {
+                    if j == 0 {
+                        out[i] = io.dual_out[i].re;
+                    }
+                    col[i] = io.dual_out[i].eps;
                 }
-                col[i] = dual_out[i].eps;
+                io.dual_p[j] = Dual::constant(local_params[j]);
             }
-            dual_p[j] = Dual::constant(local_params[j]);
-        }
+        });
         true
     }
 
@@ -1072,13 +1327,26 @@ impl<Sys: Pde1DSystem> Component<[f64; 2]> for Pde1DComponent<Sys> {
 // 2D Spatial Peaceman-Rachford ADI PDE Solver & Component<[f64; 3]>
 // ============================================================================
 
-#[expect(clippy::too_many_lines, reason = "Peaceman-Rachford ADI two-sweep time marching with Fairweather-Mitchell boundary coupling and bicubic-Hermite interpolation")]
-fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
+fn eval_pde_2d_scalar<S: PdeScratchScalar, Sys: Pde2DSystem>(
     sys: &Sys,
     params: &[S],
     queries: &[[f64; 3]],
     config: &Pde2DConfig,
     out: &mut [S],
+) {
+    S::with_pde_2d_scratch(|ws| {
+        eval_pde_2d_scalar_with_scratch(sys, params, queries, config, out, ws);
+    });
+}
+
+#[expect(clippy::too_many_lines, reason = "Peaceman-Rachford ADI two-sweep time marching with Fairweather-Mitchell boundary coupling and bicubic-Hermite interpolation")]
+fn eval_pde_2d_scalar_with_scratch<S: Scalar, Sys: Pde2DSystem>(
+    sys: &Sys,
+    params: &[S],
+    queries: &[[f64; 3]],
+    config: &Pde2DConfig,
+    out: &mut [S],
+    ws: &mut Pde2DScratch<S>,
 ) {
     let m = queries.len();
     if m == 0 {
@@ -1143,11 +1411,43 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
     } else {
         (y_max - y_min) / ((ny - 1) as f64)
     };
-    let x_grid: Vec<f64> = (0..nx).map(|ix| (ix as f64) * dx + x_min).collect();
-    let y_grid: Vec<f64> = (0..ny).map(|iy| (iy as f64) * dy + y_min).collect();
+    let Pde2DScratch {
+        x_grid,
+        y_grid,
+        order,
+        u_curr,
+        u_prev,
+        u_star,
+        ly_u,
+        lx_u,
+        r_n,
+        du_prev,
+        du_curr,
+        col_buf,
+        col_op,
+        col_out,
+        row_rhs,
+        row_out,
+        g_lo_col,
+        g_hi_col,
+        ly_g_lo,
+        ly_g_hi,
+        xbc_np1_rows,
+        ybc_np1_cols,
+        factor_x,
+        factor_y,
+    } = ws;
+
+    x_grid.clear();
+    x_grid.extend((0..nx).map(|ix| (ix as f64) * dx + x_min));
+    y_grid.clear();
+    y_grid.extend((0..ny).map(|iy| (iy as f64) * dy + y_min));
 
     let t_tol = 1e-12 * t0.abs().max(1.0);
-    let mut order: Vec<usize> = Vec::with_capacity(m);
+    order.clear();
+    if order.capacity() < m {
+        order.reserve(m - order.capacity());
+    }
     let mut t_max = t0;
     for (i, &[xq, yq, tq]) in queries.iter().enumerate() {
         if !xq.is_finite()
@@ -1174,7 +1474,7 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
     let half = S::constant(0.5);
     let two = S::constant(2.0);
 
-    let mut u_curr = vec![z; n_tot];
+    u_curr.resize(n_tot, z);
     for (iy, &yv) in y_grid.iter().enumerate() {
         let row = iy * nx;
         for (ix, &xv) in x_grid.iter().enumerate() {
@@ -1208,7 +1508,7 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
     let mut q_cursor = 0_usize;
     while q_cursor < order.len() && queries[order[q_cursor]][2] <= t0 + t_tol {
         let qi = order[q_cursor];
-        out[qi] = interp_spatial(&u_curr, queries[qi][0], queries[qi][1]);
+        out[qi] = interp_spatial(u_curr, queries[qi][0], queries[qi][1]);
         q_cursor += 1;
     }
     if q_cursor >= order.len() {
@@ -1229,30 +1529,28 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
     let tau_s = S::constant(tau);
     let inv_h = S::constant(1.0 / h);
 
-    let mut u_prev = vec![z; n_tot];
-    let mut u_star = vec![z; n_tot];
-    let mut ly_u = vec![z; n_tot];
-    let mut lx_u = vec![z; n_tot];
-    let mut r_n = vec![z; n_tot];
-    let mut du_prev = vec![z; n_tot];
-    let mut du_curr = vec![z; n_tot];
+    u_prev.resize(n_tot, z);
+    u_star.resize(n_tot, z);
+    ly_u.resize(n_tot, z);
+    lx_u.resize(n_tot, z);
+    r_n.resize(n_tot, z);
+    du_prev.resize(n_tot, z);
+    du_curr.resize(n_tot, z);
 
-    let mut col_buf = vec![z; ny];
-    let mut col_op = vec![z; ny];
-    let mut col_out = vec![z; ny];
-    let mut row_rhs = vec![z; nx];
-    let mut row_out = vec![z; nx];
-    let mut g_lo_col = vec![z; ny];
-    let mut g_hi_col = vec![z; ny];
-    let mut ly_g_lo = vec![z; ny];
-    let mut ly_g_hi = vec![z; ny];
-    let mut xbc_np1_rows: Vec<(PdeBoundary<S>, PdeBoundary<S>)> =
-        vec![(PdeBoundary::Periodic, PdeBoundary::Periodic); ny];
-    let mut ybc_np1_cols: Vec<(PdeBoundary<S>, PdeBoundary<S>)> =
-        vec![(PdeBoundary::Periodic, PdeBoundary::Periodic); nx];
+    col_buf.resize(ny, z);
+    col_op.resize(ny, z);
+    col_out.resize(ny, z);
+    row_rhs.resize(nx, z);
+    row_out.resize(nx, z);
+    g_lo_col.resize(ny, z);
+    g_hi_col.resize(ny, z);
+    ly_g_lo.resize(ny, z);
+    ly_g_hi.resize(ny, z);
+    xbc_np1_rows.resize(ny, (PdeBoundary::Periodic, PdeBoundary::Periodic));
+    ybc_np1_cols.resize(nx, (PdeBoundary::Periodic, PdeBoundary::Periodic));
 
-    let mut factor_x = TridiagFactor::<S>::new(nx);
-    let mut factor_y = TridiagFactor::<S>::new(ny);
+    factor_x.resize(nx);
+    factor_y.resize(ny);
 
     let eval_full_du = |t_val: f64,
                         u_in: &[S],
@@ -1300,13 +1598,13 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
     let mut t_n = t0;
     eval_full_du(
         t_n,
-        &u_curr,
-        &mut lx_u,
-        &mut ly_u,
-        &mut r_n,
-        &mut du_curr,
-        &mut col_buf,
-        &mut col_op,
+        u_curr,
+        lx_u,
+        ly_u,
+        r_n,
+        du_curr,
+        col_buf,
+        col_op,
     );
 
     for step in 0..n_steps {
@@ -1315,8 +1613,8 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
         let t_half_s = S::constant(t_half);
         let t_np1_s = S::constant(t_np1);
 
-        u_prev.copy_from_slice(&u_curr);
-        du_prev.copy_from_slice(&du_curr);
+        u_prev.copy_from_slice(u_curr);
+        du_prev.copy_from_slice(du_curr);
 
         for (iy, &yv) in y_grid.iter().enumerate() {
             xbc_np1_rows[iy] = sys.x_boundaries(yv, t_np1_s, params);
@@ -1341,24 +1639,24 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
             .any(|b| matches!(b.1, PdeBoundary::Dirichlet(_)));
         if has_dir_x_lo {
             eval_1d_op(
-                &g_lo_col,
+                g_lo_col,
                 dy,
                 diff_y,
                 adv_y,
                 ybc_np1_cols[0].0,
                 ybc_np1_cols[0].1,
-                &mut ly_g_lo,
+                ly_g_lo,
             );
         }
         if has_dir_x_hi {
             eval_1d_op(
-                &g_hi_col,
+                g_hi_col,
                 dy,
                 diff_y,
                 adv_y,
                 ybc_np1_cols[nx - 1].0,
                 ybc_np1_cols[nx - 1].1,
-                &mut ly_g_hi,
+                ly_g_hi,
             );
         }
 
@@ -1383,8 +1681,8 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
                 *rhs_cell = tau_s * (ly_u[idx] + r_n[idx]) + u_prev[idx];
             }
             factor_x.prepare(nx, dx, tau, diff_x, adv_x, (xbc_lo, xbc_hi));
-            factor_x.solve(nx, &mut row_rhs, &mut row_out);
-            u_star[r_off..r_off + nx].copy_from_slice(&row_out);
+            factor_x.solve(nx, row_rhs, row_out);
+            u_star[r_off..r_off + nx].copy_from_slice(row_out);
         }
 
         // Evaluate L_x u* on each row for Half-step 2 RHS
@@ -1412,7 +1710,7 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
                 col_buf[iy] = tau_s * (lx_u[idx] + r_extrap) + u_star[idx];
             }
             factor_y.prepare(ny, dy, tau, diff_y, adv_y, (ybc_lo, ybc_hi));
-            factor_y.solve(ny, &mut col_buf, &mut col_out);
+            factor_y.solve(ny, col_buf, col_out);
             for iy in 0..ny {
                 u_curr[iy * nx + ix] = col_out[iy];
             }
@@ -1438,13 +1736,13 @@ fn eval_pde_2d_scalar<S: Scalar, Sys: Pde2DSystem>(
 
         eval_full_du(
             t_np1,
-            &u_curr,
-            &mut lx_u,
-            &mut ly_u,
-            &mut r_n,
-            &mut du_curr,
-            &mut col_buf,
-            &mut col_op,
+            u_curr,
+            lx_u,
+            ly_u,
+            r_n,
+            du_curr,
+            col_buf,
+            col_op,
         );
         // Keep Dirichlet boundary slopes consistent for temporal Hermite interpolation
         for (iy, &(xlo, xhi)) in xbc_np1_rows.iter().enumerate() {
@@ -1672,20 +1970,29 @@ impl<Sys: Pde2DSystem> Component<[f64; 3]> for Pde2DComponent<Sys> {
             eval_pde_2d_scalar(&*self.system, local_params, x, &self.config, out);
             return true;
         }
-        let mut dual_p: Vec<Dual> = local_params.iter().map(|&v| Dual::constant(v)).collect();
-        let mut dual_out = vec![Dual::constant(0.0); m];
-        for j in 0..k {
-            dual_p[j] = Dual::variable(local_params[j]);
-            eval_pde_2d_scalar(&*self.system, &dual_p, x, &self.config, &mut dual_out);
-            let col = &mut jac_col_major[j * m..(j + 1) * m];
-            for i in 0..m {
-                if j == 0 {
-                    out[i] = dual_out[i].re;
+        with_pde_dual_io(|io| {
+            io.dual_p.clear();
+            io.dual_p.extend(local_params.iter().map(|&v| Dual::constant(v)));
+            io.dual_out.resize(m, Dual::constant(0.0));
+            for j in 0..k {
+                io.dual_p[j] = Dual::variable(local_params[j]);
+                eval_pde_2d_scalar(
+                    &*self.system,
+                    &io.dual_p,
+                    x,
+                    &self.config,
+                    &mut io.dual_out[..m],
+                );
+                let col = &mut jac_col_major[j * m..(j + 1) * m];
+                for i in 0..m {
+                    if j == 0 {
+                        out[i] = io.dual_out[i].re;
+                    }
+                    col[i] = io.dual_out[i].eps;
                 }
-                col[i] = dual_out[i].eps;
+                io.dual_p[j] = Dual::constant(local_params[j]);
             }
-            dual_p[j] = Dual::constant(local_params[j]);
-        }
+        });
         true
     }
 
