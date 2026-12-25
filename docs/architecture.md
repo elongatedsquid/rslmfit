@@ -11,7 +11,7 @@ Every module, compiler layer, solver backend, statistical inference engine, and 
 | Models, Baselines, 2D Deconv, GPs, Global & ODR | [models-multioutput-global.md](architecture/models-multioutput-global.md) — 11 `models/*`, `baseline`, `ode`, `pde`, `deconv2d`, `gp`, `multi_output`, `global`, `odr` |
 | Objectives, Auto-Smoothing & 12 Solver Backends | [objectives-and-solvers.md](architecture/objectives-and-solvers.md) — `objective`, `smoothing`, `solver`, `solvers/common`, 12 solvers |
 | Inference, Profile Likelihood, MCMC/NUTS & Selection | [inference-sampling-selection.md](architecture/inference-sampling-selection.md) — `report`, `confidence`, `bootstrap`, `mcmc`, `nuts`, `model_selection` |
-| Batch Execution, Test Suites & Fuzzing | [batch-and-tests.md](architecture/batch-and-tests.md) — `batch` (`rayon` thread-local `EvalScratch`), 33 integration suites, & dual-runner fuzzing (`crates/rslmfit-fuzz-harnesses` + `fuzz/`) |
+| Batch Execution, Tests, Fuzzing & Profiling | [batch-and-tests.md](architecture/batch-and-tests.md) — `batch` (`rayon` thread-local `EvalScratch`), 33 integration suites, dual-runner fuzzing (`crates/rslmfit-fuzz-harnesses` + `fuzz/`), & 6-target `perf`/`heaptrack` stress benchmarks (`benches/` + `scripts/profile.sh`) |
 
 ## End-to-End Runtime Execution Flows
 
@@ -65,10 +65,11 @@ flowchart TD
         MSEL["model_selection.rs (compare_models AIC/AICc/BIC · deviance-aware cross_validate KFold/LOO)"]
     end
 
-    subgraph FUZZ["6. Dual-Runner Verification & Fuzzing"]
+    subgraph FUZZ["6. Dual-Runner Verification, Fuzzing & Profiling"]
         FHOOK["fuzz_internals.rs (opt-in fuzz-internals hidden white-box math hooks)"]
         FHARN["crates/rslmfit-fuzz-harnesses (Two-Regime Unstructured targets t01..t12 across Layers 1-6 · ALL_TARGETS · model_gen · stable arbtest & isolated zero_alloc_fuzz)"]
         FCFUZZ["fuzz/ (excluded nightly cargo-fuzz / libFuzzer 12-binary workspace incl. isolated tape_zero_alloc)"]
+        BENCH["benches/ + scripts/profile.sh (6 harness=false profiling targets · zero_alloc_stress CountingAlloc · perf & heaptrack runner)"]
     end
 
     subgraph DEPS["External Dependencies"]

@@ -1,6 +1,6 @@
-# Batch Execution, Integration Test Suites & Dual-Runner Fuzzing — Subsystem Map
+# Batch Execution, Integration Test Suites, Fuzzing & Profiling — Subsystem Map
 
-Covers `batch.rs` (high-throughput parallel fitting via `rayon` with thread-local `EvalScratch` reuse), the 33 deterministic integration test suites under `tests/`, and the single-source dual-runner (`arbtest` on stable `cargo test` + `cargo-fuzz` / `libFuzzer` on nightly) structure-aware and differential fuzzing workspace (`src/fuzz_internals.rs`, `crates/rslmfit-fuzz-harnesses`, and `fuzz/`).
+Covers `batch.rs` (high-throughput parallel fitting via `rayon` with thread-local `EvalScratch` reuse), the 33 deterministic integration test suites under `tests/`, the single-source dual-runner (`arbtest` on stable `cargo test` + `cargo-fuzz` / `libFuzzer` on nightly) structure-aware and differential fuzzing workspace (`src/fuzz_internals.rs`, `crates/rslmfit-fuzz-harnesses`, and `fuzz/`), and the 6-target `perf`/`heaptrack` benchmark and zero-allocation verification suite (`benches/` + `scripts/profile.sh`).
 
 ```mermaid
 flowchart TD
@@ -38,12 +38,26 @@ flowchart TD
         LIBF["Nightly Runner: fuzz/fuzz_targets/*.rs (12 excluded cargo-fuzz / libFuzzer binaries)"]
     end
 
+    subgraph PROF["Profiling & Zero-Allocation Stress Suite (benches/ & scripts/profile.sh)"]
+        BCOM["benches/common/mod.rs (SplitMix64 RNG · Scale CLI · BenchRunner · synthetic fixtures)"]
+        BZA["zero_alloc_stress (CountingAlloc STRICT=0 tape/model/operator guards + ODE/PDE/FFT audit)"]
+        BMOD["models_and_operators · solvers_and_smoothing · ode_pde_deconv_gp · specialized_fits · inference_and_sampling"]
+        PSH["scripts/profile.sh (profile=profiling + frame-pointers · perf record/report · heaptrack + heaptrack_print · target/profiling-reports/SUMMARY.md)"]
+    end
+
     CFG --> FB --> TAPE
     CFG --> FBH --> TAPE
     CFG --> FBP --> TAPE
     FB --> SLV
     FBH --> SLV
     FBP --> SLV
+
+    BCOM --> BZA
+    BCOM --> BMOD
+    BZA -.->|"audits zero-alloc"| TAPE
+    BMOD -.->|"stresses CPU & heap"| SLV
+    PSH --> BZA
+    PSH --> BMOD
 
     T_CORE -.->|"verifies"| TAPE
     T_SLV -.->|"verifies"| SLV
