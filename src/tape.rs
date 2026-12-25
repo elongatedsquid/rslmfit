@@ -41,6 +41,16 @@ pub(crate) enum TapeOp {
     },
 }
 
+/// Pre-resolved derived quantity specification stored on [`CompiledModel`] so
+/// [`CompiledModel::compute_derived_values`] runs with zero `format!()` or
+/// `HashMap` lookups per `FitReport`.
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledDerivedSpec {
+    pub(crate) full_name: String,
+    pub(crate) param_indices: Vec<usize>,
+    pub(crate) spec: crate::component::DerivedSpec,
+}
+
 /// Flat, compiled, `Send + Sync` model tape ready for zero-allocation evaluation,
 /// Jacobian assembly, `Jet2` geodesic acceleration, and parallel batch fitting.
 #[derive(Debug, Clone)]
@@ -58,6 +68,8 @@ where
     /// True when the top-level expression is purely additive/subtractive over leaves
     /// (enables exact VarPro linear-parameter projection in Phase 2).
     pub(crate) is_additive: bool,
+    /// Pre-resolved component derived specifications (deduplicated left-to-right).
+    pub(crate) derived_specs: Vec<CompiledDerivedSpec>,
 }
 
 impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
@@ -117,6 +129,35 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
             });
         }
 
+        // Pre-resolve derived specs once at compile time so `build_report` avoids
+        // per-fit `format!()` and `HashMap` lookups across batch/bootstrap/MultiStart runs.
+        let mut derived_specs = Vec::new();
+        let mut seen_derived = std::collections::HashSet::new();
+        for leaf in &leaves {
+            for bspec in leaf.component.bound_derived_specs() {
+                if !seen_derived.insert(bspec.full_name.clone()) {
+                    continue;
+                }
+                let mut param_indices = Vec::with_capacity(bspec.param_names.len());
+                let mut ok = true;
+                for pname in &bspec.param_names {
+                    if let Some(pi) = mapping.index_of(pname) {
+                        param_indices.push(pi);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    derived_specs.push(CompiledDerivedSpec {
+                        full_name: bspec.full_name,
+                        param_indices,
+                        spec: bspec.spec,
+                    });
+                }
+            }
+        }
+
         Ok(Self {
             source_model: model.clone(),
             source_params: params.clone(),
@@ -126,6 +167,7 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
             n_regs: max_regs.max(1),
             max_leaf_params: max_leaf_params.max(1),
             is_additive,
+            derived_specs,
         })
     }
 
@@ -184,25 +226,16 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
         covariance: &nalgebra::DMatrix<f64>,
     ) -> std::collections::BTreeMap<String, crate::report::DerivedValue> {
         let mut derived = std::collections::BTreeMap::new();
+        if self.derived_specs.is_empty() {
+            return derived;
+        }
         let mut local_vals = Vec::new();
         let mut local_grad = Vec::new();
-        let mut param_indices = Vec::new();
-        for bspec in self.all_bound_derived_specs() {
-            let k = bspec.param_names.len();
-            param_indices.clear();
-            for pname in &bspec.param_names {
-                let Some(pi) = self.mapping.index_of(pname) else {
-                    param_indices.clear();
-                    break;
-                };
-                param_indices.push(pi);
-            }
-            if param_indices.len() != k && k > 0 {
-                continue;
-            }
+        for bspec in &self.derived_specs {
+            let k = bspec.param_indices.len();
             local_vals.resize(k, 0.0);
             local_grad.resize(k, 0.0);
-            for (slot, &pi) in param_indices.iter().enumerate() {
+            for (slot, &pi) in bspec.param_indices.iter().enumerate() {
                 local_vals[slot] = theta[pi];
             }
             let val = (bspec.spec.eval)(&local_vals);
@@ -210,14 +243,14 @@ impl<X: Copy + Send + Sync + 'static> CompiledModel<X> {
             (bspec.spec.grad)(&local_vals, &mut local_grad);
             let mut var_g = 0.0_f64;
             for a in 0..k {
-                let pa = param_indices[a];
+                let pa = bspec.param_indices[a];
                 for b in 0..k {
-                    let pb = param_indices[b];
+                    let pb = bspec.param_indices[b];
                     var_g += (local_grad[a] * local_grad[b]) * covariance[(pa, pb)];
                 }
             }
             derived.insert(
-                bspec.full_name,
+                bspec.full_name.clone(),
                 crate::report::DerivedValue {
                     value: val,
                     stderr: var_g.max(0.0).sqrt(),

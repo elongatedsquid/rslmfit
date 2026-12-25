@@ -269,6 +269,14 @@ impl TrustRegionLm {
         } else {
             DVector::<f64>::zeros(0)
         };
+        let mut qt_rhs = if use_qr {
+            DVector::<f64>::zeros(n_rows + p)
+        } else {
+            DVector::<f64>::zeros(0)
+        };
+        let mut v_step = DVector::<f64>::zeros(p);
+        let mut a_step_buf = DVector::<f64>::zeros(p);
+        let mut dphi = DVector::<f64>::zeros(p);
 
         // Optional Dennis-Gay-Welsch (NL2SOL) residual-curvature matrix S_k
         let mut s_curv = DMatrix::<f64>::zeros(p, p);
@@ -504,7 +512,7 @@ impl TrustRegionLm {
                     break;
                 }
 
-                let (v_step, maybe_a_step) = if use_qr {
+                let has_a_step = if use_qr {
                     let sqrt_lam = lambda.sqrt();
                     for c in 0..p {
                         let inv_dc = 1.0 / diag_scale[c];
@@ -524,30 +532,28 @@ impl TrustRegionLm {
 
                     let qr = aug_mat.clone().qr();
                     let r_tri = qr.r();
-                    let mut qt_rhs = aug_rhs.clone();
+                    qt_rhs.copy_from(&aug_rhs);
                     qr.q_tr_mul(&mut qt_rhs);
-                    let qt_top = qt_rhs.rows(0, p).into_owned();
-                    let v_hat_opt = r_tri.solve_upper_triangular(&qt_top).filter(|v| {
-                        v.iter().all(|x| x.is_finite())
-                    });
-                    let Some(v_hat) = v_hat_opt else {
+                    v_step.copy_from(&qt_rhs.rows(0, p));
+                    if !r_tri.rows(0, p).solve_upper_triangular_mut(&mut v_step)
+                        || !v_step.iter().all(|x| x.is_finite())
+                    {
                         lambda *= nu;
                         nu *= 2.0;
                         continue;
-                    };
-                    let mut v_s = v_hat;
+                    }
                     for j in 0..p {
-                        v_s[j] /= diag_scale[j];
+                        v_step[j] /= diag_scale[j];
                     }
 
-                    let mut a_s_opt = None;
+                    let mut got_a = false;
                     if self.geodesic_acceleration
                         && !used_broyden
                         && problem.objective == Objective::LeastSquares
                         && problem.loss.is_linear()
                         && prior_zero_d2
                         && let Ok(Some(_)) =
-                            compiled.eval_directional_d2(scratch, problem.x, &phi, v_s.as_slice())
+                            compiled.eval_directional_d2(scratch, problem.x, &phi, v_step.as_slice())
                     {
                         nfev += 1;
                         let f_vv = &scratch.fd_plus[..m];
@@ -571,16 +577,16 @@ impl TrustRegionLm {
                                 aug_rhs[m + r] = 0.0;
                             }
                             qr.q_tr_mul(&mut aug_rhs);
-                            let qt_a = aug_rhs.rows(0, p).into_owned();
-                            if let Some(mut a_step) = r_tri.solve_upper_triangular(&qt_a) {
+                            a_step_buf.copy_from(&aug_rhs.rows(0, p));
+                            if r_tri.rows(0, p).solve_upper_triangular_mut(&mut a_step_buf) {
                                 for j in 0..p {
-                                    a_step[j] /= diag_scale[j];
+                                    a_step_buf[j] /= diag_scale[j];
                                 }
-                                a_s_opt = Some(a_step);
+                                got_a = true;
                             }
                         }
                     }
-                    (v_s, a_s_opt)
+                    got_a
                 } else {
                     for r in 0..p {
                         let inv_dr = 1.0 / diag_scale[r];
@@ -604,13 +610,13 @@ impl TrustRegionLm {
                         nu *= 2.0;
                         continue;
                     };
-                    let mut v_s = v_hat;
+                    v_step.copy_from(&v_hat);
                     for j in 0..p {
-                        v_s[j] /= diag_scale[j];
+                        v_step[j] /= diag_scale[j];
                     }
 
                     // If large_residual curvature caused non-descent, fall back to pure Gauss-Newton
-                    if self.large_residual && v_s.dot(&grad) <= 0.0 {
+                    if self.large_residual && v_step.dot(&grad) <= 0.0 {
                         for r in 0..p {
                             let inv_dr = 1.0 / diag_scale[r];
                             for c in 0..p {
@@ -627,13 +633,13 @@ impl TrustRegionLm {
                             nu *= 2.0;
                             continue;
                         };
-                        v_s = v_gn;
+                        v_step.copy_from(&v_gn);
                         for j in 0..p {
-                            v_s[j] /= diag_scale[j];
+                            v_step[j] /= diag_scale[j];
                         }
                     }
 
-                    let mut a_s_opt = None;
+                    let mut got_a = false;
                     if self.geodesic_acceleration
                         && !used_broyden
                         && !self.large_residual
@@ -641,7 +647,7 @@ impl TrustRegionLm {
                         && problem.loss.is_linear()
                         && prior_zero_d2
                         && let Ok(Some(_)) =
-                            compiled.eval_directional_d2(scratch, problem.x, &phi, v_s.as_slice())
+                            compiled.eval_directional_d2(scratch, problem.x, &phi, v_step.as_slice())
                     {
                         nfev += 1;
                         let f_vv = &scratch.fd_plus[..m];
@@ -687,26 +693,27 @@ impl TrustRegionLm {
                             true
                         };
                         if rhs_ok
-                            && let Ok(mut a_step) = svd.solve(&rhs_a, 1e-14)
+                            && let Ok(a_hat) = svd.solve(&rhs_a, 1e-14)
                         {
+                            a_step_buf.copy_from(&a_hat);
                             for j in 0..p {
-                                a_step[j] /= diag_scale[j];
+                                a_step_buf[j] /= diag_scale[j];
                             }
-                            a_s_opt = Some(a_step);
+                            got_a = true;
                         }
                     }
-                    (v_s, a_s_opt)
+                    got_a
                 };
 
-                let mut dphi = v_step.clone();
-                if let Some(a_step) = maybe_a_step {
+                dphi.copy_from(&v_step);
+                if has_a_step {
                     // Scale-invariant trust-region metric gate ||D a||_2 / ||D v||_2 <= max_accel_ratio
                     // (Transtrum & Sethna 2012, Eq. 15).
                     let mut dv_sq = 0.0_f64;
                     let mut da_sq = 0.0_f64;
                     for j in 0..p {
                         let dv = diag_scale[j] * v_step[j];
-                        let da = diag_scale[j] * a_step[j];
+                        let da = diag_scale[j] * a_step_buf[j];
                         dv_sq += dv * dv;
                         da_sq += da * da;
                     }
@@ -716,7 +723,7 @@ impl TrustRegionLm {
                         && a_norm.is_finite()
                         && (a_norm / v_norm) <= self.max_accel_ratio
                     {
-                        dphi += a_step;
+                        dphi += &a_step_buf;
                     }
                 }
 

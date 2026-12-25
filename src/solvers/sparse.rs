@@ -72,12 +72,18 @@ impl SparseJacobian {
 
     /// Compute $y = J x$ in $O(\text{nnz})$.
     pub fn matvec(&self, x: &[f64], y_out: &mut [f64]) {
-        for (i, yi) in y_out.iter_mut().enumerate().take(self.nrows) {
-            let start = self.row_ptr[i];
-            let end = self.row_ptr[i + 1];
+        for (yi, win) in y_out
+            .iter_mut()
+            .zip(self.row_ptr.windows(2))
+            .take(self.nrows)
+        {
+            let (start, end) = (win[0], win[1]);
             let mut acc = 0.0_f64;
-            for idx in start..end {
-                acc += self.values[idx] * x[self.col_idx[idx]];
+            for (&val, &col) in self.values[start..end]
+                .iter()
+                .zip(&self.col_idx[start..end])
+            {
+                acc += val * x[col];
             }
             *yi = acc;
         }
@@ -86,15 +92,16 @@ impl SparseJacobian {
     /// Compute $x = J^T y$ in $O(\text{nnz})$.
     pub fn t_matvec(&self, y: &[f64], x_out: &mut [f64]) {
         x_out.fill(0.0);
-        for (i, &yi) in y.iter().enumerate().take(self.nrows) {
+        for (&yi, win) in y.iter().zip(self.row_ptr.windows(2)).take(self.nrows) {
             if yi == 0.0 {
                 continue;
             }
-            let start = self.row_ptr[i];
-            let end = self.row_ptr[i + 1];
-            for idx in start..end {
-                let c = self.col_idx[idx];
-                x_out[c] += self.values[idx] * yi;
+            let (start, end) = (win[0], win[1]);
+            for (&val, &col) in self.values[start..end]
+                .iter()
+                .zip(&self.col_idx[start..end])
+            {
+                x_out[col] += val * yi;
             }
         }
     }

@@ -53,6 +53,7 @@ fn scratch_for_mapping(mapping: &ParamMapping) -> EvalScratch {
         n_regs: 0,
         max_leaf_params: 0,
         is_additive: true,
+        derived_specs: Vec::new(),
     };
     EvalScratch::new(&dummy_compiled, 0)
 }
