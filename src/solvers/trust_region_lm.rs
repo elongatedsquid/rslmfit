@@ -30,9 +30,11 @@ use crate::solvers::PoissonFisher;
 use crate::solvers::common::{
     add_priors_to_normal_eqs, assemble_normal_equations, assemble_problem_weighted_system,
     build_report, eval_problem_cost, is_step_converged, prior_row_count, priors_are_quadratic,
-    scaled_gradient_cos_norm,
 };
 use crate::tape::{CompiledModel, EvalScratch};
+
+/// Minimum fraction of the current distance to a finite bound that one step must preserve.
+const BOUNDARY_STEP_ETA: f64 = 0.1;
 
 /// Trust-Region Levenberg-Marquardt optimizer.
 #[derive(Clone)]
@@ -348,7 +350,12 @@ impl TrustRegionLm {
                         // swamp `sqrt(lambda)` even at the `1e-15` damping floor.
                         diag_scale[j] = diag_scale[j].max(col_norm).min(col_norm * 1e6);
                     }
-                    if c > 1e-300 && col_norm > 1e-300 {
+                    if c > 1e-300
+                        && col_norm > 1e-300
+                        && !compiled
+                            .mapping()
+                            .is_free_active_bound_kkt(j, phi[j], grad[j])
+                    {
                         max_cos = max_cos.max(grad[j].abs() / (col_norm * r_norm));
                     }
                 }
@@ -443,6 +450,8 @@ impl TrustRegionLm {
                     prev_grad.copy_from(&grad);
                 }
 
+                let r_norm = if c > 1e-300 { (2.0 * c).sqrt() } else { 0.0 };
+                let mut gc = 0.0_f64;
                 for j in 0..p {
                     let col_norm = h_mat[(j, j)].max(0.0).sqrt();
                     if iter == 0 {
@@ -455,8 +464,15 @@ impl TrustRegionLm {
                         // swamp `sqrt(lambda)` even at the `1e-15` damping floor.
                         diag_scale[j] = diag_scale[j].max(col_norm).min(col_norm * 1e6);
                     }
+                    if c > 1e-300
+                        && col_norm > 1e-300
+                        && !compiled
+                            .mapping()
+                            .is_free_active_bound_kkt(j, phi[j], grad[j])
+                    {
+                        gc = gc.max(grad[j].abs() / (col_norm * r_norm));
+                    }
                 }
-                let gc = scaled_gradient_cos_norm(grad.as_slice(), &h_mat, c);
                 (c, gc)
             };
 
@@ -727,6 +743,14 @@ impl TrustRegionLm {
                     }
                 }
 
+                // Fraction-to-the-boundary: never jump into the saturated tail of a bound
+                // transform, where d theta / d phi underflows and the parameter is lost.
+                let truncated = compiled.mapping().clip_step_to_boundary(
+                    &phi,
+                    dphi.as_mut_slice(),
+                    BOUNDARY_STEP_ETA,
+                );
+
                 if is_step_converged(dphi.as_slice(), &phi, self.xtol) {
                     termination = TerminationReason::StepTolerance;
                     accepted = true;
@@ -753,15 +777,30 @@ impl TrustRegionLm {
                 };
                 let actual_red = cost - cost_try;
 
-                // Evaluate trust-region predicted reduction on the Gauss-Newton velocity
-                // step `v_step` (guaranteed strictly positive whenever grad != 0, per
-                // Transtrum & Sethna 2012).
+                // Evaluate trust-region predicted reduction: on unclipped steps use the
+                // Gauss-Newton velocity `v_step` (strictly positive whenever grad != 0); on
+                // boundary-clipped steps evaluate the exact quadratic reduction along `dphi`.
                 let mut pred_red = 0.0_f64;
-                for j in 0..p {
-                    let d2 = (diag_scale[j] * diag_scale[j]).max(1e-60);
-                    pred_red += v_step[j] * (lambda * d2 * v_step[j] + grad[j]);
+                if truncated {
+                    let g_dot_d: f64 = (0..p).map(|j| grad[j] * dphi[j]).sum();
+                    let j_d_sq = if use_qr {
+                        let jd = &jw_mat * &dphi;
+                        jd.norm_squared()
+                    } else {
+                        let hd = &h_mat * &dphi;
+                        dphi.dot(&hd)
+                    };
+                    pred_red = g_dot_d - 0.5 * j_d_sq;
+                    if pred_red <= 0.0 && g_dot_d > 0.0 {
+                        pred_red = 0.5 * g_dot_d;
+                    }
+                } else {
+                    for j in 0..p {
+                        let d2 = (diag_scale[j] * diag_scale[j]).max(1e-60);
+                        pred_red += v_step[j] * (lambda * d2 * v_step[j] + grad[j]);
+                    }
+                    pred_red *= 0.5;
                 }
-                pred_red *= 0.5;
 
                 if actual_red > 0.0 && pred_red > 0.0 {
                     let rho = actual_red / pred_red;
@@ -880,4 +919,66 @@ fn priors_have_zero_latent_d2(priors: &[Prior], mapping: &ParamMapping) -> bool 
         }
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Linear;
+    use crate::{Model, Weights};
+
+    #[test]
+    fn trust_region_lm_converges_cleanly_at_active_box_and_onesided_bounds() {
+        // True line: y = 2.0 * x + 1.0; force slope <= 0.5 (active upper bound) and
+        // intercept >= 2.0 (active lower bound) so both bounds are strictly active.
+        let x = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let y: Vec<f64> = x.iter().map(|&xi| 2.0 * xi + 1.0).collect();
+
+        // 1. Box bounds on both parameters
+        let line = Linear::new("b_");
+        let model = Model::leaf(line.clone());
+        let mut params = model.make_params().unwrap();
+        params.set(line.slope(), 0.2).unwrap().bounds(-5.0, 0.5).unwrap();
+        params
+            .set(line.intercept(), 3.0)
+            .unwrap()
+            .bounds(2.0, 20.0)
+            .unwrap();
+        let rep = model
+            .fit(&params, &x, &y)
+            .weights(Weights::Unweighted)
+            .solver(TrustRegionLm::default())
+            .run()
+            .unwrap();
+        assert!(
+            rep.converged(),
+            "expected convergence at active box bound, got {:?}",
+            rep.termination
+        );
+        assert!((rep.value(line.slope()).unwrap() - 0.5).abs() < 1e-6);
+        assert!(rep.at_boundary.iter().any(|n| n == line.slope().as_str()));
+
+        // 2. One-sided upper bound on slope
+        let mut params_one = model.make_params().unwrap();
+        params_one.set(line.slope(), 0.2).unwrap().max(0.5).unwrap();
+        params_one.set(line.intercept(), 0.0).unwrap();
+        let rep_one = model
+            .fit(&params_one, &x, &y)
+            .weights(Weights::Unweighted)
+            .solver(TrustRegionLm::default())
+            .run()
+            .unwrap();
+        assert!(
+            rep_one.converged(),
+            "expected convergence at active one-sided bound, got {:?}",
+            rep_one.termination
+        );
+        assert!((rep_one.value(line.slope()).unwrap() - 0.5).abs() < 1e-6);
+        assert!(
+            rep_one
+                .at_boundary
+                .iter()
+                .any(|n| n == line.slope().as_str())
+        );
+    }
 }

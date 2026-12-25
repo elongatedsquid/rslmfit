@@ -838,7 +838,7 @@ impl BoundTransform {
                 } else {
                     phi.exp().ln_1p()
                 };
-                phi < -35.0 && u <= 1e-12 * a.abs().max(1.0)
+                u <= 1e-7 * a.abs().max(1.0)
             }
             Self::Upper(b) => {
                 let m = -phi;
@@ -849,11 +849,26 @@ impl BoundTransform {
                 } else {
                     m.exp().ln_1p()
                 };
-                phi > 35.0 && u <= 1e-12 * b.abs().max(1.0)
+                u <= 1e-7 * b.abs().max(1.0)
             }
             Self::Box { .. } => {
                 let s = sigmoid(phi);
                 s < 1e-7 || s > 1.0 - 1e-7
+            }
+        }
+    }
+
+    /// True if `phi` is pinned against a finite bound and the descent direction `neg_grad`
+    /// (`-dE/dphi`, which shares sign with `-dE/dtheta` since `dtheta/dphi > 0`) points into
+    /// or along that bound (KKT-optimal active bound).
+    pub(crate) fn is_active_bound_kkt(self, phi: f64, neg_grad: f64) -> bool {
+        match self {
+            Self::Unconstrained => false,
+            Self::Lower(_) => self.is_at_boundary(phi) && neg_grad <= 0.0,
+            Self::Upper(_) => self.is_at_boundary(phi) && neg_grad >= 0.0,
+            Self::Box { .. } => {
+                let s = sigmoid(phi);
+                (s < 1e-7 && neg_grad <= 0.0) || (s > 1.0 - 1e-7 && neg_grad >= 0.0)
             }
         }
     }
@@ -905,6 +920,23 @@ pub struct ParamMapping {
 }
 
 impl ParamMapping {
+    /// True if free parameter `free_idx` is at an active finite bound with descent direction
+    /// `neg_grad` (`-dE/dphi`) pointing into or along the bound (KKT-optimal).
+    pub(crate) fn is_free_active_bound_kkt(
+        &self,
+        free_idx: usize,
+        phi: f64,
+        neg_grad: f64,
+    ) -> bool {
+        let Some(&param_idx) = self.free_to_param.get(free_idx) else {
+            return false;
+        };
+        match self.roles.get(param_idx) {
+            Some(ParamRole::Free { transform, .. }) => transform.is_active_bound_kkt(phi, neg_grad),
+            _ => false,
+        }
+    }
+
     /// Compile a [`Parameters`] table given the ordered list of parameter names
     /// required by a model (plus any extra auxiliary parameters referenced by ties).
     pub fn compile(required_names: &[String], params: &Parameters) -> Result<Self> {
