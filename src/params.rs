@@ -759,7 +759,7 @@ impl BoundTransform {
                 let s = sigmoid(m);
                 let d1 = s;
                 let d2 = -s * (1.0 - s);
-                (b - u, d1, d2)
+                ((b - u).min(b), d1, d2)
             }
             Self::Box { min, max } => {
                 let span = max - min;
@@ -767,7 +767,7 @@ impl BoundTransform {
                 let ds = s * (1.0 - s);
                 let d1 = span * ds;
                 let d2 = span * ds * (2.0f64 * -s + 1.0);
-                (span * s + min, d1, d2)
+                ((span * s + min).clamp(min, max), d1, d2)
             }
         }
     }
