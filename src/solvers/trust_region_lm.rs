@@ -535,8 +535,12 @@ impl TrustRegionLm {
                         for i in 0..n_rows {
                             aug_mat[(i, c)] = jw_mat[(i, c)] * inv_dc;
                         }
+                        let cur_ratio = compiled.mapping().free_bound_curvature_ratio(c, phi[c]);
+                        let bound_curv = (-grad[c] * cur_ratio).max(0.0)
+                            / (diag_scale[c] * diag_scale[c]).max(1e-60);
+                        let diag_damp = (lambda + bound_curv).sqrt().max(sqrt_lam);
                         for r in 0..p {
-                            aug_mat[(n_rows + r, c)] = if r == c { sqrt_lam } else { 0.0 };
+                            aug_mat[(n_rows + r, c)] = if r == c { diag_damp } else { 0.0 };
                         }
                     }
                     for i in 0..n_rows {
@@ -614,7 +618,10 @@ impl TrustRegionLm {
                             };
                             a_mat[(r, c)] = h_rc * inv_dr / diag_scale[c];
                         }
-                        a_mat[(r, r)] += lambda;
+                        let cur_ratio = compiled.mapping().free_bound_curvature_ratio(r, phi[r]);
+                        let bound_curv = (-grad[r] * cur_ratio).max(0.0)
+                            / (diag_scale[r] * diag_scale[r]).max(1e-60);
+                        a_mat[(r, r)] += lambda + bound_curv;
                     }
 
                     if !a_mat.iter().all(|v| v.is_finite()) {
@@ -638,7 +645,10 @@ impl TrustRegionLm {
                             for c in 0..p {
                                 a_mat[(r, c)] = h_mat[(r, c)] * inv_dr / diag_scale[c];
                             }
-                            a_mat[(r, r)] += lambda;
+                            let cur_ratio = compiled.mapping().free_bound_curvature_ratio(r, phi[r]);
+                        let bound_curv = (-grad[r] * cur_ratio).max(0.0)
+                            / (diag_scale[r] * diag_scale[r]).max(1e-60);
+                        a_mat[(r, r)] += lambda + bound_curv;
                         }
                         if !a_mat.iter().all(|v| v.is_finite()) {
                             return Err(FitError::NonFiniteEvaluation);

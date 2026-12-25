@@ -858,6 +858,21 @@ impl BoundTransform {
         }
     }
 
+    /// Exact ratio `d^2 theta / d phi^2` divided by `d theta / d phi` for this bound bijection.
+    ///
+    /// Used by latent-space Gauss-Newton solvers to include the strictly-PSD transform-curvature
+    /// diagonal `max(0, -grad_j * (theta'' / theta'))` that dominates near active bounds on
+    /// large-residual problems.
+    #[inline]
+    pub(crate) fn curvature_ratio(self, phi: f64) -> f64 {
+        match self {
+            Self::Unconstrained => 0.0,
+            Self::Lower(_) => 1.0 - sigmoid(phi),
+            Self::Upper(_) => -(1.0 - sigmoid(-phi)),
+            Self::Box { .. } => 1.0 - 2.0 * sigmoid(phi),
+        }
+    }
+
     /// True if `phi` is pinned against a finite bound and the descent direction `neg_grad`
     /// (`-dE/dphi`, which shares sign with `-dE/dtheta` since `dtheta/dphi > 0`) points into
     /// or along that bound (KKT-optimal active bound).
@@ -920,6 +935,18 @@ pub struct ParamMapping {
 }
 
 impl ParamMapping {
+    /// Returns `d^2 theta / d phi^2` divided by `d theta / d phi` for free parameter `free_idx`.
+    #[inline]
+    pub(crate) fn free_bound_curvature_ratio(&self, free_idx: usize, phi: f64) -> f64 {
+        let Some(&param_idx) = self.free_to_param.get(free_idx) else {
+            return 0.0;
+        };
+        match self.roles.get(param_idx) {
+            Some(ParamRole::Free { transform, .. }) => transform.curvature_ratio(phi),
+            _ => 0.0,
+        }
+    }
+
     /// True if free parameter `free_idx` is at an active finite bound with descent direction
     /// `neg_grad` (`-dE/dphi`) pointing into or along the bound (KKT-optimal).
     pub(crate) fn is_free_active_bound_kkt(
