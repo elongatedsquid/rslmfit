@@ -155,6 +155,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CubicRegularization {
         let mut grad = DVector::<f64>::zeros(p);
         let mut scaled_grad = DVector::<f64>::zeros(p);
         let mut dphi = DVector::<f64>::zeros(p);
+        let mut hd_buf = DVector::<f64>::zeros(p);
 
         // Optional DGW (NL2SOL) residual-curvature matrix S_k
         let mut s_curv = DMatrix::<f64>::zeros(p, p);
@@ -198,8 +199,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CubicRegularization {
                     &mut jw_mat,
                     &mut rw_vec,
                 )?;
-                h_mat = jw_mat.transpose() * &jw_mat;
-                grad = jw_mat.transpose() * &rw_vec;
+                h_mat.gemm_tr(1.0, &jw_mat, &jw_mat, 0.0);
+                grad.gemv_tr(1.0, &jw_mat, &rw_vec, 0.0);
                 let dg = if self.large_residual {
                     let mut g0 = DVector::<f64>::zeros(p);
                     for j in 0..p {
@@ -231,8 +232,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CubicRegularization {
                         &mut jw_mat,
                         &mut rw_vec,
                     )?;
-                    h_mat = jw_mat.transpose() * &jw_mat;
-                    grad = jw_mat.transpose() * &rw_vec;
+                    h_mat.gemm_tr(1.0, &jw_mat, &jw_mat, 0.0);
+                    grad.gemv_tr(1.0, &jw_mat, &rw_vec, 0.0);
                     cd
                 } else {
                     assemble_normal_equations(
@@ -434,8 +435,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CubicRegularization {
                 let actual_red = cost - cost_try;
                 let pred_red = if truncated {
                     let g_dot_d: f64 = (0..p).map(|j| grad[j] * dphi[j]).sum();
-                    let hd = &h_mat * &dphi;
-                    let q_red = g_dot_d - 0.5 * dphi.dot(&hd);
+                    h_mat.mul_to(&dphi, &mut hd_buf);
+                    let q_red = g_dot_d - 0.5 * dphi.dot(&hd_buf);
                     if q_red > 0.0 {
                         q_red
                     } else if g_dot_d > 0.0 {

@@ -278,6 +278,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DfoLs {
         let mut cost_history = Vec::new();
         let mut step_buf = vec![0.0_f64; p];
         let mut phi_try = vec![0.0_f64; p];
+        let mut s_vec = DVector::<f64>::zeros(p);
+        let mut js_buf = DVector::<f64>::zeros(m);
 
         while nfev < max_evals {
             niter += 1;
@@ -398,9 +400,9 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DfoLs {
 
             if let Some((pred_try, cost_try)) = trial_eval {
                 let actual_red = base_cost - cost_try;
-                let s_vec = DVector::from_column_slice(&step_buf);
-                let js = &j_mat * &s_vec;
-                let pred_red = (rw.dot(&js) - 0.5 * js.norm_squared()).max(0.0);
+                s_vec.copy_from_slice(&step_buf);
+                j_mat.mul_to(&s_vec, &mut js_buf);
+                let pred_red = (rw.dot(&js_buf) - 0.5 * js_buf.norm_squared()).max(0.0);
 
                 if actual_red > 0.0 {
                     // Accept trial step into interpolation set (replacing farthest point)

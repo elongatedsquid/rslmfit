@@ -100,20 +100,20 @@ impl Sqp {
     }
 }
 
-/// Evaluate all constraint values at the current decoded `scratch.theta`.
+/// Evaluate all constraint values at the current decoded `scratch.theta`, reusing `buf`.
 fn eval_constraint_values(
     constraints: &[Constraint],
     c_idxs: &[Vec<usize>],
     theta: &[f64],
+    buf: &mut Vec<f64>,
     vals_out: &mut [f64],
 ) -> Result<()> {
-    let mut buf = Vec::new();
     for (ci, (c, idxs)) in constraints.iter().zip(c_idxs.iter()).enumerate() {
         buf.clear();
         for &ti in idxs {
             buf.push(theta[ti]);
         }
-        let v = c.inner().kernel.eval_f64(&buf);
+        let v = c.inner().kernel.eval_f64(buf);
         if !v.is_finite() {
             return Err(FitError::NonFiniteEvaluation);
         }
@@ -122,17 +122,18 @@ fn eval_constraint_values(
     Ok(())
 }
 
-/// Evaluate all constraint values and exact latent-space Jacobians $J_c \in \mathbb{R}^{n_c \times p}$.
+/// Evaluate all constraint values and exact latent-space Jacobians $J_c \in \mathbb{R}^{n_c \times p}$,
+/// reusing `d_in`.
 fn eval_constraints_and_jacobian(
     constraints: &[Constraint],
     c_idxs: &[Vec<usize>],
     scratch: &EvalScratch,
-    p: usize,
-    n_total: usize,
+    d_in: &mut Vec<Dual>,
     vals_out: &mut [f64],
     jac_out: &mut DMatrix<f64>,
 ) -> Result<()> {
-    let mut d_in = Vec::new();
+    let p = jac_out.ncols();
+    let n_total = scratch.theta.len();
     for (ci, (c, idxs)) in constraints.iter().zip(c_idxs.iter()).enumerate() {
         d_in.resize(idxs.len(), Dual::constant(0.0));
         let mut val_ci = 0.0_f64;
@@ -141,7 +142,7 @@ fn eval_constraints_and_jacobian(
             for (slot, &ti) in idxs.iter().enumerate() {
                 d_in[slot] = Dual::new(scratch.theta[ti], scratch.m_jac[col_off + ti]);
             }
-            let res = c.inner().kernel.eval_dual(&d_in);
+            let res = c.inner().kernel.eval_dual(d_in);
             if !res.re.is_finite() || !res.eps.is_finite() {
                 return Err(FitError::NonFiniteEvaluation);
             }
@@ -242,7 +243,6 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
         }
 
         let n_c = self.constraints.len();
-        let n_total = compiled.n_total_params();
         let c_idxs: Vec<Vec<usize>> = self
             .constraints
             .iter()
@@ -290,7 +290,10 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
         let mut mults = vec![0.0_f64; n_c];
         let mut phi = compiled.initial_phi().to_vec();
         let mut phi_try = vec![0.0_f64; p];
+        let mut phi_soc = vec![0.0_f64; p];
         let mut dphi = DVector::<f64>::zeros(p);
+        let mut c_in_buf: Vec<f64> = Vec::new();
+        let mut d_in_buf: Vec<Dual> = Vec::new();
 
         // Powell-damped BFGS Hessian approximation B_lag for the Lagrangian (initialized from H_gn)
         let mut b_lag: Option<DMatrix<f64>> = None;
@@ -325,8 +328,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
                     &mut jw_mat,
                     &mut rw_vec,
                 )?;
-                h_mat = jw_mat.transpose() * &jw_mat;
-                grad = jw_mat.transpose() * &rw_vec;
+                h_mat.gemm_tr(1.0, &jw_mat, &jw_mat, 0.0);
+                grad.gemv_tr(1.0, &jw_mat, &rw_vec, 0.0);
                 c
             } else {
                 let mut c = if problem.cov_cholesky.is_some()
@@ -345,8 +348,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
                         &mut jw_mat,
                         &mut rw_vec,
                     )?;
-                    h_mat = jw_mat.transpose() * &jw_mat;
-                    grad = jw_mat.transpose() * &rw_vec;
+                    h_mat.gemm_tr(1.0, &jw_mat, &jw_mat, 0.0);
+                    grad.gemv_tr(1.0, &jw_mat, &rw_vec, 0.0);
                     cd
                 } else {
                     assemble_normal_equations(
@@ -379,8 +382,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
                 &self.constraints,
                 &c_idxs,
                 scratch,
-                p,
-                n_total,
+                &mut d_in_buf,
                 &mut c_vals,
                 &mut c_jac,
             )?;
@@ -424,11 +426,17 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
                             };
                             let r_vec = &y_lag * theta_p + &bs * (1.0 - theta_p);
                             let s_r = s.dot(&r_vec);
-                            if s_r > 1e-20 {
-                                let delta_b = (&r_vec * r_vec.transpose()) / s_r
-                                    - (&bs * bs.transpose()) / s_bs;
-                                if delta_b.iter().all(|v| v.is_finite()) {
-                                    *b_cur += delta_b;
+                            if s_r > 1e-20
+                                && r_vec.iter().all(|v| v.is_finite())
+                                && bs.iter().all(|v| v.is_finite())
+                            {
+                                let inv_sr = 1.0 / s_r;
+                                let inv_sbs = 1.0 / s_bs;
+                                for r in 0..p {
+                                    for c in 0..p {
+                                        b_cur[(r, c)] +=
+                                            r_vec[r] * r_vec[c] * inv_sr - bs[r] * bs[c] * inv_sbs;
+                                    }
                                 }
                             }
                         }
@@ -613,6 +621,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
                             &self.constraints,
                             &c_idxs,
                             &scratch.theta,
+                            &mut c_in_buf,
                             &mut c_vals_try,
                         )
                         .is_ok()
@@ -648,7 +657,6 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
                             if let Some((d_soc, _)) =
                                 solve_kkt_active(&h_reg, &grad, &c_soc, &c_jac, &working)
                             {
-                                let mut phi_soc = vec![0.0_f64; p];
                                 let mut d_soc_clipped = d_soc;
                                 let _ = compiled.mapping().clip_step_to_boundary(
                                     &phi,
@@ -669,6 +677,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
                                         &self.constraints,
                                         &c_idxs,
                                         &scratch.theta,
+                                        &mut c_in_buf,
                                         &mut c_vals_try,
                                     )
                                     .is_ok()
@@ -712,6 +721,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
             &self.constraints,
             &c_idxs,
             &scratch.theta,
+            &mut c_in_buf,
             &mut c_vals,
         ));
         let (final_viol, _) = constraint_violations(&self.constraints, &c_vals);

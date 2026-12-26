@@ -159,14 +159,22 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
         let mut jw_mat = DMatrix::<f64>::zeros(n_rows, p);
         let mut rw_vec = DVector::<f64>::zeros(n_rows);
         let mut h_mat = DMatrix::<f64>::zeros(p, p);
+        let mut grad = DVector::<f64>::zeros(p);
         let mut diag_scale = vec![1.0_f64; p];
         let mut box_lb = vec![0.0_f64; p];
         let mut box_ub = vec![0.0_f64; p];
         let mut p_gn = vec![0.0_f64; p];
         let mut p_cauchy = vec![0.0_f64; p];
+        let mut g_unclipped = vec![0.0_f64; p];
+        let zero_origin = vec![0.0_f64; p];
         let mut step_buf = vec![0.0_f64; p];
         let mut x_try = vec![0.0_f64; p];
         let mut active_mask = vec![false; p];
+        let mut free_idx: Vec<usize> = Vec::with_capacity(p);
+        let mut g_dir = DVector::<f64>::zeros(p);
+        let mut sv_buf = DVector::<f64>::zeros(p);
+        let mut js_buf = DVector::<f64>::zeros(n_rows);
+        let mut hs_buf = DVector::<f64>::zeros(p);
 
         let mut delta: Option<f64> = self
             .initial_radius
@@ -184,7 +192,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
             nfev += 1;
             njev += 1;
 
-            let (cost, grad) = if quad_priors {
+            let cost = if quad_priors {
                 let c = assemble_problem_weighted_system(
                     &raw_scratch.reg_vals[..m],
                     &raw_scratch.reg_jacs[..m * p],
@@ -194,7 +202,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
                     &mut jw_mat,
                     &mut rw_vec,
                 )?;
-                (c, jw_mat.transpose() * &rw_vec)
+                grad.gemv_tr(1.0, &jw_mat, &rw_vec, 0.0);
+                c
             } else {
                 let no_prior_problem = FitProblem {
                     priors: &[],
@@ -209,16 +218,16 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
                     &mut jw_mat,
                     &mut rw_vec,
                 )?;
-                h_mat = jw_mat.transpose() * &jw_mat;
-                let mut g = jw_mat.transpose() * &rw_vec;
+                h_mat.gemm_tr(1.0, &jw_mat, &jw_mat, 0.0);
+                grad.gemv_tr(1.0, &jw_mat, &rw_vec, 0.0);
                 c += add_priors_to_normal_eqs(
                     problem.priors,
                     &raw_compiled,
                     &raw_scratch,
                     &mut h_mat,
-                    &mut g,
+                    &mut grad,
                 )?;
-                (c, g)
+                c
             };
 
             if !cost.is_finite() || !grad.iter().all(|v| v.is_finite()) {
@@ -250,10 +259,10 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
                     }
                 }
                 let at_lo = lo[j].is_finite()
-                    && x[j] <= 1e-15 * lo[j].abs().max(1.0) + lo[j]
+                    && x[j] <= lo[j] + 1e-15 * lo[j].abs().max(1.0)
                     && grad[j] <= 0.0;
                 let at_hi = hi[j].is_finite()
-                    && x[j] >= 1e-15 * -hi[j].abs().max(1.0) + hi[j]
+                    && x[j] >= hi[j] - 1e-15 * hi[j].abs().max(1.0)
                     && grad[j] >= 0.0;
                 active_mask[j] = at_lo || at_hi;
                 if !active_mask[j] && cost > 1e-300 && col_norm > 1e-300 {
@@ -294,7 +303,12 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
             });
 
             // Collect free (non-active-bound) indices for the exact Gauss-Newton step
-            let free_idx: Vec<usize> = (0..p).filter(|&j| !active_mask[j]).collect();
+            free_idx.clear();
+            for (j, &is_active) in active_mask.iter().enumerate() {
+                if !is_active {
+                    free_idx.push(j);
+                }
+            }
             p_gn.fill(0.0);
             let mut gn_valid = false;
             if !free_idx.is_empty() {
@@ -349,7 +363,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
             }
 
             // Scaled steepest-descent direction g_dir[j] = grad[j] / d_j^2 on free coordinates
-            let mut g_dir = DVector::<f64>::zeros(p);
+            g_dir.fill(0.0);
             let mut g_dot_gdir = 0.0_f64;
             for &j in &free_idx {
                 let d2 = (diag_scale[j] * diag_scale[j]).max(1e-60);
@@ -358,16 +372,20 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
                 g_dot_gdir += grad[j] * gd;
             }
             let quad_gdir = if quad_priors {
-                let jg = &jw_mat * &g_dir;
-                jg.norm_squared()
+                jw_mat.mul_to(&g_dir, &mut js_buf);
+                js_buf.norm_squared()
             } else {
-                g_dir.dot(&(&h_mat * &g_dir))
+                h_mat.mul_to(&g_dir, &mut hs_buf);
+                g_dir.dot(&hs_buf)
             };
             let alpha_cauchy = if quad_gdir > 1e-300 && g_dot_gdir > 0.0 {
                 g_dot_gdir / quad_gdir
             } else {
                 0.0
             };
+            for j in 0..p {
+                g_unclipped[j] = alpha_cauchy * g_dir[j];
+            }
 
             let mut accepted = false;
             for _inner in 0..64 {
@@ -387,11 +405,6 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
                 }
 
                 // 1. Unconstrained Cauchy point along g_dir, then clip ray to rectangular box
-                let mut g_unclipped = vec![0.0_f64; p];
-                for j in 0..p {
-                    g_unclipped[j] = alpha_cauchy * g_dir[j];
-                }
-                let zero_origin = vec![0.0_f64; p];
                 let tau_c = ray_box_intersection(&zero_origin, &g_unclipped, &box_lb, &box_ub);
                 for j in 0..p {
                     p_cauchy[j] = (tau_c * g_unclipped[j]).clamp(box_lb[j], box_ub[j]);
@@ -415,16 +428,18 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
                     true
                 };
 
-                // Verify quadratic model reduction; if GN-dogleg lost descent on ill-conditioned
-                // step, fall back cleanly to the Cauchy point inside the box.
-                let eval_quad_red = |s: &[f64]| -> f64 {
-                    let sv = DVector::from_column_slice(s);
+                // Verify quadratic model reduction using preallocated buffers (0 heap allocs);
+                // if GN-dogleg lost descent on ill-conditioned step, fall back to Cauchy point.
+                let mut eval_quad_red = |s: &[f64]| -> f64 {
+                    sv_buf.copy_from_slice(s);
                     let qt = if quad_priors {
-                        (&jw_mat * &sv).norm_squared()
+                        jw_mat.mul_to(&sv_buf, &mut js_buf);
+                        js_buf.norm_squared()
                     } else {
-                        sv.dot(&(&h_mat * &sv))
+                        h_mat.mul_to(&sv_buf, &mut hs_buf);
+                        sv_buf.dot(&hs_buf)
                     };
-                    grad.dot(&sv) - 0.5 * qt
+                    grad.dot(&sv_buf) - 0.5 * qt
                 };
                 let mut pred_red = eval_quad_red(&step_buf);
                 if pred_red <= 0.0 {

@@ -210,6 +210,13 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CmaEs {
         let mut z_pop: Vec<DVector<f64>> = vec![DVector::zeros(p); lambda];
         let mut y_pop: Vec<DVector<f64>> = vec![DVector::zeros(p); lambda];
         let mut x_pop: Vec<Vec<f64>> = vec![vec![0.0; p]; lambda];
+        let mut order: Vec<usize> = (0..lambda).collect();
+        let mut dz_buf = DVector::<f64>::zeros(p);
+        let mut old_mean = DVector::<f64>::zeros(p);
+        let mut y_w = DVector::<f64>::zeros(p);
+        let mut step_k_buf = DVector::<f64>::zeros(p);
+        let mut tmp_p1 = DVector::<f64>::zeros(p);
+        let mut tmp_p2 = DVector::<f64>::zeros(p);
 
         for generation in 0..self.max_generations {
             niter = generation + 1;
@@ -217,10 +224,11 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CmaEs {
             // Sample lambda offspring: x_k = mean + sigma * B * D * z_k
             for k in 0..lambda {
                 for j in 0..p {
-                    z_pop[k][j] = rng.next_normal();
+                    let zj = rng.next_normal();
+                    z_pop[k][j] = zj;
+                    dz_buf[j] = eig_d[j] * zj;
                 }
-                let dz = DVector::from_iterator(p, (0..p).map(|j| eig_d[j] * z_pop[k][j]));
-                y_pop[k] = &eig_b * &dz;
+                eig_b.mul_to(&dz_buf, &mut y_pop[k]);
                 for j in 0..p {
                     x_pop[k][j] = (mean[j] + sigma * y_pop[k][j]).clamp(-30.0, 30.0);
                 }
@@ -246,7 +254,9 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CmaEs {
                 .collect();
             nfev += lambda;
 
-            let mut order: Vec<usize> = (0..lambda).collect();
+            for (slot, item) in order.iter_mut().enumerate() {
+                *item = slot;
+            }
             order.sort_by(|&a, &b| costs[a].total_cmp(&costs[b]));
 
             let best_gen_idx = order[0];
@@ -278,24 +288,30 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CmaEs {
                 continue;
             }
 
-            // Recombine top mu parents
-            let mut y_w = DVector::<f64>::zeros(p);
+            // Recombine top mu parents relative to old_mean (Hansen 2016, Eq. 39–40)
+            old_mean.copy_from(&mean);
+            let inv_sigma = 1.0 / sigma.max(1e-30);
+            y_w.fill(0.0);
             for (rank, &idx) in order.iter().take(mu).enumerate() {
                 let w = weights[rank];
-                let step_k = DVector::from_iterator(
-                    p,
-                    (0..p).map(|j| (x_pop[idx][j] - mean[j]) / sigma.max(1e-30)),
-                );
-                y_w += step_k * w;
+                for j in 0..p {
+                    y_w[j] += w * (x_pop[idx][j] - old_mean[j]) * inv_sigma;
+                }
             }
-            mean += &y_w * sigma;
+            for j in 0..p {
+                mean[j] = old_mean[j] + sigma * y_w[j];
+            }
 
             // Cumulative step-size adaptation (CSA): p_sigma <- (1 - c_sigma) p_sigma + sqrt(...) C^{-1/2} y_w
-            let bt_yw = eig_b.transpose() * &y_w;
-            let c_inv_sqrt_yw = &eig_b
-                * DVector::from_iterator(p, (0..p).map(|j| eig_inv_d[j] * bt_yw[j]));
+            eig_b.tr_mul_to(&y_w, &mut tmp_p1);
+            for j in 0..p {
+                tmp_p1[j] *= eig_inv_d[j];
+            }
+            eig_b.mul_to(&tmp_p1, &mut tmp_p2);
             let c_s_scale = (c_sigma * (2.0 - c_sigma) * mu_eff).sqrt();
-            p_sigma = &p_sigma * (1.0 - c_sigma) + c_inv_sqrt_yw * c_s_scale;
+            for j in 0..p {
+                p_sigma[j] = (1.0 - c_sigma) * p_sigma[j] + c_s_scale * tmp_p2[j];
+            }
             let ps_norm = p_sigma.norm();
 
             // Stall indicator h_sigma
@@ -308,27 +324,32 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CmaEs {
 
             // Evolution path p_c
             let c_c_scale = h_sigma * (c_c * (2.0 - c_c) * mu_eff).sqrt();
-            p_c = &p_c * (1.0 - c_c) + &y_w * c_c_scale;
+            for j in 0..p {
+                p_c[j] = (1.0 - c_c) * p_c[j] + c_c_scale * y_w[j];
+            }
 
-            // Rank-1 and rank-mu covariance matrix update
+            // Rank-1 and rank-mu covariance matrix update (in-place, using old_mean per Hansen 2016 Eq. 40)
             let delta_h = (1.0 - h_sigma) * c_c * (2.0 - c_c);
             let old_factor = (1.0 - c_1 - c_mu + c_1 * delta_h).max(0.0);
             cov *= old_factor;
-            cov += (&p_c * p_c.transpose()) * c_1;
-            for (rank, &idx) in order.iter().take(mu).enumerate() {
-                let w = weights[rank];
-                let step_k = DVector::from_iterator(
-                    p,
-                    (0..p).map(|j| (x_pop[idx][j] - mean[j]) / sigma.max(1e-30)),
-                );
-                cov += (&step_k * step_k.transpose()) * (c_mu * w);
-            }
-            // Symmetrize C
             for r in 0..p {
-                for c in 0..r {
-                    let avg = 0.5 * (cov[(r, c)] + cov[(c, r)]);
-                    cov[(r, c)] = avg;
-                    cov[(c, r)] = avg;
+                for c in 0..=r {
+                    let v = cov[(r, c)] + c_1 * p_c[r] * p_c[c];
+                    cov[(r, c)] = v;
+                    cov[(c, r)] = v;
+                }
+            }
+            for (rank, &idx) in order.iter().take(mu).enumerate() {
+                let cw = c_mu * weights[rank];
+                for j in 0..p {
+                    step_k_buf[j] = (x_pop[idx][j] - old_mean[j]) * inv_sigma;
+                }
+                for r in 0..p {
+                    for c in 0..=r {
+                        let v = cov[(r, c)] + cw * step_k_buf[r] * step_k_buf[c];
+                        cov[(r, c)] = v;
+                        cov[(c, r)] = v;
+                    }
                 }
             }
 
