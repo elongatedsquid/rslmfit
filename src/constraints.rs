@@ -18,8 +18,9 @@ use crate::tape::{CompiledModel, EvalScratch};
 /// Construct a differentiable [`Constraint`] (`eq` for $c(\theta) = 0$ or `leq` for $c(\theta) \le 0$)
 /// from an inline expression generic over [`Scalar`](crate::autodiff::Scalar).
 ///
-/// Supports either slice syntax `constraint_expr!(eq [p1, p2], |v| ...)` or named-argument
-/// syntax `constraint_expr!(eq [p1, p2] => |a, b| ...)` (and identically with `leq`).
+/// Supports slice syntax `constraint_expr!(eq [p1, p2], |v| ...)`, named-argument
+/// syntax `constraint_expr!(eq [p1, p2] => |a, b| ...)`, and runtime-captured scalar constants
+/// `constraint_expr!(leq [p1, p2], capture [cap = limit] => |a, b| a + b - cap)` (with `eq` or `leq`).
 #[macro_export]
 macro_rules! constraint_expr {
     (eq [$($dep:expr),+ $(,)?], |$v:ident| $body:expr) => {{

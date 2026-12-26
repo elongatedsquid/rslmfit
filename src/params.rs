@@ -324,6 +324,10 @@ impl Tie {
 /// Helper macro to construct a nonlinear [`Tie::Expr`] from an inline expression
 /// generic over [`Scalar`](crate::autodiff::Scalar).
 ///
+/// Supports slice syntax (`tie_expr!([a, b], |v| ...)`), named-argument syntax
+/// (`tie_expr!([a, b] => |x, y| ...)`), and runtime-captured scalar constants
+/// (`tie_expr!([a, b], capture [k = scale] => |x, y| k * x + y)`).
+///
 /// # Example
 /// ```
 /// use rslmfit::models::Gaussian;
@@ -465,7 +469,7 @@ macro_rules! tie_expr {
             }
         }
         let deps: Vec<String> = vec![$($crate::params::ParamKey::as_param_name(&$dep).to_owned()),+];
-        $crate::params::Tie::expr(deps, InlineTieKernel { $($cap: ($cap_expr) as f64,)+ })
+        $crate::params::Tie::expr(deps, InlineTieKernel { $($cap: { #[allow(trivial_numeric_casts)] { ($cap_expr) as f64 } },)+ })
     }};
 }
 

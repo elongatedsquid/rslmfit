@@ -1485,7 +1485,7 @@ impl<const D: usize> GaussianProcess<D> {
                                 self.config.jitter,
                                 drift_mat.as_ref(),
                                 u_pts,
-                                opt_k.then_some(&mut grad[..n_k]),
+                                opt_k.then(|| &mut grad[..n_k]),
                                 opt_n.then_some(&mut g_n),
                             )?;
                             if opt_n {
@@ -1515,7 +1515,7 @@ impl<const D: usize> GaussianProcess<D> {
                             noise_cand,
                             self.config.jitter,
                             drift_mat.as_ref(),
-                            opt_k.then_some(&mut grad[..n_k]),
+                            opt_k.then(|| &mut grad[..n_k]),
                             opt_n.then_some(&mut g_n),
                             &mut exact_ws,
                         )?;
@@ -3818,5 +3818,28 @@ mod tests {
                 Err(crate::FitError::NonFiniteEvaluation)
             ));
         }
+    }
+
+    #[test]
+    fn gp_noise_only_optimization_does_not_panic_for_exact_or_fitc() {
+        let x = [0.0_f64, 1.0, 2.0, 3.0, 4.0];
+        let y = [0.1, 0.9, 1.8, 2.1, 1.4];
+        // Kernel with >1 hyperparameters (3 params: variance, lengthscale, alpha) while
+        // optimize_kernel = false and optimize_noise = true -> grad.len() == 1 < n_k.
+        let kernel = GpKernel::rational_quadratic(1.0, 1.5, 2.0);
+        let exact = GaussianProcess::<1>::new(kernel.clone())
+            .with_optimize_hyperparams(false)
+            .with_noise(0.5, true)
+            .fit(&x, &y)
+            .expect("Exact noise-only optimization must not panic");
+        assert!(exact.noise_variance.is_finite() && exact.noise_variance > 0.0);
+
+        let fitc = GaussianProcess::<1>::new(kernel)
+            .with_approximation(GpApproximation::Fitc { n_inducing: 3 })
+            .with_optimize_hyperparams(false)
+            .with_noise(0.5, true)
+            .fit(&x, &y)
+            .expect("FITC noise-only optimization must not panic");
+        assert!(fitc.noise_variance.is_finite() && fitc.noise_variance > 0.0);
     }
 }
