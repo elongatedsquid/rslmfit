@@ -2,6 +2,7 @@
 
 pub mod arc;
 pub(crate) mod common;
+pub mod dfo_ls;
 pub mod diff_evol;
 pub mod dogbox;
 pub mod lbfgs;
@@ -17,6 +18,7 @@ pub mod varpro;
 pub use crate::solver::IterationCallback;
 pub use arc::CubicRegularization;
 pub use common::{TrustRegionScale, TrustRegionStep};
+pub use dfo_ls::DfoLs;
 pub use diff_evol::DifferentialEvolution;
 pub use dogbox::Dogbox;
 pub use lbfgs::{Lbfgs, LbfgsB};
