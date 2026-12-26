@@ -18,6 +18,320 @@ use crate::solver::FitProblem;
 use crate::special;
 use crate::tape::{CompiledModel, EvalScratch};
 
+/// Diagonal variable-scaling policy for trust-region subproblems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TrustRegionScale {
+    /// Adaptive Jacobian column-norm scaling (Moré monotone scaling, tracked in
+    /// physical units for bounded latent transforms).
+    #[default]
+    Jacobian,
+    /// Unit (isotropic) scaling $D = I$. Prevents large-norm polynomial or
+    /// exponential coordinates from being over-damped on stretched starting vectors.
+    Isotropic,
+}
+
+/// Trust-region step computation strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TrustRegionStep {
+    /// Continuous Nielsen $\lambda$-damping on the augmented Jacobian or normal equations.
+    #[default]
+    NielsenDamping,
+    /// Explicit trust-region radius $\Delta$ solved via the exact Moré–Sorensen
+    /// secular equation (thin SVD or symmetric eigendecomposition).
+    MoreSorensen,
+}
+
+/// Solution returned by a single Moré–Sorensen trust-region subproblem solve.
+#[derive(Debug, Clone)]
+pub struct MoreSorensenStep {
+    /// Step vector in scaled parameter coordinates ($\|p\|_2 \le \Delta$).
+    pub step: DVector<f64>,
+    /// Trust-region Lagrange multiplier $\alpha \ge 0$ (`0.0` for interior Gauss–Newton steps).
+    #[allow(dead_code)]
+    pub alpha: f64,
+    /// `true` if the step reached the trust-region boundary ($\|p\|_2 \approx \Delta$).
+    pub on_boundary: bool,
+    /// Quadratic model predicted reduction $g^T p - \frac{1}{2} p^T H p \ge 0$.
+    #[allow(dead_code)]
+    pub pred_red: f64,
+}
+
+/// Reusable spectral factorization for exact Moré–Sorensen trust-region subproblems.
+///
+/// Built once per outer iteration from either the thin SVD of the scaled Jacobian
+/// ($J_s = U \Sigma V^T$) or the symmetric eigendecomposition of the scaled Hessian
+/// ($H_s = Q \Lambda Q^T$). Inner trust-region radius reductions only re-run the
+/// $O(p)$ scalar secular equation with zero matrix refactorizations.
+#[derive(Debug, Clone)]
+pub struct MoreSorensenFactor {
+    /// Orthonormal columns $V \in \mathbb{R}^{p \times k}$ (right singular vectors or eigenvectors).
+    basis: DMatrix<f64>,
+    /// Normalized non-negative spectral curvature $\tilde{\lambda}_i = \lambda_i / \lambda_{\max} \in [0, 1]$.
+    eigvals_norm: Vec<f64>,
+    /// Normalized spectral RHS $\tilde{b}_i = b_i / \lambda_{\max}$ so unconstrained step is $\tilde{b}_i / \tilde{\lambda}_i$.
+    rhs_norm: Vec<f64>,
+    /// Maximum spectral curvature $\lambda_{\max} > 0$ (used to recover unnormalized $\alpha$ and `pred_red`).
+    scale_max: f64,
+    /// Relative eigenvalue truncation threshold (`1e-28` for SVD where $\tilde{\lambda}_i = \tilde{\sigma}_i^2$,
+    /// `1e-14` for symmetric normal-equation eigendecomposition).
+    eig_tol: f64,
+    /// Parameter dimension $p$.
+    p: usize,
+}
+
+impl MoreSorensenFactor {
+    /// Factor a scaled Jacobian $J_s \in \mathbb{R}^{m \times p}$ and residual vector $r_w \in \mathbb{R}^m$
+    /// via thin SVD without squaring the condition number.
+    pub fn from_svd(jw_scaled: &DMatrix<f64>, rw: &DVector<f64>) -> Option<Self> {
+        let p = jw_scaled.ncols();
+        if p == 0 || !jw_scaled.iter().all(|v| v.is_finite()) || !rw.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let svd = jw_scaled.clone().svd(true, true);
+        let u = svd.u?;
+        let vt = svd.v_t?;
+        let s = &svd.singular_values;
+        let k = s.len();
+        let s_max = s.iter().copied().fold(0.0_f64, f64::max);
+        if !s_max.is_finite() {
+            return None;
+        }
+        if s_max <= 1e-300 {
+            return Some(Self {
+                basis: DMatrix::zeros(p, 0),
+                eigvals_norm: Vec::new(),
+                rhs_norm: Vec::new(),
+                scale_max: 0.0,
+                eig_tol: 1e-28,
+                p,
+            });
+        }
+        let uf = u.transpose() * rw;
+        if !uf.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let inv_s_max = 1.0 / s_max;
+        let mut eigvals_norm = Vec::with_capacity(k);
+        let mut rhs_norm = Vec::with_capacity(k);
+        for i in 0..k {
+            let sn = s[i] * inv_s_max;
+            eigvals_norm.push(sn * sn);
+            rhs_norm.push(sn * (uf[i] * inv_s_max));
+        }
+        let scale_max = if s_max < 1e150 { s_max * s_max } else { f64::MAX };
+        Some(Self {
+            basis: vt.transpose(),
+            eigvals_norm,
+            rhs_norm,
+            scale_max,
+            eig_tol: 1e-28,
+            p,
+        })
+    }
+
+    /// Factor a symmetric positive-semidefinite scaled Hessian $H_s \in \mathbb{R}^{p \times p}$
+    /// and descent gradient $g_s \in \mathbb{R}^p$ via symmetric eigendecomposition.
+    pub fn from_symmetric(h_scaled: &DMatrix<f64>, g_scaled: &DVector<f64>) -> Option<Self> {
+        let p = h_scaled.ncols();
+        if p == 0
+            || !h_scaled.iter().all(|v| v.is_finite())
+            || !g_scaled.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let eig = h_scaled.clone().symmetric_eigen();
+        let ev_max = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+        if !ev_max.is_finite() {
+            return None;
+        }
+        if ev_max <= 1e-300 {
+            return Some(Self {
+                basis: DMatrix::zeros(p, 0),
+                eigvals_norm: Vec::new(),
+                rhs_norm: Vec::new(),
+                scale_max: 0.0,
+                eig_tol: 1e-14,
+                p,
+            });
+        }
+        let qt_g = eig.eigenvectors.transpose() * g_scaled;
+        if !qt_g.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let inv_ev = 1.0 / ev_max;
+        let mut eigvals_norm = Vec::with_capacity(p);
+        let mut rhs_norm = Vec::with_capacity(p);
+        for i in 0..p {
+            eigvals_norm.push((eig.eigenvalues[i] * inv_ev).max(0.0));
+            rhs_norm.push(qt_g[i] * inv_ev);
+        }
+        Some(Self {
+            basis: eig.eigenvectors,
+            eigvals_norm,
+            rhs_norm,
+            scale_max: ev_max,
+            eig_tol: 1e-14,
+            p,
+        })
+    }
+
+    /// Solve the trust-region subproblem $\min_{\|p\|_2 \le \Delta} \frac{1}{2} p^T H_s p - g_s^T p$
+    /// for radius `delta > 0` in $O(p)$ time using safeguarded Newton on the secular equation.
+    pub fn solve(&self, delta: f64) -> MoreSorensenStep {
+        let k = self.eigvals_norm.len();
+        if k == 0 || !delta.is_finite() || delta <= 0.0 || self.scale_max <= 0.0 {
+            return MoreSorensenStep {
+                step: DVector::zeros(self.p),
+                alpha: 0.0,
+                on_boundary: false,
+                pred_red: 0.0,
+            };
+        }
+
+        let (alpha_norm, p_spec, on_boundary) = solve_more_sorensen_from_spectrum(
+            &self.eigvals_norm,
+            &self.rhs_norm,
+            delta,
+            self.eig_tol,
+        );
+
+        let p_vec = DVector::from_vec(p_spec);
+        let step = &self.basis * &p_vec;
+
+        // Exact quadratic model reduction:
+        // g^T p - 0.5 p^T H p = scale_max * sum_i (rhs_norm[i] * p_i - 0.5 * eigvals_norm[i] * p_i^2)
+        let mut pred_norm = 0.0_f64;
+        for i in 0..k {
+            let pi = p_vec[i];
+            pred_norm += self.rhs_norm[i] * pi - 0.5 * self.eigvals_norm[i] * pi * pi;
+        }
+        let pred_red = (pred_norm * self.scale_max).max(0.0);
+        let alpha = if self.scale_max < f64::MAX {
+            alpha_norm * self.scale_max
+        } else {
+            alpha_norm
+        };
+
+        MoreSorensenStep {
+            step,
+            alpha,
+            on_boundary,
+            pred_red,
+        }
+    }
+}
+
+/// Solve the 1D Moré–Sorensen secular equation $\phi(\alpha) = \|p(\alpha)\|_2^{-1} - \Delta^{-1} = 0$
+/// in a normalized spectral basis ($\lambda_i \in [0, 1]$, unconstrained step $b_i / \lambda_i$).
+///
+/// Returns `(alpha_norm, p_spec, on_boundary)`.
+pub fn solve_more_sorensen_from_spectrum(
+    eigvals_norm: &[f64],
+    rhs_norm: &[f64],
+    delta: f64,
+    eig_tol: f64,
+) -> (f64, Vec<f64>, bool) {
+    let k = eigvals_norm.len();
+    let mut p_spec = vec![0.0_f64; k];
+
+    // 1. Check unconstrained (minimum-norm pseudoinverse) Gauss-Newton step
+    let mut norm_sq_0 = 0.0_f64;
+    let mut rhs_norm_sq = 0.0_f64;
+    for i in 0..k {
+        let bi = rhs_norm[i];
+        rhs_norm_sq += bi * bi;
+        if eigvals_norm[i] > eig_tol {
+            let pi = bi / eigvals_norm[i];
+            p_spec[i] = pi;
+            norm_sq_0 += pi * pi;
+        }
+    }
+    if rhs_norm_sq <= 0.0 || !rhs_norm_sq.is_finite() {
+        p_spec.fill(0.0);
+        return (0.0, p_spec, false);
+    }
+    let norm_0 = norm_sq_0.sqrt();
+    if norm_0.is_finite() && norm_0 <= delta {
+        // Also ensure no significant component lies in the nullspace (eigvals <= eig_tol);
+        // if nullspace has gradient, the step must expand to the trust-region boundary.
+        let mut null_rhs_sq = 0.0_f64;
+        for i in 0..k {
+            if eigvals_norm[i] <= eig_tol {
+                null_rhs_sq += rhs_norm[i] * rhs_norm[i];
+            }
+        }
+        if null_rhs_sq <= 1e-26 * rhs_norm_sq {
+            return (0.0, p_spec, false);
+        }
+    }
+
+    // 2. Active boundary: safeguarded Newton on phi(alpha) = 1/||p(alpha)|| - 1/delta = 0
+    //    which is strictly concave and monotone increasing on (0, +inf).
+    let b_norm = rhs_norm_sq.sqrt();
+    let mut alpha_lo = 0.0_f64;
+    let mut alpha_hi = (b_norm / delta).max(1e-300);
+    let mut alpha = (0.01 * alpha_hi).max(1e-300);
+
+    for _ in 0..48 {
+        let mut p_sq = 0.0_f64;
+        let mut dp_sum = 0.0_f64;
+        for i in 0..k {
+            let denom = eigvals_norm[i] + alpha;
+            if denom > 0.0 {
+                let pi = rhs_norm[i] / denom;
+                p_spec[i] = pi;
+                p_sq += pi * pi;
+                dp_sum += (pi * pi) / denom;
+            } else {
+                p_spec[i] = 0.0;
+            }
+        }
+        let p_norm = p_sq.sqrt();
+        if !p_norm.is_finite() || p_norm <= 0.0 {
+            alpha = if alpha_lo > 0.0 {
+                (alpha_lo * alpha_hi).sqrt()
+            } else {
+                (1e-3 * alpha_hi).max(1e-300)
+            };
+            continue;
+        }
+        if (p_norm - delta).abs() <= 1e-3 * delta {
+            break;
+        }
+        if p_norm > delta {
+            alpha_lo = alpha_lo.max(alpha);
+        } else {
+            alpha_hi = alpha_hi.min(alpha);
+        }
+        // Newton update for phi(alpha) = 1/p_norm - 1/delta:
+        // phi'(alpha) = dp_sum / p_norm^3  =>  d_alpha = (p_sq / dp_sum) * (p_norm - delta) / delta
+        let cand = if dp_sum > 0.0 {
+            alpha + (p_sq / dp_sum) * ((p_norm - delta) / delta)
+        } else {
+            f64::NAN
+        };
+        if cand.is_finite() && cand > alpha_lo && cand < alpha_hi {
+            alpha = cand;
+        } else if alpha_lo > 0.0 {
+            alpha = (alpha_lo * alpha_hi).sqrt();
+        } else {
+            alpha = (1e-3 * alpha_hi).max(1e-300);
+        }
+        if (alpha_hi - alpha_lo) <= 1e-12 * alpha_hi.max(1e-300) {
+            break;
+        }
+    }
+
+    // Final evaluation at converged alpha
+    for i in 0..k {
+        let denom = eigvals_norm[i] + alpha;
+        p_spec[i] = if denom > 0.0 { rhs_norm[i] / denom } else { 0.0 };
+    }
+    (alpha, p_spec, true)
+}
+
 /// Minimum model prediction floor used in Poisson Cash deviance ($f_i > 0$).
 pub const POISSON_MODEL_FLOOR: f64 = 1e-12;
 
@@ -2261,5 +2575,61 @@ mod tests {
         if let Ok(report) = res {
             assert!(report.params.iter().all(|(_, p)| p.value.is_finite()));
         }
+    }
+
+    #[test]
+    fn more_sorensen_svd_and_sym_match_interior_boundary_and_singular_cases() {
+        use nalgebra::{DMatrix, DVector};
+
+        // 1. Well-conditioned overdetermined system: check interior and boundary steps
+        let j = DMatrix::from_row_slice(
+            4,
+            2,
+            &[3.0, 0.5, -1.0, 2.0, 0.5, 1.5, 2.0, -1.0],
+        );
+        let r = DVector::from_vec(vec![1.2, -0.7, 0.8, 1.5]);
+        let h = j.transpose() * &j;
+        let g = j.transpose() * &r;
+
+        let f_svd = super::MoreSorensenFactor::from_svd(&j, &r).expect("svd factor");
+        let f_sym = super::MoreSorensenFactor::from_symmetric(&h, &g).expect("sym factor");
+
+        // Large delta -> exact unconstrained Gauss-Newton interior step
+        let s_int_svd = f_svd.solve(100.0);
+        let s_int_sym = f_sym.solve(100.0);
+        assert!(!s_int_svd.on_boundary);
+        assert!(!s_int_sym.on_boundary);
+        assert_eq!(s_int_svd.alpha, 0.0);
+        assert!((&s_int_svd.step - &s_int_sym.step).norm() < 1e-12);
+        let gn_ref = h.clone().cholesky().unwrap().solve(&g);
+        assert!((&s_int_svd.step - &gn_ref).norm() < 1e-12);
+
+        // Small delta -> active boundary step with ||p|| == delta and (H + alpha I) p == g
+        let delta = 0.25 * gn_ref.norm();
+        let s_bnd_svd = f_svd.solve(delta);
+        let s_bnd_sym = f_sym.solve(delta);
+        assert!(s_bnd_svd.on_boundary);
+        assert!(s_bnd_sym.on_boundary);
+        assert!(s_bnd_svd.alpha > 0.0);
+        assert!((s_bnd_svd.step.norm() - delta).abs() <= 1e-3 * delta);
+        assert!((s_bnd_sym.step.norm() - delta).abs() <= 1e-3 * delta);
+        assert!((&s_bnd_svd.step - &s_bnd_sym.step).norm() < 1e-3 * delta);
+        let lhs = (&h + DMatrix::identity(2, 2) * s_bnd_svd.alpha) * &s_bnd_svd.step;
+        assert!((lhs - &g).norm() < 1e-2 * g.norm());
+        assert!(s_bnd_svd.pred_red > 0.0);
+
+        // 2. Rank-deficient Jacobian & zero gradient never panic or return NaN
+        let j_sing = DMatrix::from_row_slice(3, 2, &[1.0, 2.0, 2.0, 4.0, -1.0, -2.0]);
+        let r_sing = DVector::from_vec(vec![1.0, 2.0, -1.0]);
+        let f_sing = super::MoreSorensenFactor::from_svd(&j_sing, &r_sing).expect("sing factor");
+        let s_sing = f_sing.solve(0.5);
+        assert!(s_sing.step.iter().all(|v| v.is_finite()));
+        assert!(s_sing.step.norm() <= 0.5 + 1e-3);
+
+        let r_zero = DVector::zeros(4);
+        let f_zero = super::MoreSorensenFactor::from_svd(&j, &r_zero).expect("zero factor");
+        let s_zero = f_zero.solve(1.0);
+        assert_eq!(s_zero.step.norm(), 0.0);
+        assert!(!s_zero.on_boundary);
     }
 }

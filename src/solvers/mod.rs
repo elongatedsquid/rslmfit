@@ -13,6 +13,7 @@ pub mod trust_region_lm;
 pub mod varpro;
 
 pub use crate::solver::IterationCallback;
+pub use common::{TrustRegionScale, TrustRegionStep};
 pub use diff_evol::DifferentialEvolution;
 pub use lbfgs::{Lbfgs, LbfgsB};
 pub use multistart::{BasinHopping, MultiStart, SamplingStrategy};

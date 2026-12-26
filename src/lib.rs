@@ -188,6 +188,7 @@ pub use solver::{
 };
 pub use solvers::{
     BasinHopping, DifferentialEvolution, Lbfgs, LbfgsB, MultiStart, NelderMead, NnlsLasso,
-    PoissonFisher, SamplingStrategy, SparseJacobian, SparseLm, Trf, TrustRegionLm, VarPro,
+    PoissonFisher, SamplingStrategy, SparseJacobian, SparseLm, Trf, TrustRegionLm,
+    TrustRegionScale, TrustRegionStep, VarPro,
 };
 pub use tape::{CompiledModel, EvalScratch};
