@@ -726,17 +726,14 @@ impl EnsembleSampler {
             // Red-black two-half update: half 0 updates [0..half) using [half..n_walkers),
             // half 1 updates [half..n_walkers) using [0..half).
             for phase in 0..2_usize {
-                let (active_start, partner_start) = if phase == 0 {
-                    (0, half)
-                } else {
-                    (half, 0)
-                };
+                let active_start = if phase == 0 { 0 } else { half };
                 let step_seed = cfg
                     .seed
                     .wrapping_add(((step * 2 + phase + 1) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
 
                 #[cfg(feature = "parallel")]
                 if use_parallel {
+                    let partner_start = if phase == 0 { half } else { 0 };
                     let updates: Vec<(Option<Vec<f64>>, f64, bool)> = (0..half)
                         .into_par_iter()
                         .map_init(
