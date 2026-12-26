@@ -9,7 +9,7 @@
 //! ([`deconv2d`]), non-parametric Gaussian Processes / Universal Kriging /
 //! `FITC` sparse GPs ([`GaussianProcess`]), exact Poisson Cash / Wachter–Cash
 //! $W$-stat and generalized likelihood fitting, automatic REML/GCV/AICc
-//! smoothing ([`FitBuilder::fit_auto_smooth`]), and twelve pluggable
+//! smoothing ([`FitBuilder::fit_auto_smooth`]), and nineteen pluggable
 //! optimization backends.
 //!
 //! ## Architecture
@@ -40,15 +40,19 @@
 //!    geodesic acceleration, opt-in [`TrustRegionStep::MoreSorensen`] &
 //!    [`TrustRegionScale`], Transtrum–Sethna Broyden updates, optional `NL2SOL`
 //!    curvature, callbacks, and cost history), [`Trf`] (explicit Moré–Sorensen
-//!    Coleman–Li trust-region reflective), [`VarPro`] (with GLS,
-//!    quadratic priors, and O'Leary–Rust bounded covariance projection),
-//!    [`PoissonFisher`] (`PoissonCash` & `PoissonWStat`), [`SparseLm`] (exact
-//!    banded Cholesky, CSR Gram Cholesky fast path, CSR Jacobi-PCG & colored
-//!    FD), [`NnlsLasso`] (FISTA + active-set
-//!    Gauss–Newton sparse unmixing), [`Lbfgs`], [`LbfgsB`], [`NelderMead`],
-//!    [`DifferentialEvolution`], [`MultiStart`], [`BasinHopping`], or
-//!    [`AugmentedLagrangian`] — or automatically select P-spline/GAM smoothing
-//!    penalties via [`FitBuilder::fit_auto_smooth`].
+//!    Coleman–Li trust-region reflective), [`Dogbox`] (rectangular $L_\infty$
+//!    physical box-bound dogleg), [`CubicRegularization`] (Cartis–Gould–Toint
+//!    ARC with saddle-point escape), [`VarPro`] (with GLS, quadratic priors,
+//!    and O'Leary–Rust bounded covariance projection), [`PoissonFisher`]
+//!    (`PoissonCash` & `PoissonWStat`), [`SparseLm`] (exact banded Cholesky,
+//!    CSR Gram Cholesky fast path, CSR Jacobi-PCG & colored FD), [`NnlsLasso`]
+//!    (FISTA + active-set Gauss–Newton sparse unmixing), [`Lbfgs`], [`LbfgsB`],
+//!    [`NelderMead`], [`DfoLs`] (derivative-free trust-region Gauss–Newton),
+//!    [`Sqp`] (Sequential Quadratic Programming for general nonlinear
+//!    [`Constraint`]s), [`DifferentialEvolution`], [`CmaEs`], [`DualAnnealing`],
+//!    [`BayesOpt`] (Matérn-5/2 GP surrogate with [`Acquisition`]), [`MultiStart`],
+//!    [`BasinHopping`], or [`AugmentedLagrangian`] — or automatically select
+//!    P-spline/GAM smoothing penalties via [`FitBuilder::fit_auto_smooth`].
 //! 5. **Infer**: Inspect the returned [`FitReport`] for parameter values,
 //!    equilibrated SVD and HC0–HC3 [`SandwichKind`] covariances, penalized
 //!    effective degrees of freedom (`effective_dof`), delta-method
@@ -63,7 +67,7 @@
 //!
 //! | Feature | Default | Description |
 //! |---|---|---|
-//! | `parallel` | Yes | Parallelizes batch fitting, [`GaussianProcess`] multi-start hyperparameter restarts, [`DifferentialEvolution`], [`MultiStart`], [`cross_validate`], [`FitReport::bootstrap`], [`EnsembleSampler`], [`NutsSampler`], and [`FitReport::profile_contour_grid`] via `rayon` |
+//! | `parallel` | Yes | Parallelizes batch fitting, [`GaussianProcess`] multi-start hyperparameter restarts, [`DifferentialEvolution`], [`CmaEs`], [`BayesOpt`], [`MultiStart`], [`cross_validate`], [`FitReport::bootstrap`], [`EnsembleSampler`], [`NutsSampler`], and [`FitReport::profile_contour_grid`] via `rayon` |
 //! | `serde` | Yes | Enables `serde::Serialize` / `serde::Deserialize` on parameters, ties, priors, objectives, smoothing/sampler configs, and report/confidence structs |
 //!
 //! ## Example

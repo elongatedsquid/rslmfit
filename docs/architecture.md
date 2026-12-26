@@ -9,16 +9,16 @@ Every module, compiler layer, solver backend, statistical inference engine, and 
 | Parameters, Ties, Constraints & Priors | [params-constraints-priors.md](architecture/params-constraints-priors.md) — `params`, `constraints`, `prior`, `error` |
 | Autodiff, ODEs/PDEs, Operators & Bytecode Tape | [autodiff-and-tape.md](architecture/autodiff-and-tape.md) — `special`, `autodiff`, `component`, `ode`, `pde`, `expr`, `tape` |
 | Models, Baselines, 2D Deconv, GPs, Global & ODR | [models-multioutput-global.md](architecture/models-multioutput-global.md) — 11 `models/*`, `baseline`, `ode`, `pde`, `deconv2d`, `gp`, `multi_output`, `global`, `odr` |
-| Objectives, Auto-Smoothing & 12 Solver Backends | [objectives-and-solvers.md](architecture/objectives-and-solvers.md) — `objective`, `smoothing`, `solver`, `solvers/common`, 12 solvers |
+| Objectives, Auto-Smoothing & 19 Solver Backends | [objectives-and-solvers.md](architecture/objectives-and-solvers.md) — `objective`, `smoothing`, `solver`, `solvers/common`, 19 solvers |
 | Inference, Profile Likelihood, MCMC/NUTS & Selection | [inference-sampling-selection.md](architecture/inference-sampling-selection.md) — `report`, `confidence`, `bootstrap`, `mcmc`, `nuts`, `model_selection` |
-| Batch Execution, Tests, Fuzzing & Profiling | [batch-and-tests.md](architecture/batch-and-tests.md) — `batch` (`rayon` thread-local `EvalScratch`), 35 integration suites, dual-runner fuzzing (`crates/rslmfit-fuzz-harnesses` + `fuzz/`), & 6-target `perf`/`heaptrack` stress benchmarks (`benches/` + `scripts/profile.sh`) |
+| Batch Execution, Tests, Fuzzing & Profiling | [batch-and-tests.md](architecture/batch-and-tests.md) — `batch` (`rayon` thread-local `EvalScratch`), 36 integration suites, dual-runner fuzzing (`crates/rslmfit-fuzz-harnesses` + `fuzz/`), & 6-target `perf`/`heaptrack` stress benchmarks (`benches/` + `scripts/profile.sh`) |
 
 ## End-to-End Runtime Execution Flows
 
 | Workflow | Flow Diagram |
 |---|---|
 | **Compose → Compile → Solve → Report** | [compose-compile-solve.md](architecture/flows/compose-compile-solve.md) — DAG flattening, topological `ParamMapping`, zero-alloc `EvalScratch`, SVD covariance |
-| **Solver Dispatch, Auto-Smoothing, Meta-Solvers & Constraints** | [solver-dispatch-and-meta.md](architecture/flows/solver-dispatch-and-meta.md) — `FitBuilder` defaults, `fit_auto_smooth`, `VarPro` fallback, `NnlsLasso`, `AugmentedLagrangian`, `MultiStart`, `BasinHopping`, `DifferentialEvolution` |
+| **Solver Dispatch, Auto-Smoothing, Meta-Solvers & Constraints** | [solver-dispatch-and-meta.md](architecture/flows/solver-dispatch-and-meta.md) — `FitBuilder` defaults, `fit_auto_smooth`, `VarPro` fallback, `Dogbox`, `CubicRegularization`, `DfoLs`, `Sqp`, `NnlsLasso`, `AugmentedLagrangian`, `MultiStart`, `BasinHopping`, `DifferentialEvolution`, `CmaEs`, `DualAnnealing`, `BayesOpt` |
 | **Uncertainty, Derived Profiles, Bootstrap, MCMC/NUTS & CV** | [uncertainty-and-sampling.md](architecture/flows/uncertainty-and-sampling.md) — 1D/2D & derived profile likelihood, 5 bootstrap modes, Goodman-Weare MCMC, dynamic NUTS HMC, K-Fold/LOO CV |
 | **Specialized Fits (Global · Multi-Output · ODR · Batch · 2D Deconv · GP/Kriging)** | [specialized-fits.md](architecture/flows/specialized-fits.md) — Shared/local datasets + local priors, `ChannelLeaf`, `ExactOdr`/`EffectiveVariance`, `rayon::map_init`, 2D PSF restoration, Universal Kriging & `FITC` GPs |
 
@@ -44,8 +44,8 @@ flowchart TD
     subgraph SOLVE["3. Objectives, Auto-Smoothing & Optimization Engine"]
         OBJ["objective.rs (8 Objective variants incl. PoissonCash & PoissonWStat · Weights / GLS · Loss)"]
         FBLD["solver.rs (FitBuilder · FitProblem · Solver trait · IterationCallback) + smoothing.rs (fit_auto_smooth REML / GCV / AICc)"]
-        COM["solvers/common.rs (cost/grad · normal eqs · Moré-Sorensen SVD/sym subproblem · Poisson/W-stat Fisher · penalized EDF · Cholesky/SVD build_report)"]
-        SLVS["solvers/* (TrustRegionLm · Trf Moré-Sorensen · PoissonFisher · SparseLm banded/CSR-Gram/PCG · NnlsLasso · VarPro · Lbfgs · LbfgsB · NelderMead · DiffEvol · MultiStart · BasinHopping)"]
+        COM["solvers/common.rs (cost/grad · normal eqs · Moré-Sorensen SVD/sym/indefinite cubic secular solver · Poisson/W-stat Fisher · penalized EDF · Cholesky/SVD build_report)"]
+        SLVS["solvers/* (TrustRegionLm · Trf · Dogbox · CubicRegularization · PoissonFisher · SparseLm · NnlsLasso · VarPro · Lbfgs · LbfgsB · NelderMead · DfoLs · Sqp · DiffEvol · CmaEs · DualAnnealing · BayesOpt · MultiStart · BasinHopping)"]
     end
 
     subgraph SPECIAL["4. Multi-Dataset, Multi-Output, ODR, 2D Deconv, GPs & Batch"]
