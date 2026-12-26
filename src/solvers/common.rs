@@ -91,7 +91,7 @@ pub struct MoreSorensenFactor {
 
 impl MoreSorensenFactor {
     /// Factor a scaled Jacobian $J_s \in \mathbb{R}^{m \times p}$ and residual vector $r_w \in \mathbb{R}^m$
-    /// via thin SVD without squaring the condition number.
+    /// via thin SVD without squaring the condition number or overflowing on large-magnitude entries.
     pub fn from_svd(jw_scaled: &DMatrix<f64>, rw: &DVector<f64>) -> Option<Self> {
         let p = jw_scaled.ncols();
         if jw_scaled.nrows() == 0
@@ -102,16 +102,15 @@ impl MoreSorensenFactor {
         {
             return None;
         }
-        let svd = jw_scaled.clone().svd(true, true);
-        let u = svd.u?;
-        let vt = svd.v_t?;
-        let s = &svd.singular_values;
-        let k = s.len();
-        let s_max = s.iter().copied().fold(0.0_f64, f64::max);
-        if !s_max.is_finite() {
+        let j_max = jw_scaled
+            .iter()
+            .copied()
+            .map(f64::abs)
+            .fold(0.0_f64, f64::max);
+        if !j_max.is_finite() {
             return None;
         }
-        if s_max <= 1e-300 {
+        if j_max <= 1e-300 {
             return Some(Self {
                 basis: DMatrix::zeros(p, 0),
                 u_basis: None,
@@ -124,20 +123,78 @@ impl MoreSorensenFactor {
                 p,
             });
         }
-        let uf = u.transpose() * rw;
+        // Equilibrate J and r when entries exceed 1e100 or drop below 1e-100 so Householder
+        // norms inside nalgebra's SVD never overflow or underflow to zero.
+        let j_scale = if !(1e-100..=1e100).contains(&j_max) {
+            j_max
+        } else {
+            1.0
+        };
+        let jw_work = if j_scale == 1.0 {
+            jw_scaled.clone()
+        } else {
+            jw_scaled / j_scale
+        };
+        let svd = jw_work.svd(true, true);
+        let u = svd.u?;
+        let vt = svd.v_t?;
+        let s = &svd.singular_values;
+        let k = s.len();
+        let s_max_work = s.iter().copied().fold(0.0_f64, f64::max);
+        if !s_max_work.is_finite() {
+            return None;
+        }
+        if s_max_work <= 1e-300 {
+            return Some(Self {
+                basis: DMatrix::zeros(p, 0),
+                u_basis: None,
+                sigmas_norm: Vec::new(),
+                s_max: 0.0,
+                eigvals_norm: Vec::new(),
+                rhs_norm: Vec::new(),
+                scale_max: 0.0,
+                eig_tol: 1e-28,
+                p,
+            });
+        }
+        let r_max = rw.iter().copied().map(f64::abs).fold(0.0_f64, f64::max);
+        let r_scale = if r_max > 0.0 && !(1e-100..=1e100).contains(&r_max) {
+            r_max
+        } else {
+            1.0
+        };
+        let uf = if r_scale == 1.0 {
+            u.transpose() * rw
+        } else {
+            u.transpose() * (rw / r_scale)
+        };
         if !uf.iter().all(|v| v.is_finite()) {
             return None;
         }
-        let inv_s_max = 1.0 / s_max;
+        let inv_s_max_work = 1.0 / s_max_work;
+        let rj_ratio = r_scale / j_scale;
+        if !rj_ratio.is_finite() {
+            return None;
+        }
         let mut sigmas_norm = Vec::with_capacity(k);
         let mut eigvals_norm = Vec::with_capacity(k);
         let mut rhs_norm = Vec::with_capacity(k);
         for i in 0..k {
-            let sn = s[i] * inv_s_max;
+            let sn = s[i] * inv_s_max_work;
+            let rhs_i = sn * ((uf[i] * inv_s_max_work) * rj_ratio);
+            if !rhs_i.is_finite() {
+                return None;
+            }
             sigmas_norm.push(sn);
             eigvals_norm.push(sn * sn);
-            rhs_norm.push(sn * (uf[i] * inv_s_max));
+            rhs_norm.push(rhs_i);
         }
+        let s_max_true = j_scale * s_max_work;
+        let s_max = if s_max_true.is_finite() {
+            s_max_true
+        } else {
+            f64::MAX
+        };
         let scale_max = if s_max < 1e150 { s_max * s_max } else { f64::MAX };
         Some(Self {
             basis: vt.transpose(),
@@ -524,14 +581,34 @@ impl MoreSorensenFactor {
         {
             return None;
         }
-        let uf = u.transpose() * rw_rhs;
+        let r_max = rw_rhs
+            .iter()
+            .copied()
+            .map(f64::abs)
+            .fold(0.0_f64, f64::max);
+        if r_max == 0.0 {
+            return Some(DVector::zeros(self.p));
+        }
+        let r_scale = if !(1e-100..=1e100).contains(&r_max) {
+            r_max
+        } else {
+            1.0
+        };
+        let uf = if r_scale == 1.0 {
+            u.transpose() * rw_rhs
+        } else {
+            u.transpose() * (rw_rhs / r_scale)
+        };
         if !uf.iter().all(|v| v.is_finite()) {
             return None;
         }
-        let inv_s_max = 1.0 / self.s_max;
+        let ratio = r_scale / self.s_max;
+        if !ratio.is_finite() {
+            return None;
+        }
         let mut p_spec = DVector::<f64>::zeros(k);
         for i in 0..k {
-            let ui = uf[i] * inv_s_max;
+            let ui = uf[i] * ratio;
             if alpha_norm > 0.0 {
                 let denom = self.eigvals_norm[i] + alpha_norm;
                 if denom > 0.0 {
@@ -694,6 +771,54 @@ pub fn solve_more_sorensen_from_spectrum(
 
 /// Minimum model prediction floor used in Poisson Cash deviance ($f_i > 0$).
 pub const POISSON_MODEL_FLOOR: f64 = 1e-12;
+
+/// Overflow- and underflow-free Euclidean norm $\|v\|_2 = s \sqrt{\sum (v_i / s)^2}$
+/// where $s = \max_i |v_i|$ (LAPACK `dnrm2`-style scaling).
+#[inline]
+pub fn scaled_l2_norm(v: &[f64]) -> f64 {
+    let mut max_abs = 0.0_f64;
+    for &x in v {
+        if !x.is_finite() {
+            return f64::NAN;
+        }
+        max_abs = max_abs.max(x.abs());
+    }
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+    let inv = 1.0 / max_abs;
+    let sum_sq: f64 = v.iter().map(|&x| (x * inv) * (x * inv)).sum();
+    max_abs * sum_sq.sqrt()
+}
+
+/// Overflow-free weighted Euclidean residual norm $\|w \odot (y - f)\|_2$ for linear least squares.
+#[inline]
+pub fn eval_linear_ls_norm(vals: &[f64], y: &[f64], sqrt_weights: Option<&[f64]>) -> Result<f64> {
+    let mut max_abs = 0.0_f64;
+    for i in 0..y.len() {
+        let r = sqrt_weights.map_or(1.0, |sw| sw[i]) * (y[i] - vals[i]);
+        if !r.is_finite() {
+            return Err(FitError::NonFiniteEvaluation);
+        }
+        max_abs = max_abs.max(r.abs());
+    }
+    if max_abs == 0.0 {
+        return Ok(0.0);
+    }
+    let inv = 1.0 / max_abs;
+    let mut sum_sq = 0.0_f64;
+    for i in 0..y.len() {
+        let r = sqrt_weights.map_or(1.0, |sw| sw[i]) * (y[i] - vals[i]);
+        let t = r * inv;
+        sum_sq += t * t;
+    }
+    let nrm = max_abs * sum_sq.sqrt();
+    if nrm.is_finite() {
+        Ok(nrm)
+    } else {
+        Err(FitError::NonFiniteEvaluation)
+    }
+}
 
 /// Compute Poisson Cash deviance, skipping any bin masked with `sw[i] <= 0.0`.
 #[inline]

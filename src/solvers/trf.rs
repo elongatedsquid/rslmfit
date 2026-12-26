@@ -16,8 +16,9 @@ use crate::report::{FitReport, TerminationReason};
 use crate::solver::{CallbackAction, FitProblem, IterationInfo, Solver};
 use crate::solvers::common::{
     MoreSorensenFactor, TrustRegionScale, TrustRegionStep, add_priors_to_normal_eqs,
-    assemble_problem_weighted_system, build_report, eval_problem_cost, eval_problem_cost_and_grad,
-    finalize_box_constrained_report, is_step_converged, prior_row_count, priors_are_quadratic,
+    assemble_problem_weighted_system, build_report, eval_linear_ls_norm, eval_problem_cost,
+    eval_problem_cost_and_grad, finalize_box_constrained_report, is_step_converged,
+    prior_row_count, priors_are_quadratic, scaled_l2_norm,
 };
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -224,6 +225,15 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
             && problem.objective == Objective::LeastSquares
             && problem.loss.is_linear()
             && problem.priors.is_empty();
+        let linear_ls_norm_mode =
+            geodesic_eligible && problem.cov_cholesky.is_none();
+        let mut r_pred_buf = if self.step_strategy == TrustRegionStep::MoreSorensen
+            && linear_ls_norm_mode
+        {
+            vec![0.0_f64; n_rows]
+        } else {
+            Vec::new()
+        };
         let mut ra_vec = if self.step_strategy == TrustRegionStep::MoreSorensen && geodesic_eligible
         {
             DVector::<f64>::zeros(n_rows)
@@ -250,7 +260,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
             nfev += 1;
             njev += 1;
 
-            let (cost, grad) = if quad_priors {
+            let (cost, grad, large_scale, r_norm_exact, j_max_scale) = if quad_priors {
                 let c = assemble_problem_weighted_system(
                     &raw_scratch.reg_vals[..m],
                     &raw_scratch.reg_jacs[..m * p],
@@ -260,7 +270,43 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                     &mut jw_mat,
                     &mut rw_vec,
                 )?;
-                (c, jw_mat.transpose() * &rw_vec)
+                let j_max = jw_mat
+                    .iter()
+                    .copied()
+                    .map(f64::abs)
+                    .fold(0.0_f64, f64::max);
+                let r_max = rw_vec
+                    .iter()
+                    .copied()
+                    .map(f64::abs)
+                    .fold(0.0_f64, f64::max);
+                if !j_max.is_finite() || !r_max.is_finite() {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                let use_scaled_norm = self.step_strategy == TrustRegionStep::MoreSorensen
+                    && linear_ls_norm_mode
+                    && (!c.is_finite() || c > 1e280 || j_max > 1e140 || r_max > 1e140);
+                if use_scaled_norm {
+                    let rn = scaled_l2_norm(rw_vec.as_slice());
+                    if !rn.is_finite() {
+                        return Err(FitError::NonFiniteEvaluation);
+                    }
+                    let inv_j = if j_max > 0.0 { 1.0 / j_max } else { 0.0 };
+                    let inv_r = if rn > 0.0 { 1.0 / rn } else { 0.0 };
+                    let mut g_unit = DVector::<f64>::zeros(p);
+                    for col in 0..p {
+                        let mut dot = 0.0_f64;
+                        for i in 0..n_rows {
+                            dot += (jw_mat[(i, col)] * inv_j) * (rw_vec[i] * inv_r);
+                        }
+                        g_unit[col] = dot;
+                    }
+                    (c, g_unit, true, rn, j_max)
+                } else {
+                    let g = jw_mat.transpose() * &rw_vec;
+                    let rn = if c > 1e-300 { (2.0 * c).sqrt() } else { 0.0 };
+                    (c, g, false, rn, 1.0)
+                }
             } else {
                 let no_prior_problem = FitProblem {
                     priors: &[],
@@ -284,24 +330,23 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                     &mut h_mat,
                     &mut g,
                 )?;
-                (c, g)
+                let rn = if c > 1e-300 { (2.0 * c).sqrt() } else { 0.0 };
+                (c, g, false, rn, 1.0)
             };
 
-            // Descent RHS grad = -nabla E(x)
+            // Descent RHS grad = -nabla E(x) (or unit-scaled descent direction in large_scale mode)
             for j in 0..p {
                 g_min[j] = -grad[j];
             }
 
             // Column norms and KKT projected-gradient cosine optimality check
-            let r_norm = if cost > 1e-300 {
-                (2.0 * cost).sqrt()
-            } else {
-                0.0
-            };
+            let r_norm = r_norm_exact;
             let mut max_kkt_cos = 0.0_f64;
             let mut max_kkt_grad = 0.0_f64;
             for j in 0..p {
-                let col_norm = if quad_priors {
+                let col_norm = if large_scale {
+                    scaled_l2_norm(jw_mat.column(j).as_slice())
+                } else if quad_priors {
                     jw_mat.column(j).norm()
                 } else {
                     h_mat[(j, j)].max(0.0).sqrt()
@@ -325,20 +370,32 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                     && x[j] >= 1e-15f64 * -hi[j].abs().max(1.0) + hi[j]
                     && g_min[j] <= 0.0;
                 if !(at_lo || at_hi) {
-                    max_kkt_grad = max_kkt_grad.max(grad[j].abs());
-                    if cost > 1e-300 && col_norm > 1e-300 {
-                        max_kkt_cos = max_kkt_cos.max(grad[j].abs() / (col_norm * r_norm));
+                    if !large_scale {
+                        max_kkt_grad = max_kkt_grad.max(grad[j].abs());
+                        if cost > 1e-300 && col_norm > 1e-300 {
+                            max_kkt_cos = max_kkt_cos.max(grad[j].abs() / (col_norm * r_norm));
+                        }
+                    } else if r_norm > 0.0 && col_norm > 0.0 && j_max_scale > 0.0 {
+                        let col_unit = col_norm / j_max_scale;
+                        if col_unit > 0.0 {
+                            max_kkt_cos = max_kkt_cos.max(grad[j].abs() / col_unit);
+                        }
                     }
                 }
             }
-            let g0_scale = *init_grad_norm.get_or_insert(max_kkt_grad);
+            let g0_scale = if !large_scale {
+                *init_grad_norm.get_or_insert(max_kkt_grad)
+            } else {
+                1.0
+            };
+            let cost_display = if cost.is_finite() { cost } else { f64::MAX };
             if problem.record_history {
-                cost_history.push(cost);
+                cost_history.push(cost_display);
             }
             if let Some(cb) = &problem.callback {
                 let info = IterationInfo {
                     iter: niter,
-                    cost,
+                    cost: cost_display,
                     grad_norm: max_kkt_cos,
                     lambda,
                     nfev,
@@ -349,7 +406,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                 }
             }
             if max_kkt_cos <= self.gtol
-                || (iter > 0 && max_kkt_grad <= self.gtol * g0_scale.min(1.0))
+                || (!large_scale && iter > 0 && max_kkt_grad <= self.gtol * g0_scale.min(1.0))
             {
                 termination = TerminationReason::GradientTolerance;
                 break;
@@ -393,7 +450,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                 for j in 0..p {
                     // Exact derivative of v_eff = v_cl.clamp(1e-2, 1.0) is nonzero only
                     // inside the transition band (1e-2, 1.0) next to a finite bound.
-                    if v_cl[j] > 1e-2 && v_cl[j] < 1.0 {
+                    if !large_scale && v_cl[j] > 1e-2 && v_cl[j] < 1.0 {
                         let cc = (g_min[j].abs() * jv_cl[j].abs())
                             / (diag_scale[j] * diag_scale[j]).max(1e-60);
                         if cc > 0.0 {
@@ -509,7 +566,17 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                         |cand: &[f64], sc: &mut EvalScratch, nfev: &mut usize| -> Option<f64> {
                             *nfev += 1;
                             let _ = raw_compiled.eval(sc, problem.x, cand).ok()?;
-                            eval_problem_cost(&sc.reg_vals[..m], problem, &raw_compiled, sc).ok()
+                            if large_scale {
+                                eval_linear_ls_norm(
+                                    &sc.reg_vals[..m],
+                                    problem.y,
+                                    problem.sqrt_weights,
+                                )
+                                .ok()
+                            } else {
+                                eval_problem_cost(&sc.reg_vals[..m], problem, &raw_compiled, sc)
+                                    .ok()
+                            }
                         };
 
                     let cost_proj = eval_cand(&x_proj, &mut raw_scratch, &mut nfev);
@@ -531,8 +598,9 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                     }
 
                     if is_step_converged(&step_buf, &x, self.xtol) {
+                        let cur_metric = if large_scale { r_norm } else { cost };
                         if let Some(c_try) = best_cost
-                            && c_try < cost
+                            && c_try < cur_metric
                         {
                             x.copy_from_slice(best_cand);
                         }
@@ -562,42 +630,84 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                         continue;
                     };
 
-                    let actual_red = cost - cost_try;
-                    let pred_red = if used_geodesic && !crossed && ms.pred_red > 0.0 {
-                        ms.pred_red
+                    if large_scale {
+                        // Overflow-free relative reduction on ||r||_2 instead of ||r||_2^2.
+                        if cost_try < r_norm && r_norm > 0.0 {
+                            let r_ratio = cost_try / r_norm;
+                            let actual_rel = (1.0 - r_ratio) * (1.0 + r_ratio);
+                            let inv_rn = 1.0 / r_norm;
+                            for i in 0..n_rows {
+                                let mut js_i = 0.0_f64;
+                                for c in 0..p {
+                                    js_i += (jw_mat[(i, c)] * inv_rn) * step_buf[c];
+                                }
+                                r_pred_buf[i] = rw_vec[i] * inv_rn - js_i;
+                            }
+                            let pred_ratio = scaled_l2_norm(&r_pred_buf);
+                            let pred_rel = if pred_ratio.is_finite() {
+                                (1.0 - pred_ratio) * (1.0 + pred_ratio)
+                            } else {
+                                0.0
+                            };
+                            let rho = if pred_rel > 0.0 {
+                                actual_rel / pred_rel
+                            } else {
+                                1.0
+                            };
+                            x.copy_from_slice(best_cand);
+                            if rho < 0.25 {
+                                *cur_delta = (0.25 * s_scaled_norm).max(1e-30);
+                            } else if rho > 0.75 && ms.on_boundary {
+                                *cur_delta = cur_delta.max(2.0 * s_scaled_norm).min(1e100);
+                            }
+                            accepted = true;
+
+                            if actual_rel <= self.ftol
+                                && pred_rel.abs() <= self.ftol
+                                && rho <= 2.0
+                            {
+                                termination = TerminationReason::CostTolerance;
+                            }
+                            break;
+                        }
                     } else {
-                        let s_vec = DVector::from_column_slice(&step_buf);
-                        let quad_term = if quad_priors {
-                            let js = &jw_mat * &s_vec;
-                            js.norm_squared()
+                        let actual_red = cost - cost_try;
+                        let pred_red = if used_geodesic && !crossed && ms.pred_red > 0.0 {
+                            ms.pred_red
                         } else {
-                            s_vec.dot(&(&h_mat * &s_vec))
+                            let s_vec = DVector::from_column_slice(&step_buf);
+                            let quad_term = if quad_priors {
+                                let js = &jw_mat * &s_vec;
+                                js.norm_squared()
+                            } else {
+                                s_vec.dot(&(&h_mat * &s_vec))
+                            };
+                            0.5f64 * -quad_term + grad.dot(&s_vec)
                         };
-                        0.5f64 * -quad_term + grad.dot(&s_vec)
-                    };
 
-                    if actual_red > 0.0 {
-                        let rho = if pred_red > 0.0 {
-                            actual_red / pred_red
-                        } else {
-                            1.0
-                        };
-                        x.copy_from_slice(best_cand);
-                        if rho < 0.25 {
-                            *cur_delta = (0.25 * s_scaled_norm).max(1e-30);
-                        } else if rho > 0.75 && ms.on_boundary {
-                            *cur_delta = cur_delta.max(2.0 * s_scaled_norm).min(1e100);
-                        }
-                        accepted = true;
+                        if actual_red > 0.0 {
+                            let rho = if pred_red > 0.0 {
+                                actual_red / pred_red
+                            } else {
+                                1.0
+                            };
+                            x.copy_from_slice(best_cand);
+                            if rho < 0.25 {
+                                *cur_delta = (0.25 * s_scaled_norm).max(1e-30);
+                            } else if rho > 0.75 && ms.on_boundary {
+                                *cur_delta = cur_delta.max(2.0 * s_scaled_norm).min(1e100);
+                            }
+                            accepted = true;
 
-                        let tol_scale = cost.max(1e-30);
-                        if actual_red <= self.ftol * tol_scale
-                            && pred_red.abs() <= self.ftol * tol_scale
-                            && rho <= 2.0
-                        {
-                            termination = TerminationReason::CostTolerance;
+                            let tol_scale = cost.max(1e-30);
+                            if actual_red <= self.ftol * tol_scale
+                                && pred_red.abs() <= self.ftol * tol_scale
+                                && rho <= 2.0
+                            {
+                                termination = TerminationReason::CostTolerance;
+                            }
+                            break;
                         }
-                        break;
                     }
 
                     *cur_delta = (0.25 * cur_delta.min(s_scaled_norm.max(1e-30))).max(1e-30);
@@ -1058,6 +1168,46 @@ mod tests {
             "PowellBadlyScaled[100x] failed: term={:?}, rss={:e}",
             prep.termination,
             prep.rss
+        );
+    }
+
+    #[test]
+    fn trf_dnrm2_scaling_solves_jennrich_sampson_100x_without_squaring_overflow() {
+        use crate::{ParamLinearity, ParamSpec, dual_component};
+
+        // Jennrich-Sampson (MGH #06) from 100x start [30, 40]: initial |r_10| = exp(400) ~ 5.2e173,
+        // whose square overflows f64::MAX, yet all residuals and Jacobian entries are finite f64.
+        let js = dual_component!(
+            "js_",
+            "JennrichSampson",
+            [
+                ParamSpec::new("x1", 30.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x2", 40.0, ParamLinearity::Nonlinear),
+            ],
+            |x: f64, p| {
+                let i = x + 1.0;
+                S::constant(2.0 + 2.0 * i) - (S::constant(i) * p[0]).exp() - (S::constant(i) * p[1]).exp()
+            }
+        );
+        let model = Model::leaf(js);
+        let params = model.make_params().unwrap();
+        let x: Vec<f64> = (0..10).map(|i| i as f64).collect();
+        let y = vec![0.0; 10];
+        let rep = model
+            .fit(&params, &x, &y)
+            .record_history(true)
+            .solver(Trf::default().with_max_iter(600))
+            .run()
+            .unwrap();
+        assert!(rep.converged(), "JennrichSampson[100x] failed: {:?}", rep.termination);
+        assert!(
+            (rep.rss - 124.362_182_355_614_74).abs() < 1e-4,
+            "JennrichSampson[100x] rss={:e}",
+            rep.rss
+        );
+        assert!(
+            rep.cost_history.iter().all(|c| c.is_finite()),
+            "cost_history must remain finite even across large_scale iterations"
         );
     }
 }
