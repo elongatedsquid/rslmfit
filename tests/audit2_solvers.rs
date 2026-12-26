@@ -442,3 +442,36 @@ fn covariance_mode_unconstrained_vs_conditional_at_and_away_from_bounds() {
         );
     }
 }
+
+#[test]
+fn unconstrained_covariance_report_value_matches_eval_when_bound_snapped() {
+    let x: Vec<f64> = (0..30).map(|i| f64::from(i) * 0.2).collect();
+    // True slope is -0.5, bounded >= 0.0 -> latent LM approaches 0.0 asymptotically and
+    // unconstrained_covariance_report snaps slope to 0.0 in `raw.phi`.
+    let y: Vec<f64> = x.iter().map(|&xi| (-0.5_f64).mul_add(xi, 2.0)).collect();
+
+    let line = Linear::new("l_");
+    let model = Model::leaf(line.clone());
+    let mut params = model.make_params().unwrap();
+    params.set(line.slope(), 0.5).unwrap().min(0.0).unwrap();
+    params.set(line.intercept(), 1.0).unwrap();
+
+    let rep = FitBuilder::new(model, &params, &x, &y)
+        .solver(TrustRegionLm::default())
+        .covariance_mode(CovarianceMode::Unconstrained)
+        .run()
+        .unwrap();
+
+    assert_eq!(rep.params.get(line.slope()).unwrap().min, 0.0);
+    let m = rep.value(line.slope()).unwrap();
+    let c = rep.value(line.intercept()).unwrap();
+    assert_eq!(m, 0.0, "snapped bound value must be reflected in report.value()");
+    let eval = rep.eval(&x).unwrap();
+    for (&xi, &fi) in x.iter().zip(&eval) {
+        let direct = m.mul_add(xi, c);
+        assert!(
+            (fi - direct).abs() <= 1e-14 * fi.abs().max(1.0),
+            "report.eval(x)={fi} must match direct eval at report.value()={direct}"
+        );
+    }
+}

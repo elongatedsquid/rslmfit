@@ -2920,7 +2920,15 @@ pub fn unconstrained_covariance_report<X: Copy + Send + Sync + 'static>(
         report.njev,
         report.termination,
     )?;
-    raw.params = report.params.clone();
+    // Restore original user bounds metadata while preserving the snapped parameter values
+    // stored in `raw.phi` so `report.value(id)` and `report.eval(x)` stay identical to
+    // machine precision.
+    for (name, orig) in report.params.iter() {
+        if let Ok(entry) = raw.params.get_mut(name) {
+            entry.min = orig.min;
+            entry.max = orig.max;
+        }
+    }
     raw.compiled.source_params = raw.params.clone();
     raw.nfev = report.nfev;
     raw.njev = report.njev;
