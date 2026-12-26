@@ -158,7 +158,7 @@ impl MoreSorensenFactor {
         };
 
         let nrows = jw_scaled.nrows();
-        let (left_basis, vt, s, uf) = if nrows > 2 * p {
+        let (left_basis, vt, s, uf) = if nrows >= 32 && nrows > 4 * p {
             // Chan's R-SVD: thin QR on tall (m x p) J_s, then tiny (p x p) SVD on R.
             let qr = jw_work.qr();
             let r_tri = qr.r();
