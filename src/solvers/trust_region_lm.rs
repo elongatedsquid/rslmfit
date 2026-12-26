@@ -28,8 +28,9 @@ use crate::solver::{CallbackAction, FitProblem, IterationInfo, Solver};
 pub use crate::solver::IterationCallback;
 use crate::solvers::PoissonFisher;
 use crate::solvers::common::{
-    add_priors_to_normal_eqs, assemble_normal_equations, assemble_problem_weighted_system,
-    build_report, eval_problem_cost, is_step_converged, prior_row_count, priors_are_quadratic,
+    MoreSorensenFactor, TrustRegionScale, TrustRegionStep, add_priors_to_normal_eqs,
+    assemble_normal_equations, assemble_problem_weighted_system, build_report, eval_problem_cost,
+    is_step_converged, prior_row_count, priors_are_quadratic,
 };
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -69,6 +70,13 @@ pub struct TrustRegionLm {
     pub broyden_updates: bool,
     /// Record per-iteration total objective cost in [`FitReport::cost_history`] (default `false`).
     pub record_history: bool,
+    /// Diagonal variable-scaling policy (default [`TrustRegionScale::Jacobian`]).
+    pub scale: TrustRegionScale,
+    /// Trust-region step strategy (default [`TrustRegionStep::NielsenDamping`]).
+    pub step_strategy: TrustRegionStep,
+    /// Optional explicit initial trust-region radius $\Delta_0$ for [`TrustRegionStep::MoreSorensen`].
+    /// When `None`, initialized automatically to $\max(\|D \phi_0\|_2, 1.0)$.
+    pub initial_radius: Option<f64>,
     pub(crate) callback: Option<IterationCallback>,
 }
 
@@ -87,6 +95,9 @@ impl fmt::Debug for TrustRegionLm {
             .field("large_residual", &self.large_residual)
             .field("broyden_updates", &self.broyden_updates)
             .field("record_history", &self.record_history)
+            .field("scale", &self.scale)
+            .field("step_strategy", &self.step_strategy)
+            .field("initial_radius", &self.initial_radius)
             .field("has_callback", &self.callback.is_some())
             .finish()
     }
@@ -107,6 +118,9 @@ impl Default for TrustRegionLm {
             large_residual: false,
             broyden_updates: false,
             record_history: false,
+            scale: TrustRegionScale::Jacobian,
+            step_strategy: TrustRegionStep::NielsenDamping,
+            initial_radius: None,
             callback: None,
         }
     }
@@ -156,6 +170,24 @@ impl TrustRegionLm {
     /// [`FitReport::cost_history`].
     pub const fn with_record_history(mut self, enabled: bool) -> Self {
         self.record_history = enabled;
+        self
+    }
+
+    /// Set the diagonal variable-scaling policy ([`TrustRegionScale::Jacobian`] or [`TrustRegionScale::Isotropic`]).
+    pub const fn with_scale(mut self, scale: TrustRegionScale) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    /// Set the trust-region step computation strategy ([`TrustRegionStep::NielsenDamping`] or [`TrustRegionStep::MoreSorensen`]).
+    pub const fn with_step_strategy(mut self, step_strategy: TrustRegionStep) -> Self {
+        self.step_strategy = step_strategy;
+        self
+    }
+
+    /// Set an explicit initial trust-region radius $\Delta_0 > 0$ for [`TrustRegionStep::MoreSorensen`].
+    pub const fn with_initial_radius(mut self, radius: f64) -> Self {
+        self.initial_radius = Some(radius);
         self
     }
 
@@ -290,6 +322,14 @@ impl TrustRegionLm {
 
         let mut lambda = self.initial_lambda;
         let mut nu = 2.0_f64;
+        let mut delta: Option<f64> = self
+            .initial_radius
+            .filter(|r| r.is_finite() && *r > 0.0);
+        let mut jw_scaled = if self.step_strategy == TrustRegionStep::MoreSorensen && use_qr {
+            DMatrix::<f64>::zeros(n_rows, p)
+        } else {
+            DMatrix::<f64>::zeros(0, 0)
+        };
         let mut niter = 0_usize;
         let mut nfev = 0_usize;
         let mut njev = 0_usize;
@@ -345,28 +385,35 @@ impl TrustRegionLm {
                 let mut max_cos = 0.0_f64;
                 for j in 0..p {
                     let col_norm = jw_mat.column(j).norm();
-                    // Moré monotone scaling tracked in physical units and mapped to latent
-                    // coordinates with current `d theta / d phi`, so approaching a finite bound
-                    // does not freeze the parameter via stale interior column norms.
-                    let jac_j = dtheta_dphi[j];
-                    let phys = if jac_j > 1e-300 {
-                        col_norm / jac_j
-                    } else {
-                        0.0
-                    };
-                    if iter == 0 || phys_scale[j] <= 0.0 {
-                        phys_scale[j] = if phys > 1e-30 { phys } else { 1.0 };
-                    } else if phys > 1e-30 {
-                        phys_scale[j] = phys_scale[j].max(phys).min(phys * 1e6);
+                    match self.scale {
+                        TrustRegionScale::Isotropic => {
+                            diag_scale[j] = 1.0;
+                        }
+                        TrustRegionScale::Jacobian => {
+                            // Moré monotone scaling tracked in physical units and mapped to latent
+                            // coordinates with current `d theta / d phi`, so approaching a finite bound
+                            // does not freeze the parameter via stale interior column norms.
+                            let jac_j = dtheta_dphi[j];
+                            let phys = if jac_j > 1e-300 {
+                                col_norm / jac_j
+                            } else {
+                                0.0
+                            };
+                            if iter == 0 || phys_scale[j] <= 0.0 {
+                                phys_scale[j] = if phys > 1e-30 { phys } else { 1.0 };
+                            } else if phys > 1e-30 {
+                                phys_scale[j] = phys_scale[j].max(phys).min(phys * 1e6);
+                            }
+                            let d = phys_scale[j] * jac_j;
+                            diag_scale[j] = if d.is_finite() && d > 1e-30 {
+                                d
+                            } else if col_norm > 1e-30 {
+                                col_norm
+                            } else {
+                                1.0
+                            };
+                        }
                     }
-                    let d = phys_scale[j] * jac_j;
-                    diag_scale[j] = if d.is_finite() && d > 1e-30 {
-                        d
-                    } else if col_norm > 1e-30 {
-                        col_norm
-                    } else {
-                        1.0
-                    };
                     if c > 1e-300
                         && col_norm > 1e-300
                         && !compiled
@@ -471,25 +518,32 @@ impl TrustRegionLm {
                 let mut gc = 0.0_f64;
                 for j in 0..p {
                     let col_norm = h_mat[(j, j)].max(0.0).sqrt();
-                    let jac_j = dtheta_dphi[j];
-                    let phys = if jac_j > 1e-300 {
-                        col_norm / jac_j
-                    } else {
-                        0.0
-                    };
-                    if iter == 0 || phys_scale[j] <= 0.0 {
-                        phys_scale[j] = if phys > 1e-30 { phys } else { 1.0 };
-                    } else if phys > 1e-30 {
-                        phys_scale[j] = phys_scale[j].max(phys).min(phys * 1e6);
+                    match self.scale {
+                        TrustRegionScale::Isotropic => {
+                            diag_scale[j] = 1.0;
+                        }
+                        TrustRegionScale::Jacobian => {
+                            let jac_j = dtheta_dphi[j];
+                            let phys = if jac_j > 1e-300 {
+                                col_norm / jac_j
+                            } else {
+                                0.0
+                            };
+                            if iter == 0 || phys_scale[j] <= 0.0 {
+                                phys_scale[j] = if phys > 1e-30 { phys } else { 1.0 };
+                            } else if phys > 1e-30 {
+                                phys_scale[j] = phys_scale[j].max(phys).min(phys * 1e6);
+                            }
+                            let d = phys_scale[j] * jac_j;
+                            diag_scale[j] = if d.is_finite() && d > 1e-30 {
+                                d
+                            } else if col_norm > 1e-30 {
+                                col_norm
+                            } else {
+                                1.0
+                            };
+                        }
                     }
-                    let d = phys_scale[j] * jac_j;
-                    diag_scale[j] = if d.is_finite() && d > 1e-30 {
-                        d
-                    } else if col_norm > 1e-30 {
-                        col_norm
-                    } else {
-                        1.0
-                    };
                     if c > 1e-300
                         && col_norm > 1e-300
                         && !compiled
@@ -549,6 +603,143 @@ impl TrustRegionLm {
             }
 
             let mut accepted = false;
+            if self.step_strategy == TrustRegionStep::MoreSorensen {
+                let cur_delta = delta.get_or_insert_with(|| {
+                    let phi_norm = (0..p)
+                        .map(|j| (diag_scale[j] * phi[j]).powi(2))
+                        .sum::<f64>()
+                        .sqrt();
+                    if phi_norm.is_finite() && phi_norm > 0.0 {
+                        phi_norm
+                    } else {
+                        1.0
+                    }
+                });
+
+                let mut has_bound_curv = false;
+                let mut bound_curvs = vec![0.0_f64; p];
+                for j in 0..p {
+                    let cur_ratio = compiled.mapping().free_bound_curvature_ratio(j, phi[j]);
+                    let bc = (-grad[j] * cur_ratio).max(0.0)
+                        / (diag_scale[j] * diag_scale[j]).max(1e-60);
+                    if bc > 0.0 {
+                        has_bound_curv = true;
+                        bound_curvs[j] = bc;
+                    }
+                }
+
+                let factor = if use_qr && !has_bound_curv {
+                    for c in 0..p {
+                        let inv_dc = 1.0 / diag_scale[c];
+                        for i in 0..n_rows {
+                            jw_scaled[(i, c)] = jw_mat[(i, c)] * inv_dc;
+                        }
+                    }
+                    MoreSorensenFactor::from_svd(&jw_scaled, &rw_vec)
+                } else {
+                    if use_qr {
+                        h_mat = jw_mat.transpose() * &jw_mat;
+                    }
+                    for r in 0..p {
+                        let inv_dr = 1.0 / diag_scale[r];
+                        for c in 0..p {
+                            let h_rc = if self.large_residual {
+                                h_mat[(r, c)] + s_curv[(r, c)]
+                            } else {
+                                h_mat[(r, c)]
+                            };
+                            a_mat[(r, c)] = h_rc * inv_dr / diag_scale[c];
+                        }
+                        a_mat[(r, r)] += bound_curvs[r];
+                    }
+                    MoreSorensenFactor::from_symmetric(&a_mat, &scaled_grad)
+                }
+                .ok_or(FitError::NonFiniteEvaluation)?;
+
+                for _inner in 0..64 {
+                    if !cur_delta.is_finite() || *cur_delta <= 1e-30 {
+                        break;
+                    }
+                    let ms = factor.solve(*cur_delta);
+                    for j in 0..p {
+                        dphi[j] = ms.step[j] / diag_scale[j];
+                    }
+
+                    let truncated = compiled.mapping().clip_step_to_boundary(
+                        &phi,
+                        dphi.as_mut_slice(),
+                        BOUNDARY_STEP_ETA,
+                    );
+
+                    if is_step_converged(dphi.as_slice(), &phi, self.xtol) {
+                        termination = TerminationReason::StepTolerance;
+                        accepted = true;
+                        break;
+                    }
+
+                    for j in 0..p {
+                        phi_try[j] = phi[j] + dphi[j];
+                    }
+
+                    let s_scaled_norm = if truncated {
+                        (0..p)
+                            .map(|j| (diag_scale[j] * dphi[j]).powi(2))
+                            .sum::<f64>()
+                            .sqrt()
+                    } else {
+                        ms.step.norm()
+                    };
+
+                    let Ok(_) = compiled.eval(scratch, problem.x, &phi_try) else {
+                        *cur_delta = (0.25 * cur_delta.min(s_scaled_norm.max(1e-30))).max(1e-30);
+                        continue;
+                    };
+                    nfev += 1;
+
+                    let Ok(cost_try) =
+                        eval_problem_cost(&scratch.reg_vals[..m], problem, compiled, scratch)
+                    else {
+                        *cur_delta = (0.25 * cur_delta.min(s_scaled_norm.max(1e-30))).max(1e-30);
+                        continue;
+                    };
+                    let actual_red = cost - cost_try;
+
+                    let g_dot_d: f64 = (0..p).map(|j| grad[j] * dphi[j]).sum();
+                    let j_d_sq = if use_qr {
+                        let jd = &jw_mat * &dphi;
+                        jd.norm_squared()
+                    } else {
+                        let hd = &h_mat * &dphi;
+                        dphi.dot(&hd)
+                    };
+                    let mut pred_red = g_dot_d - 0.5 * j_d_sq;
+                    if pred_red <= 0.0 && g_dot_d > 0.0 {
+                        pred_red = 0.5 * g_dot_d;
+                    }
+
+                    if actual_red > 0.0 && pred_red > 0.0 {
+                        let rho = actual_red / pred_red;
+                        phi.copy_from_slice(&phi_try);
+                        if rho < 0.25 {
+                            *cur_delta = (0.25 * s_scaled_norm).max(1e-30);
+                        } else if rho > 0.75 && ms.on_boundary {
+                            *cur_delta = cur_delta.max(2.0 * s_scaled_norm).min(1e100);
+                        }
+                        accepted = true;
+
+                        let tol_scale = cost.max(1e-30);
+                        if actual_red <= self.ftol * tol_scale
+                            && pred_red <= self.ftol * tol_scale
+                            && rho <= 2.0
+                        {
+                            termination = TerminationReason::CostTolerance;
+                        }
+                        break;
+                    }
+
+                    *cur_delta = (0.25 * cur_delta.min(s_scaled_norm.max(1e-30))).max(1e-30);
+                }
+            } else {
             for _inner in 0..64 {
                 if lambda > self.max_lambda {
                     break;
@@ -890,6 +1081,7 @@ impl TrustRegionLm {
                 lambda *= nu;
                 nu *= 2.0;
             }
+            }
 
             if !accepted {
                 termination = TerminationReason::Stagnated;
@@ -1088,5 +1280,103 @@ mod tests {
             "expected bd_x1 active at lower bound, got {:?}",
             rep.at_boundary
         );
+    }
+
+    #[test]
+    fn trust_region_lm_more_sorensen_solves_chebyquad_10x_and_bounded_brown_dennis() {
+        use crate::{ParamLinearity, ParamSpec, dual_component};
+
+        // 1. Chebyquad[10x] with MoreSorensen + Isotropic
+        let cheby = dual_component!(
+            "cq_",
+            "Chebyquad8",
+            [
+                ParamSpec::new("x1", 10.0 / 9.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x2", 20.0 / 9.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x3", 30.0 / 9.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x4", 40.0 / 9.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x5", 50.0 / 9.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x6", 60.0 / 9.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x7", 70.0 / 9.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x8", 80.0 / 9.0, ParamLinearity::Nonlinear),
+            ],
+            |x: f64, p| {
+                let deg = (x as usize) + 1;
+                let mut sum = S::constant(0.0);
+                for &pj in p {
+                    let z = S::constant(2.0) * pj - S::constant(1.0);
+                    let mut t_prev = S::constant(1.0);
+                    let mut t_curr = z;
+                    for _ in 1..deg {
+                        let next = S::constant(2.0) * z * t_curr - t_prev;
+                        t_prev = t_curr;
+                        t_curr = next;
+                    }
+                    sum = sum + t_curr;
+                }
+                let integral = if deg % 2 == 0 {
+                    -1.0 / ((deg * deg - 1) as f64)
+                } else {
+                    0.0
+                };
+                sum / S::constant(8.0) - S::constant(integral)
+            }
+        );
+        let cheby_model = Model::leaf(cheby);
+        let cheby_params = cheby_model.make_params().unwrap();
+        let cx: Vec<f64> = (0..8).map(|i| i as f64).collect();
+        let cy = vec![0.0; 8];
+        let crep = cheby_model
+            .fit(&cheby_params, &cx, &cy)
+            .weights(Weights::Unweighted)
+            .solver(
+                TrustRegionLm::default()
+                    .with_step_strategy(TrustRegionStep::MoreSorensen)
+                    .with_scale(TrustRegionScale::Isotropic)
+                    .with_max_iter(500),
+            )
+            .run()
+            .unwrap();
+        assert!(crep.converged(), "LM MoreSorensen Chebyquad[10x] failed: {:?}", crep.termination);
+        assert!((crep.rss - 3.516_873_725_68e-3).abs() < 1e-6, "rss={:e}", crep.rss);
+
+        // 2. Bounded Brown-Dennis with MoreSorensen + Jacobian
+        let bd = dual_component!(
+            "bd_",
+            "BrownDennis",
+            [
+                ParamSpec::new("x1", 25.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x2", 5.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x3", -5.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x4", -1.0, ParamLinearity::Nonlinear),
+            ],
+            |x: f64, p| {
+                let t = (x + 1.0) / 5.0;
+                let a = p[0] + p[1] * S::constant(t) - S::constant(t.exp());
+                let b = p[2] + p[3] * S::constant(t.sin()) - S::constant(t.cos());
+                a * a + b * b
+            }
+        );
+        let bd_model = Model::leaf(bd.clone());
+        let mut bd_params = bd_model.make_params().unwrap();
+        bd_params.set(bd.param("x1"), 25.0).unwrap().bounds(0.0, 50.0).unwrap();
+        bd_params.set(bd.param("x2"), 5.0).unwrap().bounds(-50.0, 50.0).unwrap();
+        bd_params.set(bd.param("x3"), -5.0).unwrap().bounds(-50.0, 50.0).unwrap();
+        bd_params.set(bd.param("x4"), -1.0).unwrap().bounds(-50.0, 50.0).unwrap();
+        let bx: Vec<f64> = (0..20).map(|i| i as f64).collect();
+        let by = vec![0.0; 20];
+        let brep = bd_model
+            .fit(&bd_params, &bx, &by)
+            .weights(Weights::Unweighted)
+            .solver(
+                TrustRegionLm::default()
+                    .with_step_strategy(TrustRegionStep::MoreSorensen)
+                    .with_max_iter(1000),
+            )
+            .run()
+            .unwrap();
+        assert!(brep.converged(), "LM MoreSorensen BrownDennis failed: {:?}", brep.termination);
+        assert!(brep.rss <= 2.11e5, "rss={:e}", brep.rss);
+        assert!(brep.at_boundary.iter().any(|n| n == "bd_x1"));
     }
 }
