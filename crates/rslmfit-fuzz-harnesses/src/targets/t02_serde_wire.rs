@@ -11,17 +11,18 @@ mod imp {
     use arbitrary::Unstructured;
     use rslmfit::models::{BSpline, Linear};
     use rslmfit::{
-        AutoSmoothConfig, BatchConfig, BootstrapMethod, BootstrapParamSummary, BootstrapResult,
-        Component, ConfidenceContour2D, CvConfig, CvReport, CvStrategy, Deconv2DReport, DerivedId,
-        DerivedValue, EdgePadding, EnsembleSampler, Extrapolation, FTestResult, FitDiagnostics,
-        FitSummary, FixedCurve, GaussOrder, GaussianProcess, GpApproximation, GpConfig, GpKernel,
-        GpLooReport, GpMean, GpPrediction, GridAxis, KaastraGof, Loss, LrtResult, McmcChain,
-        McmcConfig, McmcParamSummary, Model, ModelComparison, NutsConfig, NutsDiagnostics,
-        NutsSampler, Objective, OdeComponent, OdeConfig, OdeMethod, ParamId, ParamLinearity,
-        ParamMapping, ParamSpec, Parameter, Parameters, Pde1DConfig, Pde2DConfig, PdeBoundary,
-        Prior, ProfileContourGrid2D, ProfileInterval, ProfileOptions, SandwichKind,
-        SmoothCriterion, TerminationReason, Tie, TrustRegionLm, Weights, bin_intervals,
-        cross_validate, ode_component, pde_1d_component, pde_2d_component,
+        Acquisition, AutoSmoothConfig, BatchConfig, BootstrapMethod, BootstrapParamSummary,
+        BootstrapResult, Component, ConfidenceContour2D, CvConfig, CvReport, CvStrategy,
+        Deconv2DReport, DerivedId, DerivedValue, EdgePadding, EnsembleSampler, Extrapolation,
+        FTestResult, FitDiagnostics, FitSummary, FixedCurve, GaussOrder, GaussianProcess,
+        GpApproximation, GpConfig, GpKernel, GpLooReport, GpMean, GpPrediction, GridAxis,
+        KaastraGof, Loss, LrtResult, McmcChain, McmcConfig, McmcParamSummary, Model,
+        ModelComparison, NutsConfig, NutsDiagnostics, NutsSampler, Objective, OdeComponent,
+        OdeConfig, OdeMethod, ParamId, ParamLinearity, ParamMapping, ParamSpec, Parameter,
+        Parameters, Pde1DConfig, Pde2DConfig, PdeBoundary, Prior, ProfileContourGrid2D,
+        ProfileInterval, ProfileOptions, SandwichKind, SmoothCriterion, TerminationReason, Tie,
+        TrustRegionLm, TrustRegionScale, TrustRegionStep, Weights, bin_intervals, cross_validate,
+        ode_component, pde_1d_component, pde_2d_component,
     };
     use serde::Serialize;
     use serde::de::DeserializeOwned;
@@ -93,6 +94,10 @@ mod imp {
         r#"{"delta_stat":3.84,"p_value":0.05,"df":1}"#,
         r#"{"c_stat":4.0,"expected_c":3.9,"variance_c":7.8,"raw_expected_c":5.9,"raw_variance_c":11.8,"effective_params":2.0,"z_score":0.03,"p_value":0.48}"#,
         r#"{"leverage":[0.5,0.5],"studentized_residuals":[0.1,-0.1],"cooks_distance":[0.01,0.01],"durbin_watson":2.0,"runs_z":0.0,"runs_p_value":1.0,"anderson_darling":0.2}"#,
+        r#""Isotropic""#,
+        r#""MoreSorensen""#,
+        r#"{"ExpectedImprovement":{"xi":0.01}}"#,
+        r#"{"LowerConfidenceBound":{"kappa":2.0}}"#,
     ];
 
     fn json_values_approx_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
@@ -253,7 +258,7 @@ mod imp {
     }
 
     fn dispatch_wire_type(tag: u8, bytes: &[u8]) {
-        match tag % 54 {
+        match tag % 57 {
             0 => {
                 if let Some(id) = try_roundtrip::<ParamId>(bytes) {
                     let _ = id.as_str();
@@ -480,8 +485,17 @@ mod imp {
             52 => {
                 let _ = try_roundtrip::<FitDiagnostics>(bytes);
             }
-            _ => {
+            53 => {
                 let _ = try_roundtrip::<FitSummary>(bytes);
+            }
+            54 => {
+                let _ = try_roundtrip::<TrustRegionScale>(bytes);
+            }
+            55 => {
+                let _ = try_roundtrip::<TrustRegionStep>(bytes);
+            }
+            _ => {
+                let _ = try_roundtrip::<Acquisition>(bytes);
             }
         }
     }

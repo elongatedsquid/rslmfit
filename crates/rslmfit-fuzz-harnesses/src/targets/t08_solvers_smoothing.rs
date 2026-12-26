@@ -1,8 +1,9 @@
 //! Target 08 (`solvers_and_smoothing`): Layer 4 solver and auto-smoothing fuzzing.
 //!
-//! - Regime A routes arbitrary problems into all 12 solvers (`TrustRegionLm`, `Trf`,
-//!   `PoissonFisher`, `SparseLm`, `VarPro`, `NnlsLasso`, `Lbfgs`, `LbfgsB`, `NelderMead`,
-//!   `DifferentialEvolution`, `MultiStart`, `BasinHopping`) plus `AugmentedLagrangian` and
+//! - Regime A routes arbitrary problems into all 19 solvers (`TrustRegionLm`, `Trf`,
+//!   `Dogbox`, `CubicRegularization`, `PoissonFisher`, `SparseLm`, `VarPro`, `NnlsLasso`,
+//!   `Lbfgs`, `LbfgsB`, `NelderMead`, `DfoLs`, `Sqp`, `DifferentialEvolution`, `CmaEs`,
+//!   `DualAnnealing`, `BayesOpt`, `MultiStart`, `BasinHopping`) plus `AugmentedLagrangian` and
 //!   `FitBuilder::fit_auto_smooth` (`RemlFellnerSchall`, `Gcv`, `Aicc`) under strict resource caps,
 //!   asserting bounded termination and `FitReport` invariants on every `Ok`.
 //! - Regime B runs four structured differential checks: (a) `SparseJacobian` CSR products,
@@ -20,11 +21,12 @@ use nalgebra::{DMatrix, DVector};
 use rslmfit::__fuzz_internals::eval_problem_cost_at_phi;
 use rslmfit::models::{Constant, Gaussian, Linear};
 use rslmfit::{
-    AugmentedLagrangian, AutoSmoothConfig, BasinHopping, CallbackAction, Constraint,
-    DifferentialEvolution, EvalScratch, FitBuilder, FitProblem, FitReport, Lbfgs, LbfgsB, Loss,
-    Model, MultiStart, NelderMead, NnlsLasso, Objective, Parameter, Parameters, PoissonFisher,
-    Prior, SamplingStrategy, SmoothCriterion, SparseJacobian, SparseLm, TerminationReason, Trf,
-    TrustRegionLm, VarPro, Weights, constraint_expr,
+    Acquisition, AugmentedLagrangian, AutoSmoothConfig, BasinHopping, BayesOpt, CallbackAction,
+    CmaEs, Constraint, CubicRegularization, DfoLs, DifferentialEvolution, Dogbox, DualAnnealing,
+    EvalScratch, FitBuilder, FitProblem, FitReport, Lbfgs, LbfgsB, Loss, Model, MultiStart,
+    NelderMead, NnlsLasso, Objective, Parameter, Parameters, PoissonFisher, Prior,
+    SamplingStrategy, SmoothCriterion, SparseJacobian, SparseLm, Sqp, TerminationReason, Trf,
+    TrustRegionLm, TrustRegionScale, TrustRegionStep, VarPro, Weights, constraint_expr,
 };
 
 use crate::model_gen::draw_builtin_leaf_1d;
@@ -43,8 +45,8 @@ const MAX_POINTS: usize = 24;
 const MAX_FREE: usize = 6;
 /// Maximum local-solver iteration budget.
 const MAX_ITER: usize = 20;
-/// Number of solver routes in Regime A (12 solvers + `AugmentedLagrangian` + auto-smoothing).
-const N_ROUTES: u8 = 14;
+/// Number of solver routes in Regime A (19 solvers + `AugmentedLagrangian` + auto-smoothing).
+const N_ROUTES: u8 = 21;
 
 fn draw_smooth_vec(
     u: &mut Unstructured<'_>,
@@ -114,6 +116,16 @@ fn draw_inner_lm(u: &mut Unstructured<'_>) -> arbitrary::Result<TrustRegionLm> {
     s.qr_step = u.arbitrary()?;
     s.large_residual = u.arbitrary()?;
     s.broyden_updates = u.arbitrary()?;
+    s.scale = if u.arbitrary()? {
+        TrustRegionScale::Isotropic
+    } else {
+        TrustRegionScale::Jacobian
+    };
+    s.step_strategy = if u.arbitrary()? {
+        TrustRegionStep::MoreSorensen
+    } else {
+        TrustRegionStep::NielsenDamping
+    };
     Ok(s)
 }
 
@@ -356,6 +368,16 @@ fn run_route(u: &mut Unstructured<'_>, prob: &AdvProblem, route: u8) -> arbitrar
                 ftol: draw_tol(u)?,
                 xtol: draw_tol(u)?,
                 gtol: draw_tol(u)?,
+                scale: if u.arbitrary()? {
+                    TrustRegionScale::Isotropic
+                } else {
+                    TrustRegionScale::Jacobian
+                },
+                step_strategy: if u.arbitrary()? {
+                    TrustRegionStep::MoreSorensen
+                } else {
+                    TrustRegionStep::NielsenDamping
+                },
                 ..Trf::default()
             };
             let cap = s.max_iter;
@@ -510,6 +532,113 @@ fn run_route(u: &mut Unstructured<'_>, prob: &AdvProblem, route: u8) -> arbitrar
                 tol: draw_tol(u)?,
             };
             prob.check(b.solver(s).run(), None, &flag, "AugmentedLagrangian");
+        }
+        13 => {
+            let s = Dogbox {
+                max_iter: u.int_in_range(0..=MAX_ITER)?,
+                ftol: draw_tol(u)?,
+                xtol: draw_tol(u)?,
+                gtol: draw_tol(u)?,
+                scale: if u.arbitrary()? {
+                    TrustRegionScale::Isotropic
+                } else {
+                    TrustRegionScale::Jacobian
+                },
+                initial_radius: if u.arbitrary()? {
+                    Some(draw_cfg(u, 0.05, 10.0)?)
+                } else {
+                    None
+                },
+            };
+            let cap = s.max_iter;
+            prob.check(b.solver(s).run(), Some(cap), &flag, "Dogbox");
+        }
+        14 => {
+            let s = CubicRegularization {
+                max_iter: u.int_in_range(0..=MAX_ITER)?,
+                ftol: draw_tol(u)?,
+                xtol: draw_tol(u)?,
+                gtol: draw_tol(u)?,
+                initial_sigma: draw_cfg(u, 0.01, 100.0)?,
+                scale: if u.arbitrary()? {
+                    TrustRegionScale::Isotropic
+                } else {
+                    TrustRegionScale::Jacobian
+                },
+                large_residual: u.arbitrary()?,
+                ..CubicRegularization::default()
+            };
+            let cap = s.max_iter;
+            prob.check(b.solver(s).run(), Some(cap), &flag, "CubicRegularization");
+        }
+        15 => {
+            let s = DfoLs {
+                max_evals: u.int_in_range(0..=40)?,
+                initial_radius: draw_cfg(u, 0.05, 2.0)?,
+                min_radius: draw_tol(u)?,
+                ftol: draw_tol(u)?,
+                xtol: draw_tol(u)?,
+            };
+            prob.check(b.solver(s).run(), None, &flag, "DfoLs");
+        }
+        16 => {
+            let names = prob.params.names();
+            let s = Sqp {
+                constraints: draw_constraints(u, &names)?,
+                max_iter: u.int_in_range(0..=12)?,
+                ftol: draw_tol(u)?,
+                xtol: draw_tol(u)?,
+                gtol: draw_tol(u)?,
+                constraint_tol: draw_tol(u)?,
+            };
+            let cap = s.max_iter;
+            prob.check(b.solver(s).run(), Some(cap), &flag, "Sqp");
+        }
+        17 => {
+            let s = CmaEs {
+                max_generations: u.int_in_range(0..=6)?,
+                population_size: Some(u.int_in_range(4..=8)?),
+                initial_sigma: draw_cfg(u, 0.05, 3.0)?,
+                tol: draw_tol(u)?,
+                xtol: draw_tol(u)?,
+                seed: u.arbitrary()?,
+                polish: u.arbitrary()?,
+            };
+            prob.check(b.solver(s).run(), None, &flag, "CmaEs");
+        }
+        18 => {
+            let s = DualAnnealing {
+                max_iter: u.int_in_range(0..=8)?,
+                initial_temp: draw_cfg(u, 10.0, 5230.0)?,
+                restart_temp_ratio: draw_cfg(u, 1e-5, 0.2)?,
+                visit: draw_cfg(u, 1.1, 2.9)?,
+                accept: draw_cfg(u, -10.0, 0.5)?,
+                search_radius: draw_cfg(u, 0.5, 6.0)?,
+                seed: u.arbitrary()?,
+                polish: u.arbitrary()?,
+            };
+            prob.check(b.solver(s).run(), None, &flag, "DualAnnealing");
+        }
+        19 => {
+            let acq = if u.arbitrary()? {
+                Acquisition::ExpectedImprovement {
+                    xi: draw_cfg(u, 0.0, 0.2)?,
+                }
+            } else {
+                Acquisition::LowerConfidenceBound {
+                    kappa: draw_cfg(u, 0.1, 4.0)?,
+                }
+            };
+            let s = BayesOpt {
+                n_initial: u.int_in_range(2..=6)?,
+                n_iter: u.int_in_range(0..=4)?,
+                acquisition: acq,
+                n_candidates: u.int_in_range(16..=64)?,
+                search_radius: draw_cfg(u, 0.5, 6.0)?,
+                seed: u.arbitrary()?,
+                polish: u.arbitrary()?,
+            };
+            prob.check(b.solver(s).run(), None, &flag, "BayesOpt");
         }
         _ => {
             let criterion = match u.int_in_range(0_u8..=2)? {
