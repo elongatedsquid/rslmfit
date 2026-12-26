@@ -177,6 +177,245 @@ impl MoreSorensenFactor {
         })
     }
 
+    /// Factor a general (possibly indefinite) symmetric scaled Hessian $H_s \in \mathbb{R}^{p \times p}$
+    /// and descent gradient $g_s \in \mathbb{R}^p$ via symmetric eigendecomposition, preserving
+    /// negative eigenvalues for saddle-point escape in [`solve_cubic`](Self::solve_cubic).
+    pub fn from_indefinite_symmetric(
+        h_scaled: &DMatrix<f64>,
+        g_scaled: &DVector<f64>,
+    ) -> Option<Self> {
+        let p = h_scaled.ncols();
+        if p == 0
+            || !h_scaled.iter().all(|v| v.is_finite())
+            || !g_scaled.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let eig = h_scaled.clone().symmetric_eigen();
+        let ev_abs_max = eig
+            .eigenvalues
+            .iter()
+            .copied()
+            .map(f64::abs)
+            .fold(0.0_f64, f64::max);
+        if !ev_abs_max.is_finite() {
+            return None;
+        }
+        let g_norm = g_scaled.norm();
+        if !g_norm.is_finite() {
+            return None;
+        }
+        let scale_max = ev_abs_max.max(g_norm);
+        if scale_max <= 1e-300 {
+            return Some(Self {
+                basis: DMatrix::zeros(p, 0),
+                eigvals_norm: Vec::new(),
+                rhs_norm: Vec::new(),
+                scale_max: 0.0,
+                eig_tol: 1e-14,
+                p,
+            });
+        }
+        let qt_g = eig.eigenvectors.transpose() * g_scaled;
+        if !qt_g.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let inv_s = 1.0 / scale_max;
+        let mut eigvals_norm = Vec::with_capacity(p);
+        let mut rhs_norm = Vec::with_capacity(p);
+        for i in 0..p {
+            eigvals_norm.push(eig.eigenvalues[i] * inv_s);
+            rhs_norm.push(qt_g[i] * inv_s);
+        }
+        Some(Self {
+            basis: eig.eigenvectors,
+            eigvals_norm,
+            rhs_norm,
+            scale_max,
+            eig_tol: 1e-14,
+            p,
+        })
+    }
+
+    /// Solve the Adaptive Regularization with Cubics (ARC) subproblem
+    /// $\min_{p} -g_s^T p + \frac{1}{2} p^T H_s p + \frac{\sigma}{3} \|p\|_2^3$
+    /// for regularization weight `sigma > 0` (Cartis, Gould & Toint 2011).
+    ///
+    /// Handles both positive-definite and indefinite Hessians (including the hard case
+    /// at exact saddle points where $g_s$ is orthogonal to the negative-curvature eigenvector).
+    pub fn solve_cubic(&self, sigma: f64) -> MoreSorensenStep {
+        let k = self.eigvals_norm.len();
+        if k == 0 || !sigma.is_finite() || sigma <= 0.0 || self.scale_max <= 0.0 {
+            return MoreSorensenStep {
+                step: DVector::zeros(self.p),
+                alpha: 0.0,
+                on_boundary: false,
+                pred_red: 0.0,
+            };
+        }
+        let sigma_n = sigma / self.scale_max;
+        if !sigma_n.is_finite() || sigma_n <= 0.0 {
+            return MoreSorensenStep {
+                step: DVector::zeros(self.p),
+                alpha: 0.0,
+                on_boundary: false,
+                pred_red: 0.0,
+            };
+        }
+
+        // Find minimum normalized eigenvalue (may be negative for indefinite H)
+        let mut min_idx = 0_usize;
+        let mut lam_min = self.eigvals_norm[0];
+        for (i, &ev) in self.eigvals_norm.iter().enumerate() {
+            if ev < lam_min {
+                lam_min = ev;
+                min_idx = i;
+            }
+        }
+        let shift_floor = (-lam_min).max(0.0);
+        let b_norm = self
+            .rhs_norm
+            .iter()
+            .map(|b| b * b)
+            .sum::<f64>()
+            .sqrt();
+
+        // Check hard case: lam_min < 0 and rhs orthogonal to the most negative eigenspace
+        let mut hard_case_step: Option<(f64, Vec<f64>)> = None;
+        if shift_floor > 1e-14 {
+            let mut p_perp_sq = 0.0_f64;
+            let mut p_spec = vec![0.0_f64; k];
+            let mut has_min_rhs = false;
+            for i in 0..k {
+                let d = self.eigvals_norm[i] + shift_floor;
+                if d <= 1e-13 * (1.0 + shift_floor) {
+                    if self.rhs_norm[i].abs() > 1e-12 * b_norm.max(1e-30) {
+                        has_min_rhs = true;
+                        break;
+                    }
+                } else {
+                    let pi = self.rhs_norm[i] / d;
+                    p_spec[i] = pi;
+                    p_perp_sq += pi * pi;
+                }
+            }
+            if !has_min_rhs {
+                let target_norm = shift_floor / sigma_n;
+                if p_perp_sq <= target_norm * target_norm {
+                    let tau = (target_norm * target_norm - p_perp_sq).max(0.0).sqrt();
+                    p_spec[min_idx] += tau;
+                    hard_case_step = Some((shift_floor, p_spec));
+                }
+            }
+        }
+
+        let (alpha_n, p_spec) = hard_case_step.unwrap_or_else(|| {
+            // Solve strictly increasing secular equation psi(lam) = 1/||p(lam)|| - sigma_n/lam = 0
+            // on (shift_floor, +inf). Upper bound: lam <= shift_floor + sqrt(sigma_n * b_norm).
+            let mut lam_lo = shift_floor;
+            let mut lam_hi = shift_floor + (sigma_n * b_norm).sqrt().max(1e-15);
+            // Expand upper bound if needed so psi(lam_hi) >= 0 (i.e. sigma_n * ||p(lam_hi)|| <= lam_hi)
+            for _ in 0..32 {
+                let mut p_sq = 0.0_f64;
+                for i in 0..k {
+                    let d = self.eigvals_norm[i] + lam_hi;
+                    if d > 0.0 {
+                        let pi = self.rhs_norm[i] / d;
+                        p_sq += pi * pi;
+                    }
+                }
+                if sigma_n * p_sq.sqrt() <= lam_hi {
+                    break;
+                }
+                lam_lo = lam_hi;
+                lam_hi *= 4.0;
+            }
+
+            let mut lam = if lam_lo > 0.0 {
+                (lam_lo * lam_hi).sqrt()
+            } else {
+                (0.5 * lam_hi).max(1e-300)
+            };
+            let mut p_spec = vec![0.0_f64; k];
+            for _ in 0..48 {
+                let mut p_sq = 0.0_f64;
+                let mut dp_sum = 0.0_f64;
+                for i in 0..k {
+                    let d = self.eigvals_norm[i] + lam;
+                    if d > 0.0 {
+                        let pi = self.rhs_norm[i] / d;
+                        p_spec[i] = pi;
+                        p_sq += pi * pi;
+                        dp_sum += (pi * pi) / d;
+                    } else {
+                        p_spec[i] = 0.0;
+                    }
+                }
+                let p_norm = p_sq.sqrt();
+                if !p_norm.is_finite() || p_norm <= 0.0 {
+                    lam = if lam_lo > 0.0 {
+                        (lam_lo * lam_hi).sqrt()
+                    } else {
+                        (1e-3 * lam_hi).max(1e-300)
+                    };
+                    continue;
+                }
+                let target = sigma_n * p_norm;
+                if (lam - target).abs() <= 1e-4 * target.max(1e-30) {
+                    break;
+                }
+                if target > lam {
+                    lam_lo = lam_lo.max(lam);
+                } else {
+                    lam_hi = lam_hi.min(lam);
+                }
+                // Newton step on psi(lam) = 1/p_norm - sigma_n/lam = 0:
+                // psi' = dp_sum / p_norm^3 + sigma_n / lam^2
+                let psi = (1.0 / p_norm) - (sigma_n / lam);
+                let psi_p = (dp_sum / (p_sq * p_norm)) + (sigma_n / (lam * lam));
+                let cand = if psi_p > 0.0 { lam - psi / psi_p } else { f64::NAN };
+                if cand.is_finite() && cand > lam_lo && cand < lam_hi {
+                    lam = cand;
+                } else if lam_lo > 0.0 {
+                    lam = (lam_lo * lam_hi).sqrt();
+                } else {
+                    lam = (1e-3 * lam_hi).max(1e-300);
+                }
+                if (lam_hi - lam_lo) <= 1e-12 * lam_hi.max(1e-300) {
+                    break;
+                }
+            }
+            for i in 0..k {
+                let d = self.eigvals_norm[i] + lam;
+                p_spec[i] = if d > 0.0 { self.rhs_norm[i] / d } else { 0.0 };
+            }
+            (lam, p_spec)
+        });
+
+        let p_vec = DVector::from_vec(p_spec);
+        let step = &self.basis * &p_vec;
+        let p_norm = p_vec.norm();
+        // Cubic model reduction: g^T p - 0.5 p^T H p - (sigma/3) ||p||^3
+        let mut quad_red_n = 0.0_f64;
+        for i in 0..k {
+            let pi = p_vec[i];
+            quad_red_n += self.rhs_norm[i] * pi - 0.5 * self.eigvals_norm[i] * pi * pi;
+        }
+        let cubic_red_n = quad_red_n - (sigma_n / 3.0) * p_norm * p_norm * p_norm;
+        let pred_red = (cubic_red_n * self.scale_max).max(0.0);
+        let alpha = if self.scale_max < f64::MAX {
+            alpha_n * self.scale_max
+        } else {
+            alpha_n
+        };
+        MoreSorensenStep {
+            step,
+            alpha,
+            on_boundary: true,
+            pred_red,
+        }
+    }
+
     /// Solve the trust-region subproblem $\min_{\|p\|_2 \le \Delta} \frac{1}{2} p^T H_s p - g_s^T p$
     /// for radius `delta > 0` in $O(p)$ time using safeguarded Newton on the secular equation.
     pub fn solve(&self, delta: f64) -> MoreSorensenStep {
