@@ -155,6 +155,26 @@ impl SparseJacobian {
         }
     }
 
+    /// Compute the exact lower/upper half-bandwidth $b$ of the normal matrix $J^T J$:
+    /// $b = \max_i (\max(\text{cols}_i) - \min(\text{cols}_i))$.
+    /// Every non-zero entry $(r, c)$ of $J^T J$ satisfies $|r - c| \le b$.
+    pub fn normal_half_bandwidth(&self) -> usize {
+        let mut bw = 0_usize;
+        for win in self.row_ptr.windows(2).take(self.nrows) {
+            let cols = &self.col_idx[win[0]..win[1]];
+            if cols.len() >= 2 {
+                let mut lo = cols[0];
+                let mut hi = cols[0];
+                for &c in &cols[1..] {
+                    lo = lo.min(c);
+                    hi = hi.max(c);
+                }
+                bw = bw.max(hi - lo);
+            }
+        }
+        bw
+    }
+
     /// Assemble the symmetric $p \times p$ Gram matrix $H = J^T J$ directly from CSR rows
     /// in $O(\sum_i \text{nnz}_i^2)$ without allocating a dense $m \times p$ matrix.
     pub fn gram_matrix(&self) -> DMatrix<f64> {
@@ -482,6 +502,118 @@ impl SparseLm {
     }
 }
 
+/// Maximum normal-matrix half-bandwidth for which `SparseLm` uses exact $O(p b^2)$
+/// banded Cholesky factorization instead of Jacobi-PCG.
+const BANDED_CHOLESKY_MAX_BW: usize = 64;
+
+struct BandedWorkspace {
+    h_band: Vec<f64>,
+    l_band: Vec<f64>,
+}
+
+impl BandedWorkspace {
+    const fn new() -> Self {
+        Self {
+            h_band: Vec::new(),
+            l_band: Vec::new(),
+        }
+    }
+
+    /// Assemble the lower triangle of $H = J^T J$ in column-major banded storage
+    /// (`stride = bw + 1`, entry $(i, j)$ with $j \le i \le j + \text{bw}$ at `j * stride + (i - j)`).
+    fn assemble_gram(&mut self, j_sparse: &SparseJacobian, bw: usize) {
+        let p = j_sparse.ncols;
+        let stride = bw + 1;
+        let len = p * stride;
+        self.h_band.clear();
+        self.h_band.resize(len, 0.0);
+        for win in j_sparse.row_ptr.windows(2).take(j_sparse.nrows) {
+            let (start, end) = (win[0], win[1]);
+            let cols = &j_sparse.col_idx[start..end];
+            let vals = &j_sparse.values[start..end];
+            for ia in 0..cols.len() {
+                let ca = cols[ia];
+                let va = vals[ia];
+                for ib in ia..cols.len() {
+                    let cb = cols[ib];
+                    let (lo, hi) = if ca <= cb { (ca, cb) } else { (cb, ca) };
+                    self.h_band[lo * stride + (hi - lo)] += va * vals[ib];
+                }
+            }
+        }
+    }
+
+    /// Solve $(J^T J + \lambda \operatorname{diag}(d^2)) x = b$ via exact banded Cholesky ($L L^T$).
+    /// Returns `false` if the damped matrix is not numerically positive definite.
+    fn solve_damped(
+        &mut self,
+        p: usize,
+        bw: usize,
+        diag_scale: &[f64],
+        lambda: f64,
+        b: &[f64],
+        x_out: &mut [f64],
+    ) -> bool {
+        let stride = bw + 1;
+        let len = p * stride;
+        self.l_band.clear();
+        self.l_band.extend_from_slice(&self.h_band[..len]);
+        for (j, &ds) in diag_scale.iter().enumerate().take(p) {
+            self.l_band[j * stride] += lambda * ds * ds;
+        }
+
+        // In-place banded Cholesky factorization L * L^T = H + lambda * D^2
+        for j in 0..p {
+            let base = j * stride;
+            let diag = self.l_band[base];
+            if !diag.is_finite() || diag <= 1e-300 {
+                return false;
+            }
+            let ljj = diag.sqrt();
+            self.l_band[base] = ljj;
+            let inv_ljj = 1.0 / ljj;
+            let max_off = bw.min(p - 1 - j);
+            for k in 1..=max_off {
+                self.l_band[base + k] *= inv_ljj;
+            }
+            for c in 1..=max_off {
+                let ljc = self.l_band[base + c];
+                if ljc == 0.0 {
+                    continue;
+                }
+                let col_base = (j + c) * stride;
+                for r in c..=max_off {
+                    self.l_band[col_base + (r - c)] -= self.l_band[base + r] * ljc;
+                }
+            }
+        }
+
+        // Forward substitution: L y = b
+        x_out.copy_from_slice(b);
+        for j in 0..p {
+            let base = j * stride;
+            let yj = x_out[j] / self.l_band[base];
+            x_out[j] = yj;
+            let max_off = bw.min(p - 1 - j);
+            for k in 1..=max_off {
+                x_out[j + k] -= self.l_band[base + k] * yj;
+            }
+        }
+
+        // Backward substitution: L^T x = y
+        for j in (0..p).rev() {
+            let base = j * stride;
+            let max_off = bw.min(p - 1 - j);
+            let mut sum = x_out[j];
+            for k in 1..=max_off {
+                sum -= self.l_band[base + k] * x_out[j + k];
+            }
+            x_out[j] = sum / self.l_band[base];
+        }
+        x_out.iter().all(|v| v.is_finite())
+    }
+}
+
 struct PcgWorkspace {
     r: Vec<f64>,
     z: Vec<f64>,
@@ -549,7 +681,7 @@ fn pcg_solve(
     let tol = (cg_tol * b_norm).max(1e-14 * b_norm);
     let tol2 = tol * tol;
 
-    for _ in 0..max_cg_iter.min(p.saturating_mul(2).max(20)) {
+    for _ in 0..max_cg_iter.max(20) {
         // a_d = J^T (J d) + lambda * D^2 * d
         j_sparse.jt_j_matvec(d, a_d);
         let mut dad = 0.0_f64;
@@ -882,6 +1014,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
         let mut cost_history = Vec::new();
         let mut f0_buf = Vec::new();
         let mut pcg_ws = PcgWorkspace::new(p);
+        let mut banded_ws = BandedWorkspace::new();
         let mut j_sparse = SparseJacobian {
             nrows: 0,
             ncols: p,
@@ -1069,22 +1202,31 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
 
             let eff_cg_tol = self.cg_tol.min(max_cos.sqrt().clamp(1e-8, 1e-4));
             let eff_max_cg = self.max_cg_iter.max(4 * p);
+            let bw = j_sparse.normal_half_bandwidth();
+            let use_banded = bw <= BANDED_CHOLESKY_MAX_BW;
+            if use_banded {
+                banded_ws.assemble_gram(&j_sparse, bw);
+            }
             let mut accepted = false;
             for _inner in 0..48 {
                 if lambda > self.max_lambda {
                     break;
                 }
-                pcg_solve(
-                    &j_sparse,
-                    &diag_scale,
-                    &col_norms,
-                    lambda,
-                    &grad,
-                    eff_cg_tol,
-                    eff_max_cg,
-                    &mut pcg_ws,
-                    &mut dphi,
-                );
+                let solved_banded = use_banded
+                    && banded_ws.solve_damped(p, bw, &diag_scale, lambda, &grad, &mut dphi);
+                if !solved_banded {
+                    pcg_solve(
+                        &j_sparse,
+                        &diag_scale,
+                        &col_norms,
+                        lambda,
+                        &grad,
+                        eff_cg_tol,
+                        eff_max_cg,
+                        &mut pcg_ws,
+                        &mut dphi,
+                    );
+                }
 
                 if is_step_converged(&dphi, &phi, self.xtol) {
                     termination = TerminationReason::StepTolerance;
@@ -1272,5 +1414,55 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
         };
         report.cost_history = cost_history;
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn banded_cholesky_matches_dense_on_ill_conditioned_bvp() {
+        // Tridiagonal J -> pentadiagonal J^T J with half-bandwidth 2.
+        let p = 40;
+        let mut dense_j = DMatrix::<f64>::zeros(p, p);
+        for i in 0..p {
+            dense_j[(i, i)] = 2.0 + 1e-3 * (i as f64);
+            if i > 0 {
+                dense_j[(i, i - 1)] = -1.0;
+            }
+            if i + 1 < p {
+                dense_j[(i, i + 1)] = -1.0;
+            }
+        }
+        let j_sparse = SparseJacobian::from_dense(&dense_j, 0.0);
+        let bw = j_sparse.normal_half_bandwidth();
+        assert_eq!(bw, 2);
+
+        let diag_scale: Vec<f64> = (0..p).map(|i| 1.0 + 0.05 * (i as f64)).collect();
+        let lambda = 1e-8;
+        let b: Vec<f64> = (0..p).map(|i| ((i as f64) * 0.37).sin()).collect();
+
+        let mut ws = BandedWorkspace::new();
+        ws.assemble_gram(&j_sparse, bw);
+        let mut x_band = vec![0.0; p];
+        assert!(ws.solve_damped(p, bw, &diag_scale, lambda, &b, &mut x_band));
+
+        let mut h_dense = dense_j.transpose() * &dense_j;
+        for j in 0..p {
+            h_dense[(j, j)] += lambda * diag_scale[j] * diag_scale[j];
+        }
+        let x_dense = h_dense
+            .cholesky()
+            .expect("SPD dense system")
+            .solve(&DVector::from_column_slice(&b));
+
+        let max_err = x_band
+            .iter()
+            .zip(x_dense.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        let rel_err = max_err / x_dense.amax().max(1.0);
+        assert!(rel_err < 1e-12, "rel_err = {rel_err:.3e}, max_err = {max_err:.3e}");
     }
 }
