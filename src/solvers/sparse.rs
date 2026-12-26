@@ -502,6 +502,11 @@ impl SparseLm {
     }
 }
 
+/// Maximum parameter dimension `p` for which `SparseLm` uses exact CSR-assembled Gram
+/// Cholesky when the normal-matrix half-bandwidth exceeds [`BANDED_CHOLESKY_MAX_BW`]
+/// (e.g., multi-peak spectra with global baseline columns that create an arrow sparsity pattern).
+const DENSE_GRAM_CHOLESKY_MAX_P: usize = 192;
+
 /// Maximum normal-matrix half-bandwidth for which `SparseLm` uses exact $O(p b^2)$
 /// banded Cholesky factorization instead of Jacobi-PCG.
 const BANDED_CHOLESKY_MAX_BW: usize = 64;
@@ -681,7 +686,7 @@ fn pcg_solve(
     let tol = (cg_tol * b_norm).max(1e-14 * b_norm);
     let tol2 = tol * tol;
 
-    for _ in 0..max_cg_iter.max(20) {
+    for _ in 0..max_cg_iter.min(p.saturating_mul(2).max(20)) {
         // a_d = J^T (J d) + lambda * D^2 * d
         j_sparse.jt_j_matvec(d, a_d);
         let mut dad = 0.0_f64;
@@ -1201,20 +1206,47 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
             }
 
             let eff_cg_tol = self.cg_tol.min(max_cos.sqrt().clamp(1e-8, 1e-4));
-            let eff_max_cg = self.max_cg_iter.max(4 * p);
+            let eff_max_cg = self.max_cg_iter.max(2 * p);
             let bw = j_sparse.normal_half_bandwidth();
             let use_banded = bw <= BANDED_CHOLESKY_MAX_BW;
-            if use_banded {
+            let dense_gram = if use_banded {
                 banded_ws.assemble_gram(&j_sparse, bw);
-            }
+                None
+            } else if p <= DENSE_GRAM_CHOLESKY_MAX_P {
+                Some(j_sparse.gram_matrix())
+            } else {
+                None
+            };
+            let grad_vec = if dense_gram.is_some() {
+                Some(DVector::from_column_slice(&grad))
+            } else {
+                None
+            };
             let mut accepted = false;
             for _inner in 0..48 {
                 if lambda > self.max_lambda {
                     break;
                 }
-                let solved_banded = use_banded
-                    && banded_ws.solve_damped(p, bw, &diag_scale, lambda, &grad, &mut dphi);
-                if !solved_banded {
+                let solved_direct = if use_banded {
+                    banded_ws.solve_damped(p, bw, &diag_scale, lambda, &grad, &mut dphi)
+                } else if let (Some(h_base), Some(g_vec)) = (&dense_gram, &grad_vec) {
+                    let mut h_damped = h_base.clone();
+                    for (j, &ds) in diag_scale.iter().enumerate().take(p) {
+                        h_damped[(j, j)] += lambda * ds * ds;
+                    }
+                    nalgebra::Cholesky::new(h_damped).is_some_and(|chol| {
+                        let sol = chol.solve(g_vec);
+                        if sol.iter().all(|v| v.is_finite()) {
+                            dphi.copy_from_slice(sol.as_slice());
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                } else {
+                    false
+                };
+                if !solved_direct {
                     pcg_solve(
                         &j_sparse,
                         &diag_scale,
