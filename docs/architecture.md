@@ -44,8 +44,8 @@ flowchart TD
     subgraph SOLVE["3. Objectives, Auto-Smoothing & Optimization Engine"]
         OBJ["objective.rs (8 Objective variants incl. PoissonCash & PoissonWStat · Weights / GLS · Loss)"]
         FBLD["solver.rs (FitBuilder · FitProblem · Solver trait · IterationCallback) + smoothing.rs (fit_auto_smooth REML / GCV / AICc)"]
-        COM["solvers/common.rs (cost/grad · normal eqs · Poisson/W-stat Fisher · penalized EDF · Cholesky/SVD build_report)"]
-        SLVS["solvers/* (TrustRegionLm · Trf · PoissonFisher · SparseLm banded/CSR-Gram/PCG · NnlsLasso · VarPro · Lbfgs · LbfgsB · NelderMead · DiffEvol · MultiStart · BasinHopping)"]
+        COM["solvers/common.rs (cost/grad · normal eqs · Moré-Sorensen SVD/sym subproblem · Poisson/W-stat Fisher · penalized EDF · Cholesky/SVD build_report)"]
+        SLVS["solvers/* (TrustRegionLm · Trf Moré-Sorensen · PoissonFisher · SparseLm banded/CSR-Gram/PCG · NnlsLasso · VarPro · Lbfgs · LbfgsB · NelderMead · DiffEvol · MultiStart · BasinHopping)"]
     end
 
     subgraph SPECIAL["4. Multi-Dataset, Multi-Output, ODR, 2D Deconv, GPs & Batch"]

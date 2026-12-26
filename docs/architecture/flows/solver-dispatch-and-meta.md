@@ -25,7 +25,7 @@ flowchart TD
         VP["VarPro: split Linear vs Nonlinear params -> Golub-Pereyra/Kaufman SVD + O'Leary-Rust BVLS covar"]
         VP_OK{"Jointly linear local params, Linear loss, LeastSquares (OLS/WLS/GLS), quadratic priors & non-empty split?"}
         LASSO["NnlsLasso (FISTA + adaptive restart + active-set Gauss-Newton · exact L1/NNLS zeros)"]
-        TRF["Trf (Coleman-Li physical theta bounds + all MAP priors)"]
+        TRF["Trf (Coleman-Li physical theta bounds · explicit MoreSorensen SVD/sym trust-region radius · TrustRegionScale · all MAP priors)"]
         LBFGS["Lbfgs (phi) / LbfgsB (projected active-set theta)"]
         NM["NelderMead (derivative-free simplex in phi)"]
         SP["SparseLm (CSR SparseJacobian · banded Cholesky · CSR Gram Cholesky p <= 192 · adaptive Jacobi-PCG · colored FD)"]

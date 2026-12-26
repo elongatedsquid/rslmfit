@@ -20,12 +20,12 @@ flowchart TD
     subgraph COMMON["Shared Assembly & Diagnostics (solvers/common.rs)"]
         COST["eval_scalar_cost & _gls · eval_problem_cost & _and_grad · cash_deviance · wstat_deviance"]
         ASM["assemble_problem_weighted_system · assemble_normal_equations · assemble_poisson_fisher (Cash & Schur WStat) · prior normal eqs"]
-        STOP["scaled_gradient_cos_norm · is_step_converged · project_active_free_columns_covariance · unconstrained_covariance_report · build_report & _with_gram (SPD Cholesky fast path · penalized EDF · AIC/AICc/BIC)"]
+        STOP["MoreSorensenFactor (SVD/sym secular solver · TrustRegionScale · TrustRegionStep) · scaled_gradient_cos_norm · is_step_converged · project_active_free_columns_covariance · build_report & _with_gram (SPD Cholesky fast path · penalized EDF · AIC/AICc/BIC)"]
     end
 
     subgraph LOCAL["Local & Structured Solvers"]
-        LM["trust_region_lm.rs (TrustRegionLm · physical-unit Moré scaling · KKT bound projection & clipping · PSD bound curvature · GLS/prior Jet2 accel · Broyden · NL2SOL)"]
-        TRF["trf.rs (Trf · physical theta · Coleman-Li scaling · diag_scale lag cap · 1e-30 floor · all MAP priors · active-bound covar projection)"]
+        LM["trust_region_lm.rs (TrustRegionLm · physical-unit Moré scaling · opt-in MoreSorensen & TrustRegionScale · KKT bound projection & clipping · PSD bound curvature · Jet2 accel · Broyden · NL2SOL)"]
+        TRF["trf.rs (Trf · physical theta · explicit MoreSorensen SVD/sym trust-region radius · TrustRegionScale · Coleman-Li scaling · all MAP priors · active-bound covar projection)"]
         PF["poisson_fisher.rs (PoissonFisher · Cash & WStat damped Fisher scoring + MAP priors · physical-unit Moré scaling · fraction-to-boundary latent step clipping)"]
         LASSO["nnls_lasso.rs (NnlsLasso · backtracking FISTA + adaptive restart + active-set Gauss-Newton · exact L1/NNLS zeros)"]
         LBFGS["lbfgs.rs (Lbfgs in latent phi · LbfgsB active-set in physical theta + active-bound covar projection)"]

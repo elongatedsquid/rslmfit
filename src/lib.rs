@@ -37,8 +37,10 @@
 //!    tie graph into a `Send + Sync` [`CompiledModel`] bytecode tape paired with a
 //!    reusable [`EvalScratch`] slab for zero-allocation hot-loop evaluation.
 //! 4. **Optimize**: Solve via any [`Solver`] backend — [`TrustRegionLm`] (with
-//!    geodesic acceleration, Transtrum–Sethna Broyden updates, optional `NL2SOL`
-//!    curvature, callbacks, and cost history), [`Trf`], [`VarPro`] (with GLS,
+//!    geodesic acceleration, opt-in [`TrustRegionStep::MoreSorensen`] &
+//!    [`TrustRegionScale`], Transtrum–Sethna Broyden updates, optional `NL2SOL`
+//!    curvature, callbacks, and cost history), [`Trf`] (explicit Moré–Sorensen
+//!    Coleman–Li trust-region reflective), [`VarPro`] (with GLS,
 //!    quadratic priors, and O'Leary–Rust bounded covariance projection),
 //!    [`PoissonFisher`] (`PoissonCash` & `PoissonWStat`), [`SparseLm`] (exact
 //!    banded Cholesky, CSR Gram Cholesky fast path, CSR Jacobi-PCG & colored
