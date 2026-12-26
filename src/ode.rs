@@ -633,24 +633,20 @@ fn compute_ode_state_jacobian<const D: usize, Sys: OdeSystem<D>>(
     clippy::too_many_arguments,
     reason = "implicit stage solver takes ODE system, stage time, step factor, RHS anchor, initial guess, tolerances, and cached LU"
 )]
-fn solve_trbdf2_stage<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
+/// Solve the primal implicit stage equation $y - \beta f(t_{\text{stage}}, y, p) = r$
+/// via modified Newton iteration with lazy Jacobian refresh.
+fn solve_trbdf2_primal<const D: usize, Sys: OdeSystem<D>>(
     sys: &Sys,
     t_stage: f64,
     beta: f64,
-    r_stage: &[S; D],
+    r_val: &[f64; D],
     y_guess: &[f64; D],
-    params: &[S],
     params_val: &[f64],
     params_dual: &[Dual],
     rtol: f64,
     atol: f64,
     cached_lu: &mut Option<StackLu<D>>,
-) -> Option<[S; D]> {
-    let mut r_val = [0.0_f64; D];
-    for c in 0..D {
-        r_val[c] = r_stage[c].value();
-    }
-
+) -> Option<[f64; D]> {
     let mut y_cur = *y_guess;
     let mut jac_fresh = if cached_lu.is_none() {
         let jy = compute_ode_state_jacobian(sys, t_stage, &y_cur, params_dual)?;
@@ -729,9 +725,43 @@ fn solve_trbdf2_stage<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
         jac_fresh = false;
     }
 
-    if !converged {
-        return None;
+    converged.then_some(y_cur)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal TR-BDF2 stage solver passes state, Jacobian cache, and scalar scratch"
+)]
+fn solve_trbdf2_stage<S: Scalar + 'static, const D: usize, Sys: OdeSystem<D>>(
+    sys: &Sys,
+    t_stage: f64,
+    beta: f64,
+    r_stage: &[S; D],
+    y_guess: &[f64; D],
+    params: &[S],
+    params_val: &[f64],
+    params_dual: &[Dual],
+    rtol: f64,
+    atol: f64,
+    cached_lu: &mut Option<StackLu<D>>,
+) -> Option<[S; D]> {
+    let mut r_val = [0.0_f64; D];
+    for c in 0..D {
+        r_val[c] = r_stage[c].value();
     }
+
+    let y_cur = solve_trbdf2_primal(
+        sys,
+        t_stage,
+        beta,
+        &r_val,
+        y_guess,
+        params_val,
+        params_dual,
+        rtol,
+        atol,
+        cached_lu,
+    )?;
 
     let mut y_s = [S::constant(0.0); D];
     for c in 0..D {
@@ -1027,6 +1057,445 @@ fn integrate_direction_trbdf2<S: Scalar + 'static, const D: usize, Sys: OdeSyste
     false
 }
 
+/// Integrate `sys` with `TR-BDF2` and simultaneously propagate exact forward sensitivities
+/// $\partial y / \partial p_j$ for all $k$ parameters in a single primal pass, reusing each
+/// stage's converged primal root, state Jacobian $J_y$, and LU factorization across all $k$
+/// parameters (and skipping sensitivity work completely on rejected steps).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal simultaneous-sensitivity TR-BDF2 integrator passes caller-owned buffers"
+)]
+fn integrate_direction_trbdf2_with_jac<const D: usize, Sys: OdeSystem<D>>(
+    sys: &Sys,
+    params_val: &[f64],
+    t0: f64,
+    dir: f64,
+    targets: &[(f64, usize, usize)],
+    cfg: &OdeConfig,
+    params_dual: &mut Vec<Dual>,
+    out: &mut [f64],
+    jac_col_major: &mut [f64],
+    m_total: usize,
+) -> bool {
+    if targets.is_empty() {
+        return true;
+    }
+    let k = params_val.len();
+    let rtol = cfg.rtol.max(1e-13);
+    let atol = cfg.atol.max(1e-15);
+
+    params_dual.clear();
+    params_dual.extend(params_val.iter().map(|&v| Dual::constant(v)));
+
+    let mut y = sys.initial_state(params_val);
+    if y.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let mut sy = vec![[0.0_f64; D]; k];
+    for j in 0..k {
+        params_dual[j] = Dual::variable(params_val[j]);
+        let y_d = sys.initial_state(params_dual);
+        params_dual[j] = Dual::constant(params_val[j]);
+        for c in 0..D {
+            sy[j][c] = y_d[c].eps;
+        }
+    }
+
+    let mut idx = 0_usize;
+    while idx < targets.len() && (targets[idx].0 - t0).abs() <= 1e-15 {
+        let (_, ch, slot) = targets[idx];
+        out[slot] = if ch < D { y[ch] } else { f64::NAN };
+        for (j, sy_j) in sy.iter().enumerate() {
+            jac_col_major[j * m_total + slot] = if ch < D { sy_j[ch] } else { f64::NAN };
+        }
+        idx += 1;
+    }
+    if idx >= targets.len() {
+        return true;
+    }
+
+    let t_end = targets[targets.len() - 1].0;
+    let total_span = (t_end - t0).abs();
+    let mut f_n = sys.rhs(t0, &y, params_val);
+    if f_n.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let mut sf_n = vec![[0.0_f64; D]; k];
+    let t0_d = Dual::constant(t0);
+    for j in 0..k {
+        let mut y_d = [Dual::constant(0.0); D];
+        for c in 0..D {
+            y_d[c] = Dual::new(y[c], sy[j][c]);
+        }
+        params_dual[j] = Dual::variable(params_val[j]);
+        let f_d = sys.rhs(t0_d, &y_d, params_dual);
+        params_dual[j] = Dual::constant(params_val[j]);
+        for c in 0..D {
+            sf_n[j][c] = f_d[c].eps;
+        }
+    }
+
+    let mut h_mag = cfg.initial_step.map_or_else(
+        || {
+            let mut d0_sq = 0.0_f64;
+            let mut d1_sq = 0.0_f64;
+            for c in 0..D {
+                let sc = rtol * y[c].abs() + atol;
+                let r0 = y[c] / sc;
+                let r1v = f_n[c] / sc;
+                d0_sq += r0 * r0;
+                d1_sq += r1v * r1v;
+            }
+            let d0 = (d0_sq / (D as f64)).sqrt();
+            let d1 = (d1_sq / (D as f64)).sqrt();
+            let h0 = if d0 < 1e-5 || d1 < 1e-5 {
+                1e-6
+            } else {
+                0.01 * (d0 / d1)
+            };
+            h0.clamp(1e-14, total_span.max(1e-14))
+        },
+        |h_init| h_init.abs().clamp(1e-14, total_span.max(1e-14)),
+    );
+
+    let gamma = 2.0 - std::f64::consts::SQRT_2;
+    let d_coeff = 0.5f64 * -std::f64::consts::SQRT_2 + 1.0;
+    let w_gamma = 0.5 * (1.0 + std::f64::consts::SQRT_2);
+    let w_0 = 0.5 * (1.0 - std::f64::consts::SQRT_2);
+    let b_gamma = 1.0 / (6.0 * gamma * (1.0 - gamma));
+    let b_1 = (3.0f64 * -gamma + 2.0) / (6.0 * (1.0 - gamma));
+    let b_0 = (3.0f64 * gamma + -1.0) / (6.0 * gamma);
+    let half_omd = 0.5 * (1.0 - d_coeff);
+    let e_k0 = half_omd - b_0;
+    let e_kg = half_omd - b_gamma;
+    let e_k1 = d_coeff - b_1;
+
+    let mut t = t0;
+    let mut r1 = [0.0_f64; D];
+    let mut r2 = [0.0_f64; D];
+    let mut e_raw_vec = [0.0_f64; D];
+    let mut sy_gamma = vec![[0.0_f64; D]; k];
+    let mut sy_next = vec![[0.0_f64; D]; k];
+    let mut sf_next = vec![[0.0_f64; D]; k];
+
+    for _step in 0..cfg.max_steps {
+        let rem = (t_end - t) * dir;
+        if rem <= 1e-15 {
+            while idx < targets.len() {
+                let (_, ch, slot) = targets[idx];
+                out[slot] = if ch < D { y[ch] } else { f64::NAN };
+                for (j, sy_j) in sy.iter().enumerate() {
+                    jac_col_major[j * m_total + slot] = if ch < D { sy_j[ch] } else { f64::NAN };
+                }
+                idx += 1;
+            }
+            return true;
+        }
+        if h_mag > rem {
+            h_mag = rem;
+        }
+        let h = dir * h_mag;
+        let beta = d_coeff * h;
+
+        let t_gamma = gamma * h + t;
+        let mut y_guess1 = [0.0_f64; D];
+        for c in 0..D {
+            r1[c] = beta * f_n[c] + y[c];
+            y_guess1[c] = (gamma * h) * f_n[c] + y[c];
+        }
+        let mut stage_lu: Option<StackLu<D>> = None;
+        let Some(y_gamma) = solve_trbdf2_primal(
+            sys,
+            t_gamma,
+            beta,
+            &r1,
+            &y_guess1,
+            params_val,
+            params_dual,
+            rtol,
+            atol,
+            &mut stage_lu,
+        ) else {
+            h_mag *= 0.25;
+            if !h_mag.is_finite() || h_mag < 1e-15 {
+                return false;
+            }
+            continue;
+        };
+        let f_gamma = sys.rhs(t_gamma, &y_gamma, params_val);
+        if f_gamma.iter().any(|v| !v.is_finite()) {
+            h_mag *= 0.25;
+            if !h_mag.is_finite() || h_mag < 1e-15 {
+                return false;
+            }
+            continue;
+        }
+        let Some(jy_1) = compute_ode_state_jacobian(sys, t_gamma, &y_gamma, params_dual) else {
+            return false;
+        };
+        let Some(lu_1) = build_trbdf2_lu(&jy_1, beta) else {
+            h_mag *= 0.25;
+            if !h_mag.is_finite() || h_mag < 1e-15 {
+                return false;
+            }
+            continue;
+        };
+        stage_lu = Some(lu_1);
+
+        let t_next = t + h;
+        let mut y_guess2 = [0.0_f64; D];
+        let inv_gamma = 1.0 / gamma;
+        for c in 0..D {
+            r2[c] = w_gamma * y_gamma[c] + w_0 * y[c];
+            y_guess2[c] = inv_gamma * (y_gamma[c] - y[c]) + y[c];
+        }
+        let Some(y_next) = solve_trbdf2_primal(
+            sys,
+            t_next,
+            beta,
+            &r2,
+            &y_guess2,
+            params_val,
+            params_dual,
+            rtol,
+            atol,
+            &mut stage_lu,
+        ) else {
+            h_mag *= 0.25;
+            if !h_mag.is_finite() || h_mag < 1e-15 {
+                return false;
+            }
+            continue;
+        };
+        let f_next = sys.rhs(t_next, &y_next, params_val);
+        if f_next.iter().any(|v| !v.is_finite()) {
+            h_mag *= 0.25;
+            if !h_mag.is_finite() || h_mag < 1e-15 {
+                return false;
+            }
+            continue;
+        }
+        let Some(jy_2) = compute_ode_state_jacobian(sys, t_next, &y_next, params_dual) else {
+            return false;
+        };
+        let Some(lu_2) = build_trbdf2_lu(&jy_2, beta) else {
+            h_mag *= 0.25;
+            if !h_mag.is_finite() || h_mag < 1e-15 {
+                return false;
+            }
+            continue;
+        };
+
+        for c in 0..D {
+            e_raw_vec[c] = h * (e_k0 * f_n[c] + e_kg * f_gamma[c] + e_k1 * f_next[c]);
+        }
+        let e_filt = lu_2.solve_f64(&e_raw_vec).unwrap_or(e_raw_vec);
+        let mut err_sq = 0.0_f64;
+        for c in 0..D {
+            let scale = rtol * y[c].abs().max(y_next[c].abs()) + atol;
+            let ratio = e_filt[c] / scale;
+            err_sq += ratio * ratio;
+        }
+        let err = (err_sq / (D as f64)).sqrt();
+        if !err.is_finite() {
+            h_mag *= 0.25;
+            if !h_mag.is_finite() || h_mag < 1e-15 {
+                return false;
+            }
+            continue;
+        }
+
+        if err <= 1.0 {
+            let mut yg_const = [Dual::constant(0.0); D];
+            let mut yn_const = [Dual::constant(0.0); D];
+            for c in 0..D {
+                yg_const[c] = Dual::constant(y_gamma[c]);
+                yn_const[c] = Dual::constant(y_next[c]);
+            }
+            let tg_d = Dual::constant(t_gamma);
+            let tn_d = Dual::constant(t_next);
+            let inv_beta = 1.0 / beta;
+
+            for j in 0..k {
+                params_dual[j] = Dual::variable(params_val[j]);
+                let df1 = sys.rhs(tg_d, &yg_const, params_dual);
+                let df2 = sys.rhs(tn_d, &yn_const, params_dual);
+                params_dual[j] = Dual::constant(params_val[j]);
+
+                let mut rhs1 = [0.0_f64; D];
+                for c in 0..D {
+                    rhs1[c] = beta * (sf_n[j][c] + df1[c].eps) + sy[j][c];
+                }
+                let Some(s1) = lu_1.solve_f64(&rhs1) else {
+                    return false;
+                };
+                sy_gamma[j] = s1;
+
+                let mut r2_s = [0.0_f64; D];
+                let mut rhs2 = [0.0_f64; D];
+                for c in 0..D {
+                    let r2c = w_gamma * s1[c] + w_0 * sy[j][c];
+                    r2_s[c] = r2c;
+                    rhs2[c] = beta * df2[c].eps + r2c;
+                }
+                let Some(s2) = lu_2.solve_f64(&rhs2) else {
+                    return false;
+                };
+                sy_next[j] = s2;
+                for c in 0..D {
+                    sf_next[j][c] = (s2[c] - r2_s[c]) * inv_beta;
+                }
+            }
+
+            if idx < targets.len() && (targets[idx].0 - t) * dir <= h_mag + 1e-15 {
+                while idx < targets.len() {
+                    let (t_req, ch, slot) = targets[idx];
+                    let dist = (t_req - t) * dir;
+                    if dist <= h_mag + 1e-14 {
+                        let theta = if h_mag > 0.0 {
+                            (dist / h_mag).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        if ch < D {
+                            out[slot] = eval_hermite_state(theta, h, &y, &f_n, &y_next, &f_next, ch);
+                            for j in 0..k {
+                                jac_col_major[j * m_total + slot] = eval_hermite_state(
+                                    theta,
+                                    h,
+                                    &sy[j],
+                                    &sf_n[j],
+                                    &sy_next[j],
+                                    &sf_next[j],
+                                    ch,
+                                );
+                            }
+                        } else {
+                            out[slot] = f64::NAN;
+                            for j in 0..k {
+                                jac_col_major[j * m_total + slot] = f64::NAN;
+                            }
+                        }
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            t = t_next;
+            y = y_next;
+            f_n = f_next;
+            std::mem::swap(&mut sy, &mut sy_next);
+            std::mem::swap(&mut sf_n, &mut sf_next);
+
+            if idx >= targets.len() {
+                return true;
+            }
+            let fac = if err <= 1e-18 {
+                5.0
+            } else {
+                (0.9 * err.powf(-1.0 / 3.0)).clamp(0.2, 5.0)
+            };
+            h_mag *= fac;
+        } else {
+            let fac = (0.9 * err.powf(-1.0 / 3.0)).clamp(0.1, 0.5);
+            h_mag *= fac;
+            if !h_mag.is_finite() || h_mag < 1e-15 {
+                return false;
+            }
+        }
+    }
+
+    false
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal TR-BDF2 simultaneous-sensitivity request dispatcher"
+)]
+fn eval_requests_trbdf2_with_jac<const D: usize, Sys: OdeSystem<D>>(
+    sys: &Sys,
+    params_val: &[f64],
+    requests: &[(f64, usize)],
+    cfg: &OdeConfig,
+    fwd: &mut Vec<(f64, usize, usize)>,
+    bwd: &mut Vec<(f64, usize, usize)>,
+    params_dual: &mut Vec<Dual>,
+    out: &mut [f64],
+    jac_col_major: &mut [f64],
+) {
+    if requests.is_empty() {
+        return;
+    }
+    let m = requests.len();
+    let t0 = sys.t0();
+    if D == 0
+        || !t0.is_finite()
+        || !cfg.rtol.is_finite()
+        || cfg.rtol <= 0.0
+        || !cfg.atol.is_finite()
+        || cfg.atol <= 0.0
+        || cfg.max_steps == 0
+        || params_val.iter().any(|v| !v.is_finite())
+        || requests.iter().any(|&(t, ch)| !t.is_finite() || ch >= D)
+    {
+        out.fill(f64::NAN);
+        jac_col_major.fill(f64::NAN);
+        return;
+    }
+    fwd.clear();
+    bwd.clear();
+    let mut fwd_sorted = true;
+    let mut prev_fwd = f64::NEG_INFINITY;
+    for (slot, &(t, ch)) in requests.iter().enumerate() {
+        if t >= t0 {
+            if t < prev_fwd {
+                fwd_sorted = false;
+            }
+            prev_fwd = t;
+            fwd.push((t, ch, slot));
+        } else {
+            bwd.push((t, ch, slot));
+        }
+    }
+    if !fwd_sorted {
+        fwd.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    if !bwd.is_empty() {
+        bwd.sort_by(|a, b| b.0.total_cmp(&a.0));
+    }
+
+    let ok_f = integrate_direction_trbdf2_with_jac(
+        sys,
+        params_val,
+        t0,
+        1.0,
+        fwd,
+        cfg,
+        params_dual,
+        out,
+        jac_col_major,
+        m,
+    );
+    let ok_b = integrate_direction_trbdf2_with_jac(
+        sys,
+        params_val,
+        t0,
+        -1.0,
+        bwd,
+        cfg,
+        params_dual,
+        out,
+        jac_col_major,
+        m,
+    );
+    if !ok_f || !ok_b {
+        out.fill(f64::NAN);
+        jac_col_major.fill(f64::NAN);
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal ODE evaluator passes caller-owned scratch buffers to avoid allocations"
@@ -1292,6 +1761,20 @@ impl<const D: usize, Sys: OdeSystem<D>> Component<f64> for OdeComponent<D, Sys> 
                 );
                 return;
             }
+            if self.config.method == OdeMethod::StiffTrBdf2 {
+                eval_requests_trbdf2_with_jac(
+                    &*self.system,
+                    local_params,
+                    reqs,
+                    &self.config,
+                    fwd,
+                    bwd,
+                    trbdf2_params_dual,
+                    out,
+                    jac_col_major,
+                );
+                return;
+            }
             dual_p.clear();
             dual_p.extend(local_params.iter().map(|&v| Dual::constant(v)));
             dual_out.resize(m, Dual::constant(0.0));
@@ -1423,6 +1906,20 @@ impl<const D: usize, Sys: OdeSystem<D>> Component<ChannelPoint<f64>> for OdeComp
                     trbdf2_params_val,
                     trbdf2_params_dual,
                     out,
+                );
+                return;
+            }
+            if self.config.method == OdeMethod::StiffTrBdf2 {
+                eval_requests_trbdf2_with_jac(
+                    &*self.system,
+                    local_params,
+                    reqs,
+                    &self.config,
+                    fwd,
+                    bwd,
+                    trbdf2_params_dual,
+                    out,
+                    jac_col_major,
                 );
                 return;
             }
