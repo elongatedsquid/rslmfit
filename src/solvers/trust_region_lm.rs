@@ -235,6 +235,8 @@ impl TrustRegionLm {
         let mut phi = initial_phi.to_vec();
         let mut phi_try = vec![0.0_f64; p];
         let mut diag_scale = vec![0.0_f64; p];
+        let mut phys_scale = vec![0.0_f64; p];
+        let mut dtheta_dphi = vec![1.0_f64; p];
         let mut h_mat = DMatrix::<f64>::zeros(p, p);
         let mut a_mat = DMatrix::<f64>::zeros(p, p);
         let mut grad = DVector::<f64>::zeros(p);
@@ -324,6 +326,9 @@ impl TrustRegionLm {
             }
             let vals = &scratch.reg_vals[..m];
             let jac = &scratch.reg_jacs[..m * p];
+            compiled
+                .mapping()
+                .latent_jacobian_diag(&phi, &mut dtheta_dphi);
 
             let (cost, g_cos) = if use_qr {
                 let c = assemble_problem_weighted_system(
@@ -340,16 +345,28 @@ impl TrustRegionLm {
                 let mut max_cos = 0.0_f64;
                 for j in 0..p {
                     let col_norm = jw_mat.column(j).norm();
-                    if iter == 0 {
-                        diag_scale[j] = if col_norm > 1e-30 { col_norm } else { 1.0 };
-                    } else if col_norm > 1e-30 {
-                        // Adaptive Moré monotone scaling with a bounded lag cap (1e6):
-                        // preserves damping stability on moderate column shrinkage while
-                        // preventing permanent over-damping after extreme transient spikes
-                        // (e.g., NIST MGH10/Start1) where stale `diag_scale` would otherwise
-                        // swamp `sqrt(lambda)` even at the `1e-15` damping floor.
-                        diag_scale[j] = diag_scale[j].max(col_norm).min(col_norm * 1e6);
+                    // Moré monotone scaling tracked in physical units and mapped to latent
+                    // coordinates with current `d theta / d phi`, so approaching a finite bound
+                    // does not freeze the parameter via stale interior column norms.
+                    let jac_j = dtheta_dphi[j];
+                    let phys = if jac_j > 1e-300 {
+                        col_norm / jac_j
+                    } else {
+                        0.0
+                    };
+                    if iter == 0 || phys_scale[j] <= 0.0 {
+                        phys_scale[j] = if phys > 1e-30 { phys } else { 1.0 };
+                    } else if phys > 1e-30 {
+                        phys_scale[j] = phys_scale[j].max(phys).min(phys * 1e6);
                     }
+                    let d = phys_scale[j] * jac_j;
+                    diag_scale[j] = if d.is_finite() && d > 1e-30 {
+                        d
+                    } else if col_norm > 1e-30 {
+                        col_norm
+                    } else {
+                        1.0
+                    };
                     if c > 1e-300
                         && col_norm > 1e-300
                         && !compiled
@@ -454,16 +471,25 @@ impl TrustRegionLm {
                 let mut gc = 0.0_f64;
                 for j in 0..p {
                     let col_norm = h_mat[(j, j)].max(0.0).sqrt();
-                    if iter == 0 {
-                        diag_scale[j] = if col_norm > 1e-30 { col_norm } else { 1.0 };
-                    } else if col_norm > 1e-30 {
-                        // Adaptive Moré monotone scaling with a bounded lag cap (1e6):
-                        // preserves damping stability on moderate column shrinkage while
-                        // preventing permanent over-damping after extreme transient spikes
-                        // (e.g., NIST MGH10/Start1) where stale `diag_scale` would otherwise
-                        // swamp `sqrt(lambda)` even at the `1e-15` damping floor.
-                        diag_scale[j] = diag_scale[j].max(col_norm).min(col_norm * 1e6);
+                    let jac_j = dtheta_dphi[j];
+                    let phys = if jac_j > 1e-300 {
+                        col_norm / jac_j
+                    } else {
+                        0.0
+                    };
+                    if iter == 0 || phys_scale[j] <= 0.0 {
+                        phys_scale[j] = if phys > 1e-30 { phys } else { 1.0 };
+                    } else if phys > 1e-30 {
+                        phys_scale[j] = phys_scale[j].max(phys).min(phys * 1e6);
                     }
+                    let d = phys_scale[j] * jac_j;
+                    diag_scale[j] = if d.is_finite() && d > 1e-30 {
+                        d
+                    } else if col_norm > 1e-30 {
+                        col_norm
+                    } else {
+                        1.0
+                    };
                     if c > 1e-300
                         && col_norm > 1e-300
                         && !compiled
@@ -989,6 +1015,78 @@ mod tests {
                 .at_boundary
                 .iter()
                 .any(|n| n == line.slope().as_str())
+        );
+    }
+
+    #[test]
+    fn trust_region_lm_converges_on_large_residual_active_bound_brown_dennis() {
+        use crate::{ParamLinearity, ParamSpec, dual_component};
+
+        // Brown-Dennis (MGH #16) with active lower bound x1 >= 0 (RSS* ~ 2.1096e5).
+        // Physical-unit More scaling prevents latent bijection saturation from freezing x1.
+        let comp = dual_component!(
+            "bd_",
+            "BrownDennis",
+            [
+                ParamSpec::new("x1", 25.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x2", 5.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x3", -5.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x4", -1.0, ParamLinearity::Nonlinear),
+            ],
+            |x: f64, p| {
+                let t = (x + 1.0) / 5.0;
+                let a = p[0] + p[1] * S::constant(t) - S::constant(t.exp());
+                let b = p[2] + p[3] * S::constant(t.sin()) - S::constant(t.cos());
+                a * a + b * b
+            }
+        );
+        let model = Model::leaf(comp.clone());
+        let mut params = model.make_params().unwrap();
+        params
+            .set(comp.param("x1"), 25.0)
+            .unwrap()
+            .bounds(0.0, 50.0)
+            .unwrap();
+        params
+            .set(comp.param("x2"), 5.0)
+            .unwrap()
+            .bounds(-50.0, 50.0)
+            .unwrap();
+        params
+            .set(comp.param("x3"), -5.0)
+            .unwrap()
+            .bounds(-50.0, 50.0)
+            .unwrap();
+        params
+            .set(comp.param("x4"), -1.0)
+            .unwrap()
+            .bounds(-50.0, 50.0)
+            .unwrap();
+        let x: Vec<f64> = (0..20).map(|i| i as f64).collect();
+        let y = vec![0.0; 20];
+
+        let rep = model
+            .fit(&params, &x, &y)
+            .weights(Weights::Unweighted)
+            .solver(TrustRegionLm::default().with_max_iter(1000))
+            .run()
+            .unwrap();
+        assert!(
+            rep.converged(),
+            "expected convergence on bounded Brown-Dennis, got {:?} (niter={}, rss={:e})",
+            rep.termination,
+            rep.niter,
+            rep.rss
+        );
+        assert!(
+            rep.rss <= 2.11e5,
+            "expected constrained optimum rss <= 2.11e5, got {:e}",
+            rep.rss
+        );
+        assert!(
+            rep.at_boundary.iter().any(|n| n == "bd_x1"),
+            "expected bd_x1 active at lower bound, got {:?}",
+            rep.at_boundary
         );
     }
 }
