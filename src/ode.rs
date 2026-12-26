@@ -49,8 +49,6 @@ struct OdeScratch {
     reqs: Vec<(f64, usize)>,
     fwd: Vec<(f64, usize, usize)>,
     bwd: Vec<(f64, usize, usize)>,
-    dual_p: Vec<Dual>,
-    dual_out: Vec<Dual>,
     trbdf2_params_val: Vec<f64>,
     trbdf2_params_dual: Vec<Dual>,
 }
@@ -61,8 +59,6 @@ impl OdeScratch {
             reqs: Vec::new(),
             fwd: Vec::new(),
             bwd: Vec::new(),
-            dual_p: Vec::new(),
-            dual_out: Vec::new(),
             trbdf2_params_val: Vec::new(),
             trbdf2_params_dual: Vec::new(),
         }
@@ -1410,11 +1406,372 @@ fn integrate_direction_trbdf2_with_jac<const D: usize, Sys: OdeSystem<D>>(
     false
 }
 
+/// Integrate `sys` with `Dopri5` and simultaneously propagate exact forward sensitivities
+/// $\partial y / \partial p_j$ for all $k$ parameters in a single primal pass, skipping
+/// sensitivity work completely on rejected steps.
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal TR-BDF2 simultaneous-sensitivity request dispatcher"
+    reason = "internal simultaneous-sensitivity Dopri5 integrator passes caller-owned buffers"
 )]
-fn eval_requests_trbdf2_with_jac<const D: usize, Sys: OdeSystem<D>>(
+fn integrate_direction_dopri5_with_jac<const D: usize, Sys: OdeSystem<D>>(
+    sys: &Sys,
+    params_val: &[f64],
+    t0: f64,
+    dir: f64,
+    targets: &[(f64, usize, usize)],
+    cfg: &OdeConfig,
+    params_dual: &mut Vec<Dual>,
+    out: &mut [f64],
+    jac_col_major: &mut [f64],
+    m_total: usize,
+) -> bool {
+    if targets.is_empty() {
+        return true;
+    }
+    let k = params_val.len();
+    let rtol = cfg.rtol.max(1e-14);
+    let atol = cfg.atol.max(1e-15);
+
+    params_dual.clear();
+    params_dual.extend(params_val.iter().map(|&v| Dual::constant(v)));
+
+    let mut y = sys.initial_state(params_val);
+    if y.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let mut sy = vec![[0.0_f64; D]; k];
+    for j in 0..k {
+        params_dual[j] = Dual::variable(params_val[j]);
+        let y_d = sys.initial_state(params_dual);
+        params_dual[j] = Dual::constant(params_val[j]);
+        for c in 0..D {
+            sy[j][c] = y_d[c].eps;
+        }
+    }
+
+    let mut idx = 0_usize;
+    while idx < targets.len() && (targets[idx].0 - t0).abs() <= 1e-15 {
+        let (_, ch, slot) = targets[idx];
+        out[slot] = if ch < D { y[ch] } else { f64::NAN };
+        for (j, sy_j) in sy.iter().enumerate() {
+            jac_col_major[j * m_total + slot] = if ch < D { sy_j[ch] } else { f64::NAN };
+        }
+        idx += 1;
+    }
+    if idx >= targets.len() {
+        return true;
+    }
+
+    let t_end = targets[targets.len() - 1].0;
+    let total_span = (t_end - t0).abs();
+    let mut k1 = sys.rhs(t0, &y, params_val);
+    if k1.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let mut sk1 = vec![[0.0_f64; D]; k];
+    let t0_d = Dual::constant(t0);
+    for j in 0..k {
+        let mut y_d = [Dual::constant(0.0); D];
+        for c in 0..D {
+            y_d[c] = Dual::new(y[c], sy[j][c]);
+        }
+        params_dual[j] = Dual::variable(params_val[j]);
+        let f_d = sys.rhs(t0_d, &y_d, params_dual);
+        params_dual[j] = Dual::constant(params_val[j]);
+        for c in 0..D {
+            sk1[j][c] = f_d[c].eps;
+        }
+    }
+
+    let mut h_mag = cfg.initial_step.map_or_else(
+        || {
+            let mut d0_sq = 0.0_f64;
+            let mut d1_sq = 0.0_f64;
+            for c in 0..D {
+                let sc = rtol * y[c].abs() + atol;
+                let r0 = y[c] / sc;
+                let r1v = k1[c] / sc;
+                d0_sq += r0 * r0;
+                d1_sq += r1v * r1v;
+            }
+            let d0 = (d0_sq / (D as f64)).sqrt();
+            let d1 = (d1_sq / (D as f64)).sqrt();
+            let h0 = if d0 < 1e-5 || d1 < 1e-5 {
+                1e-6
+            } else {
+                0.01 * (d0 / d1)
+            };
+            h0.clamp(1e-12, total_span.max(1e-12))
+        },
+        |h_init| h_init.abs().clamp(1e-12, total_span.max(1e-12)),
+    );
+
+    let mut t = t0;
+    let mut y_s2 = [0.0_f64; D];
+    let mut y_s3 = [0.0_f64; D];
+    let mut y_s4 = [0.0_f64; D];
+    let mut y_s5 = [0.0_f64; D];
+    let mut y_s6 = [0.0_f64; D];
+    let mut y_next = [0.0_f64; D];
+    let mut r2 = [0.0_f64; D];
+    let mut r3 = [0.0_f64; D];
+    let mut r4 = [0.0_f64; D];
+    let mut r5 = [0.0_f64; D];
+    let mut sy_next = vec![[0.0_f64; D]; k];
+    let mut sk7 = vec![[0.0_f64; D]; k];
+    let mut sr2 = vec![[0.0_f64; D]; k];
+    let mut sr3 = vec![[0.0_f64; D]; k];
+    let mut sr4 = vec![[0.0_f64; D]; k];
+    let mut sr5 = vec![[0.0_f64; D]; k];
+
+    for _step in 0..cfg.max_steps {
+        let rem = (t_end - t) * dir;
+        if rem <= 1e-15 {
+            while idx < targets.len() {
+                let (_, ch, slot) = targets[idx];
+                out[slot] = if ch < D { y[ch] } else { f64::NAN };
+                for (j, sy_j) in sy.iter().enumerate() {
+                    jac_col_major[j * m_total + slot] = if ch < D { sy_j[ch] } else { f64::NAN };
+                }
+                idx += 1;
+            }
+            return true;
+        }
+        if h_mag > rem {
+            h_mag = rem;
+        }
+        let h = dir * h_mag;
+
+        for c in 0..D {
+            y_s2[c] = y[c] + h * (A21 * k1[c]);
+        }
+        let t2 = C2 * h + t;
+        let k2 = sys.rhs(t2, &y_s2, params_val);
+
+        for c in 0..D {
+            y_s3[c] = y[c] + h * (A31 * k1[c] + A32 * k2[c]);
+        }
+        let t3 = C3 * h + t;
+        let k3 = sys.rhs(t3, &y_s3, params_val);
+
+        for c in 0..D {
+            y_s4[c] = y[c] + h * (A41 * k1[c] + A42 * k2[c] + A43 * k3[c]);
+        }
+        let t4 = C4 * h + t;
+        let k4 = sys.rhs(t4, &y_s4, params_val);
+
+        for c in 0..D {
+            y_s5[c] = y[c] + h * (A51 * k1[c] + A52 * k2[c] + A53 * k3[c] + A54 * k4[c]);
+        }
+        let t5 = C5 * h + t;
+        let k5 = sys.rhs(t5, &y_s5, params_val);
+
+        for c in 0..D {
+            y_s6[c] =
+                y[c] + h * (A61 * k1[c] + A62 * k2[c] + A63 * k3[c] + A64 * k4[c] + A65 * k5[c]);
+        }
+        let t_next = t + h;
+        let k6 = sys.rhs(t_next, &y_s6, params_val);
+
+        for c in 0..D {
+            y_next[c] = y[c] + h * (B1 * k1[c] + B3 * k3[c] + B4 * k4[c] + B5 * k5[c] + B6 * k6[c]);
+        }
+        if y_next.iter().any(|v| !v.is_finite()) {
+            h_mag *= 0.25;
+            if !h_mag.is_finite() || h_mag < 1e-15 {
+                return false;
+            }
+            continue;
+        }
+        let k7 = sys.rhs(t_next, &y_next, params_val);
+        if k7.iter().any(|v| !v.is_finite()) {
+            h_mag *= 0.25;
+            if !h_mag.is_finite() || h_mag < 1e-15 {
+                return false;
+            }
+            continue;
+        }
+
+        let mut err_sq = 0.0_f64;
+        for c in 0..D {
+            let e_sum = E7 * k7[c] + E6 * k6[c] + E5 * k5[c] + E4 * k4[c] + E3 * k3[c] + E1 * k1[c];
+            let e_c = h * e_sum;
+            let scale = rtol * y[c].abs().max(y_next[c].abs()) + atol;
+            let ratio = e_c / scale;
+            err_sq += ratio * ratio;
+        }
+        let err = (err_sq / (D as f64)).sqrt();
+
+        if err <= 1.0 {
+            let has_targets = idx < targets.len() && (targets[idx].0 - t) * dir <= h_mag + 1e-15;
+            let (t2_d, t3_d, t4_d, t5_d, tn_d) = (
+                Dual::constant(t2),
+                Dual::constant(t3),
+                Dual::constant(t4),
+                Dual::constant(t5),
+                Dual::constant(t_next),
+            );
+            let mut y_d = [Dual::constant(0.0); D];
+
+            for j in 0..k {
+                params_dual[j] = Dual::variable(params_val[j]);
+                let syj = &sy[j];
+                let sk1j = &sk1[j];
+
+                for c in 0..D {
+                    y_d[c] = Dual::new(y_s2[c], syj[c] + h * (A21 * sk1j[c]));
+                }
+                let f2 = sys.rhs(t2_d, &y_d, params_dual);
+
+                for c in 0..D {
+                    y_d[c] = Dual::new(y_s3[c], syj[c] + h * (A31 * sk1j[c] + A32 * f2[c].eps));
+                }
+                let f3 = sys.rhs(t3_d, &y_d, params_dual);
+
+                for c in 0..D {
+                    y_d[c] = Dual::new(
+                        y_s4[c],
+                        syj[c] + h * (A41 * sk1j[c] + A42 * f2[c].eps + A43 * f3[c].eps),
+                    );
+                }
+                let f4 = sys.rhs(t4_d, &y_d, params_dual);
+
+                for c in 0..D {
+                    y_d[c] = Dual::new(
+                        y_s5[c],
+                        syj[c]
+                            + h * (A51 * sk1j[c]
+                                + A52 * f2[c].eps
+                                + A53 * f3[c].eps
+                                + A54 * f4[c].eps),
+                    );
+                }
+                let f5 = sys.rhs(t5_d, &y_d, params_dual);
+
+                for c in 0..D {
+                    y_d[c] = Dual::new(
+                        y_s6[c],
+                        syj[c]
+                            + h * (A61 * sk1j[c]
+                                + A62 * f2[c].eps
+                                + A63 * f3[c].eps
+                                + A64 * f4[c].eps
+                                + A65 * f5[c].eps),
+                    );
+                }
+                let f6 = sys.rhs(tn_d, &y_d, params_dual);
+
+                for c in 0..D {
+                    let s_next_c = syj[c]
+                        + h * (B1 * sk1j[c]
+                            + B3 * f3[c].eps
+                            + B4 * f4[c].eps
+                            + B5 * f5[c].eps
+                            + B6 * f6[c].eps);
+                    sy_next[j][c] = s_next_c;
+                    y_d[c] = Dual::new(y_next[c], s_next_c);
+                }
+                let f7 = sys.rhs(tn_d, &y_d, params_dual);
+                params_dual[j] = Dual::constant(params_val[j]);
+
+                for c in 0..D {
+                    sk7[j][c] = f7[c].eps;
+                }
+                if has_targets {
+                    for c in 0..D {
+                        let r2c = sy_next[j][c] - syj[c];
+                        let r3c = h * sk1j[c] - r2c;
+                        sr2[j][c] = r2c;
+                        sr3[j][c] = r3c;
+                        sr4[j][c] = r2c - h * sk7[j][c] - r3c;
+                        sr5[j][c] = h
+                            * (D1 * sk1j[c]
+                                + D3 * f3[c].eps
+                                + D4 * f4[c].eps
+                                + D5 * f5[c].eps
+                                + D6 * f6[c].eps
+                                + D7 * sk7[j][c]);
+                    }
+                }
+            }
+
+            if has_targets {
+                for c in 0..D {
+                    r2[c] = y_next[c] - y[c];
+                    r3[c] = h * k1[c] - r2[c];
+                    r4[c] = r2[c] - h * k7[c] - r3[c];
+                    r5[c] =
+                        h * (D1 * k1[c] + D3 * k3[c] + D4 * k4[c] + D5 * k5[c] + D6 * k6[c] + D7 * k7[c]);
+                }
+                while idx < targets.len() {
+                    let (t_req, ch, slot) = targets[idx];
+                    let dist = (t_req - t) * dir;
+                    if dist <= h_mag + 1e-14 {
+                        let theta = if h_mag > 0.0 {
+                            (dist / h_mag).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        if ch < D {
+                            out[slot] = eval_dense_state(theta, &y, &r2, &r3, &r4, &r5, ch);
+                            for j in 0..k {
+                                jac_col_major[j * m_total + slot] = eval_dense_state(
+                                    theta,
+                                    &sy[j],
+                                    &sr2[j],
+                                    &sr3[j],
+                                    &sr4[j],
+                                    &sr5[j],
+                                    ch,
+                                );
+                            }
+                        } else {
+                            out[slot] = f64::NAN;
+                            for j in 0..k {
+                                jac_col_major[j * m_total + slot] = f64::NAN;
+                            }
+                        }
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            t = t_next;
+            y = y_next;
+            k1 = k7;
+            std::mem::swap(&mut sy, &mut sy_next);
+            std::mem::swap(&mut sk1, &mut sk7);
+
+            if idx >= targets.len() {
+                return true;
+            }
+            let fac = if err <= 1e-20 {
+                5.0
+            } else {
+                (0.9 * err.powf(-0.2)).clamp(0.2, 5.0)
+            };
+            h_mag *= fac;
+        } else {
+            let fac = (0.9 * err.powf(-0.25)).clamp(0.1, 0.5);
+            h_mag *= fac;
+            if !h_mag.is_finite() || h_mag < 1e-15 {
+                return false;
+            }
+        }
+    }
+
+    false
+}
+
+/// Evaluate `sys` at `requests` and simultaneously compute exact parameter sensitivities
+/// for both [`OdeMethod::Dopri5`] and [`OdeMethod::StiffTrBdf2`] in a single primal pass.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal simultaneous-sensitivity ODE request dispatcher"
+)]
+fn eval_requests_with_jac<const D: usize, Sys: OdeSystem<D>>(
     sys: &Sys,
     params_val: &[f64],
     requests: &[(f64, usize)],
@@ -1466,30 +1823,60 @@ fn eval_requests_trbdf2_with_jac<const D: usize, Sys: OdeSystem<D>>(
         bwd.sort_by(|a, b| b.0.total_cmp(&a.0));
     }
 
-    let ok_f = integrate_direction_trbdf2_with_jac(
-        sys,
-        params_val,
-        t0,
-        1.0,
-        fwd,
-        cfg,
-        params_dual,
-        out,
-        jac_col_major,
-        m,
-    );
-    let ok_b = integrate_direction_trbdf2_with_jac(
-        sys,
-        params_val,
-        t0,
-        -1.0,
-        bwd,
-        cfg,
-        params_dual,
-        out,
-        jac_col_major,
-        m,
-    );
+    let (ok_f, ok_b) = match cfg.method {
+        OdeMethod::Dopri5 => (
+            integrate_direction_dopri5_with_jac(
+                sys,
+                params_val,
+                t0,
+                1.0,
+                fwd,
+                cfg,
+                params_dual,
+                out,
+                jac_col_major,
+                m,
+            ),
+            integrate_direction_dopri5_with_jac(
+                sys,
+                params_val,
+                t0,
+                -1.0,
+                bwd,
+                cfg,
+                params_dual,
+                out,
+                jac_col_major,
+                m,
+            ),
+        ),
+        OdeMethod::StiffTrBdf2 => (
+            integrate_direction_trbdf2_with_jac(
+                sys,
+                params_val,
+                t0,
+                1.0,
+                fwd,
+                cfg,
+                params_dual,
+                out,
+                jac_col_major,
+                m,
+            ),
+            integrate_direction_trbdf2_with_jac(
+                sys,
+                params_val,
+                t0,
+                -1.0,
+                bwd,
+                cfg,
+                params_dual,
+                out,
+                jac_col_major,
+                m,
+            ),
+        ),
+    };
     if !ok_f || !ok_b {
         out.fill(f64::NAN);
         jac_col_major.fill(f64::NAN);
@@ -1732,7 +2119,6 @@ impl<const D: usize, Sys: OdeSystem<D>> Component<f64> for OdeComponent<D, Sys> 
         out: &mut [f64],
         jac_col_major: &mut [f64],
     ) -> bool {
-        let m = x.len();
         let k = local_params.len();
         ODE_SCRATCH.with(|cell| {
             let mut sc = cell.borrow_mut();
@@ -1740,8 +2126,6 @@ impl<const D: usize, Sys: OdeSystem<D>> Component<f64> for OdeComponent<D, Sys> 
                 reqs,
                 fwd,
                 bwd,
-                dual_p,
-                dual_out,
                 trbdf2_params_val,
                 trbdf2_params_dual,
             } = &mut *sc;
@@ -1761,45 +2145,17 @@ impl<const D: usize, Sys: OdeSystem<D>> Component<f64> for OdeComponent<D, Sys> 
                 );
                 return;
             }
-            if self.config.method == OdeMethod::StiffTrBdf2 {
-                eval_requests_trbdf2_with_jac(
-                    &*self.system,
-                    local_params,
-                    reqs,
-                    &self.config,
-                    fwd,
-                    bwd,
-                    trbdf2_params_dual,
-                    out,
-                    jac_col_major,
-                );
-                return;
-            }
-            dual_p.clear();
-            dual_p.extend(local_params.iter().map(|&v| Dual::constant(v)));
-            dual_out.resize(m, Dual::constant(0.0));
-            for j in 0..k {
-                dual_p[j] = Dual::variable(local_params[j]);
-                eval_requests_scalar(
-                    &*self.system,
-                    dual_p,
-                    reqs,
-                    &self.config,
-                    fwd,
-                    bwd,
-                    trbdf2_params_val,
-                    trbdf2_params_dual,
-                    &mut dual_out[..m],
-                );
-                let col = &mut jac_col_major[j * m..(j + 1) * m];
-                for i in 0..m {
-                    if j == 0 {
-                        out[i] = dual_out[i].re;
-                    }
-                    col[i] = dual_out[i].eps;
-                }
-                dual_p[j] = Dual::constant(local_params[j]);
-            }
+            eval_requests_with_jac(
+                &*self.system,
+                local_params,
+                reqs,
+                &self.config,
+                fwd,
+                bwd,
+                trbdf2_params_dual,
+                out,
+                jac_col_major,
+            );
         });
         true
     }
@@ -1880,7 +2236,6 @@ impl<const D: usize, Sys: OdeSystem<D>> Component<ChannelPoint<f64>> for OdeComp
         out: &mut [f64],
         jac_col_major: &mut [f64],
     ) -> bool {
-        let m = x.len();
         let k = local_params.len();
         ODE_SCRATCH.with(|cell| {
             let mut sc = cell.borrow_mut();
@@ -1888,8 +2243,6 @@ impl<const D: usize, Sys: OdeSystem<D>> Component<ChannelPoint<f64>> for OdeComp
                 reqs,
                 fwd,
                 bwd,
-                dual_p,
-                dual_out,
                 trbdf2_params_val,
                 trbdf2_params_dual,
             } = &mut *sc;
@@ -1909,45 +2262,17 @@ impl<const D: usize, Sys: OdeSystem<D>> Component<ChannelPoint<f64>> for OdeComp
                 );
                 return;
             }
-            if self.config.method == OdeMethod::StiffTrBdf2 {
-                eval_requests_trbdf2_with_jac(
-                    &*self.system,
-                    local_params,
-                    reqs,
-                    &self.config,
-                    fwd,
-                    bwd,
-                    trbdf2_params_dual,
-                    out,
-                    jac_col_major,
-                );
-                return;
-            }
-            dual_p.clear();
-            dual_p.extend(local_params.iter().map(|&v| Dual::constant(v)));
-            dual_out.resize(m, Dual::constant(0.0));
-            for j in 0..k {
-                dual_p[j] = Dual::variable(local_params[j]);
-                eval_requests_scalar(
-                    &*self.system,
-                    dual_p,
-                    reqs,
-                    &self.config,
-                    fwd,
-                    bwd,
-                    trbdf2_params_val,
-                    trbdf2_params_dual,
-                    &mut dual_out[..m],
-                );
-                let col = &mut jac_col_major[j * m..(j + 1) * m];
-                for i in 0..m {
-                    if j == 0 {
-                        out[i] = dual_out[i].re;
-                    }
-                    col[i] = dual_out[i].eps;
-                }
-                dual_p[j] = Dual::constant(local_params[j]);
-            }
+            eval_requests_with_jac(
+                &*self.system,
+                local_params,
+                reqs,
+                &self.config,
+                fwd,
+                bwd,
+                trbdf2_params_dual,
+                out,
+                jac_col_major,
+            );
         });
         true
     }
