@@ -334,8 +334,18 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
 
             let mut eff_scale = vec![1.0_f64; p];
             for j in 0..p {
-                let s_cl = v_cl[j].clamp(1e-2, 1.0).sqrt();
-                eff_scale[j] = s_cl / diag_scale[j];
+                let at_lo = lo[j].is_finite()
+                    && x[j] <= 1e-15f64 * lo[j].abs().max(1.0) + lo[j]
+                    && g_min[j] >= 0.0;
+                let at_hi = hi[j].is_finite()
+                    && x[j] >= 1e-15f64 * -hi[j].abs().max(1.0) + hi[j]
+                    && g_min[j] <= 0.0;
+                if at_lo || at_hi {
+                    eff_scale[j] = 0.0;
+                } else {
+                    let s_cl = v_cl[j].clamp(1e-2, 1.0).sqrt();
+                    eff_scale[j] = s_cl / diag_scale[j];
+                }
             }
 
             let mut accepted = false;
@@ -835,9 +845,9 @@ mod tests {
                     t_prev = t_curr;
                     t_curr = next;
                 }
-                sum = sum + t_curr;
+                sum += t_curr;
             }
-            let integral = if deg % 2 == 0 {
+            let integral = if deg.is_multiple_of(2) {
                 -1.0 / ((deg * deg - 1) as f64)
             } else {
                 0.0

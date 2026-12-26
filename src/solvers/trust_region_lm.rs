@@ -1312,9 +1312,9 @@ mod tests {
                         t_prev = t_curr;
                         t_curr = next;
                     }
-                    sum = sum + t_curr;
+                    sum += t_curr;
                 }
-                let integral = if deg % 2 == 0 {
+                let integral = if deg.is_multiple_of(2) {
                     -1.0 / ((deg * deg - 1) as f64)
                 } else {
                     0.0
