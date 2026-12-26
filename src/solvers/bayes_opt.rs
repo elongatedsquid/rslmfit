@@ -17,6 +17,8 @@
 //!   machine learning algorithms."* NeurIPS 25, 2951–2959.
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nalgebra::{Cholesky, DMatrix, DVector};
 #[cfg(feature = "serde")]
@@ -747,25 +749,46 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for BayesOpt {
 
             let mut best_polished: Option<FitReport<X>> = None;
             let mut extra_nfev = 0_usize;
+            let stopped_in_polish = Arc::new(AtomicBool::new(false));
+            let polish_problem = problem.callback.as_ref().map_or_else(
+                || problem.clone(),
+                |orig_cb| {
+                    let cb_clone = Arc::clone(orig_cb);
+                    let flag_clone = Arc::clone(&stopped_in_polish);
+                    FitProblem {
+                        callback: Some(Arc::new(move |info: &IterationInfo| {
+                            let act = cb_clone(info);
+                            if act == CallbackAction::Stop {
+                                flag_clone.store(true, Ordering::SeqCst);
+                            }
+                            act
+                        })),
+                        ..problem.clone()
+                    }
+                },
+            );
+
             for s_idx in seeds {
                 let res = if matches!(
-                    problem.objective,
+                    polish_problem.objective,
                     Objective::PoissonCash | Objective::PoissonWStat { .. }
                 ) {
                     compiled
                         .with_initial_phi(&obs_phi[s_idx])
-                        .and_then(|c| PoissonFisher::default().solve(&c, problem, scratch))
+                        .and_then(|c| PoissonFisher::default().solve(&c, &polish_problem, scratch))
                 } else {
                     TrustRegionLm::default().solve_from_phi(
                         compiled,
-                        problem,
+                        &polish_problem,
                         scratch,
                         &obs_phi[s_idx],
                     )
                 };
+                let cb_stopped = stopped_in_polish.load(Ordering::SeqCst);
                 if let Ok(rep) = res {
                     extra_nfev += rep.nfev;
-                    let user_stopped = matches!(rep.termination, TerminationReason::UserStopped);
+                    let user_stopped =
+                        cb_stopped || matches!(rep.termination, TerminationReason::UserStopped);
                     let replace = best_polished
                         .as_ref()
                         .is_none_or(|b| rep.objective_cost < b.objective_cost);
@@ -773,11 +796,18 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for BayesOpt {
                         best_polished = Some(rep);
                     }
                     if user_stopped {
+                        termination = TerminationReason::UserStopped;
                         if let Some(ref mut bp) = best_polished {
                             bp.termination = TerminationReason::UserStopped;
                         }
                         break;
                     }
+                } else if cb_stopped {
+                    termination = TerminationReason::UserStopped;
+                    if let Some(ref mut bp) = best_polished {
+                        bp.termination = TerminationReason::UserStopped;
+                    }
+                    break;
                 }
             }
 

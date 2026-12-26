@@ -2676,21 +2676,32 @@ pub fn project_active_free_columns_covariance<X: Copy + Send + Sync + 'static>(
     }
     let svd = a_s_at.svd(true, true);
     let s_max = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
-    let a_s_at_pinv = if s_max > 0.0
+    let mut cov_proj = if s_max > 0.0
+        && s_max.is_finite()
         && let (Some(u), Some(v_t)) = (svd.u, svd.v_t)
     {
+        // Scale by s_max to prevent intermediate overflow on extreme-scale covariances (e.g. 1e200)
         let tol = s_max * 1e-12;
-        let inv_s = DVector::from_iterator(
+        let inv_s_scaled = DVector::from_iterator(
             k_act,
             svd.singular_values
                 .iter()
-                .map(|&sv| if sv > tol { 1.0 / sv } else { 0.0 }),
+                .map(|&sv| if sv > tol { s_max / sv } else { 0.0 }),
         );
-        v_t.transpose() * DMatrix::from_diagonal(&inv_s) * u.transpose()
+        let pinv_scaled = v_t.transpose() * DMatrix::from_diagonal(&inv_s_scaled) * u.transpose();
+        let s_at_scaled = &s_at / s_max;
+        let schur = (&s_at_scaled * pinv_scaled) * s_at.transpose();
+        if schur.iter().all(|v| v.is_finite()) {
+            sigma - schur
+        } else {
+            sigma.clone()
+        }
     } else {
-        DMatrix::<f64>::zeros(k_act, k_act)
+        sigma.clone()
     };
-    let mut cov_proj = sigma - &s_at * a_s_at_pinv * s_at.transpose();
+    if !cov_proj.iter().all(|v| v.is_finite()) {
+        cov_proj = sigma.clone();
+    }
     // Symmetrize and enforce exact zeros on active bound rows/cols
     for r in 0..p {
         for c in 0..=r {
@@ -2705,7 +2716,6 @@ pub fn project_active_free_columns_covariance<X: Copy + Send + Sync + 'static>(
             cov_proj[(j, r)] = 0.0;
         }
     }
-    report.cov_phi = cov_proj;
 
     // Recompute physical covariance, correlation, uncertainties, and derived SEs
     let n_total = report.compiled.n_total_params();
@@ -2715,7 +2725,7 @@ pub fn project_active_free_columns_covariance<X: Copy + Send + Sync + 'static>(
             m_mat[(r, c)] = scratch.m_jac[c * n_total + r];
         }
     }
-    let mut covariance = &m_mat * &report.cov_phi * m_mat.transpose();
+    let mut covariance = &m_mat * &cov_proj * m_mat.transpose();
     for r in 0..n_total {
         covariance[(r, r)] = covariance[(r, r)].max(0.0);
         for c in 0..r {
@@ -2723,6 +2733,9 @@ pub fn project_active_free_columns_covariance<X: Copy + Send + Sync + 'static>(
             covariance[(r, c)] = avg;
             covariance[(c, r)] = avg;
         }
+    }
+    if !cov_proj.iter().all(|v| v.is_finite()) || !covariance.iter().all(|v| v.is_finite()) {
+        return;
     }
     let mut correlation = DMatrix::<f64>::zeros(n_total, n_total);
     for i in 0..n_total {
@@ -2738,15 +2751,23 @@ pub fn project_active_free_columns_covariance<X: Copy + Send + Sync + 'static>(
             };
         }
     }
+    let derived = report
+        .compiled
+        .compute_derived_values(&scratch.theta, &covariance);
+    if !correlation.iter().all(|v| v.is_finite())
+        || derived
+            .values()
+            .any(|dv| !dv.value.is_finite() || !dv.stderr.is_finite())
+    {
+        return;
+    }
+
+    report.cov_phi = cov_proj;
     for (idx, name) in report.compiled.mapping.names.iter().enumerate() {
         let err = covariance[(idx, idx)].max(0.0).sqrt();
         report.uncertainties.insert(name.clone(), err);
     }
-
-    report.derived = report
-        .compiled
-        .compute_derived_values(&scratch.theta, &covariance);
-
+    report.derived = derived;
     report.covariance = covariance;
     report.correlation = correlation;
 }

@@ -430,7 +430,11 @@ impl<X: Copy + Send + Sync + 'static, const D: usize> MultiOutputModel<X, D> {
         let mut res: [Vec<f64>; D] = std::array::from_fn(|_| Vec::new());
         for (i, cp) in x_stacked.iter().enumerate() {
             if cp.channel < D {
-                res[cp.channel].push(y_stacked[i] - preds[i]);
+                let r = y_stacked[i] - preds[i];
+                if !r.is_finite() {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                res[cp.channel].push(r);
             }
         }
         Ok(res)
@@ -465,11 +469,15 @@ impl<X: Copy + Send + Sync + 'static, const D: usize> MultiOutputModel<X, D> {
             if !y_ch[d].is_empty() {
                 let mean = y_ch[d].iter().sum::<f64>() / (y_ch[d].len() as f64);
                 let ss_tot: f64 = y_ch[d].iter().map(|&v| (v - mean) * (v - mean)).sum();
-                r2[d] = if ss_tot > 0.0 {
+                let val = if ss_tot > 0.0 {
                     1.0 - rss[d] / ss_tot
                 } else {
                     1.0
                 };
+                if !mean.is_finite() || !ss_tot.is_finite() || !rss[d].is_finite() || !val.is_finite() {
+                    return Err(FitError::NonFiniteEvaluation);
+                }
+                r2[d] = val;
             }
         }
         Ok(r2)

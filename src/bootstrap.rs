@@ -603,12 +603,21 @@ impl<X: Copy + Send + Sync + 'static> FitReport<X> {
             let z0 = norm.inverse_cdf(frac);
             let a_j = accel[j];
             let bca_q = |z_a: f64| -> f64 {
+                if !z_a.is_finite() {
+                    return if z_a.is_sign_positive() { 1.0 } else { 0.0 };
+                }
                 let num = z0 + z_a;
                 let den = a_j * -num + 1.0;
-                if den.abs() > 1e-12 {
-                    norm.cdf(z0 + num / den).clamp(0.0, 1.0)
+                if den <= 1e-12 {
+                    return if num >= 0.0 { 1.0 } else { 0.0 };
+                }
+                let arg = z0 + num / den;
+                if arg.is_finite() {
+                    norm.cdf(arg).clamp(0.0, 1.0)
+                } else if arg.is_sign_positive() {
+                    1.0
                 } else {
-                    norm.cdf(z0 + num).clamp(0.0, 1.0)
+                    0.0
                 }
             };
             let bc_lo_q = bca_q(z_lo);
@@ -908,6 +917,43 @@ impl Rng {
             let z = self.next_normal();
             let v = (lambda.sqrt() * z + lambda).round();
             if v <= 0.0 { 0 } else { v as u64 }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Linear;
+    use crate::{Model, TrustRegionLm};
+
+    #[test]
+    fn bca_confidence_near_one_never_produces_nan() {
+        let lin = Linear::new("l_");
+        let model = Model::leaf(lin);
+        let params = model.make_params().unwrap();
+        let x = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let y = [1.0, 3.1, 4.9, 7.2, 8.8, 11.1];
+        let rep = model
+            .fit(&params, &x, &y)
+            .weights(Weights::Unweighted)
+            .solver(TrustRegionLm::default())
+            .run()
+            .unwrap();
+        let cfg = BootstrapConfig::default()
+            .with_n_samples(12)
+            .with_confidence(1.0 - 1e-16)
+            .with_seed(7);
+        let boot = rep
+            .bootstrap(&x, &y, &Weights::Unweighted, &TrustRegionLm::default(), &cfg)
+            .unwrap();
+        for s in boot.summaries.values() {
+            assert!(
+                s.bias_corrected_ci_lower.is_finite()
+                    && s.bias_corrected_ci_upper.is_finite()
+                    && s.bias_corrected_ci_lower <= s.bias_corrected_ci_upper,
+                "invalid BCa bounds: {s:?}"
+            );
         }
     }
 }

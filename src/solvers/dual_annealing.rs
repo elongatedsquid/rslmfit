@@ -14,6 +14,8 @@
 //!   annealing algorithm and its application to the Thomson model."* Phys. Lett. A 233, 216–220.
 
 use std::f64::consts::{PI, TAU};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{FitError, Result};
 use crate::objective::Objective;
@@ -325,20 +327,39 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DualAnnealing {
             {
                 local_polishes += 1;
                 let seed_phi = if improved_best { &best_phi } else { &cur_phi };
+                let stopped_in_polish = Arc::new(AtomicBool::new(false));
+                let polish_problem = problem.callback.as_ref().map_or_else(
+                    || problem.clone(),
+                    |orig_cb| {
+                        let cb_clone = Arc::clone(orig_cb);
+                        let flag_clone = Arc::clone(&stopped_in_polish);
+                        FitProblem {
+                            callback: Some(Arc::new(move |info: &IterationInfo| {
+                                let act = cb_clone(info);
+                                if act == CallbackAction::Stop {
+                                    flag_clone.store(true, Ordering::SeqCst);
+                                }
+                                act
+                            })),
+                            ..problem.clone()
+                        }
+                    },
+                );
                 let polish_res = if matches!(
-                    problem.objective,
+                    polish_problem.objective,
                     Objective::PoissonCash | Objective::PoissonWStat { .. }
                 ) {
                     compiled.with_initial_phi(seed_phi).and_then(|c| {
                         PoissonFisher::default()
                             .with_max_iter(60)
-                            .solve(&c, problem, scratch)
+                            .solve(&c, &polish_problem, scratch)
                     })
                 } else {
                     TrustRegionLm::default()
                         .with_max_iter(60)
-                        .solve_from_phi(compiled, problem, scratch, seed_phi)
+                        .solve_from_phi(compiled, &polish_problem, scratch, seed_phi)
                 };
+                let cb_stopped = stopped_in_polish.load(Ordering::SeqCst);
                 if let Ok(rep) = polish_res {
                     nfev += rep.nfev;
                     let p_cost = 0.5 * rep.objective_cost;
@@ -346,10 +367,13 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DualAnnealing {
                         best_cost = p_cost;
                         best_phi.copy_from_slice(&rep.phi);
                     }
-                    if matches!(rep.termination, TerminationReason::UserStopped) {
+                    if cb_stopped || matches!(rep.termination, TerminationReason::UserStopped) {
                         termination = TerminationReason::UserStopped;
                         break;
                     }
+                } else if cb_stopped {
+                    termination = TerminationReason::UserStopped;
+                    break;
                 }
             }
 
