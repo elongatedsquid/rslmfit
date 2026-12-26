@@ -734,11 +734,18 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for BayesOpt {
                 };
                 if let Ok(rep) = res {
                     extra_nfev += rep.nfev;
+                    let user_stopped = matches!(rep.termination, TerminationReason::UserStopped);
                     let replace = best_polished
                         .as_ref()
                         .is_none_or(|b| rep.objective_cost < b.objective_cost);
                     if replace {
                         best_polished = Some(rep);
+                    }
+                    if user_stopped {
+                        if let Some(ref mut bp) = best_polished {
+                            bp.termination = TerminationReason::UserStopped;
+                        }
+                        break;
                     }
                 }
             }

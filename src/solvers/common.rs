@@ -86,7 +86,12 @@ impl MoreSorensenFactor {
     /// via thin SVD without squaring the condition number.
     pub fn from_svd(jw_scaled: &DMatrix<f64>, rw: &DVector<f64>) -> Option<Self> {
         let p = jw_scaled.ncols();
-        if p == 0 || !jw_scaled.iter().all(|v| v.is_finite()) || !rw.iter().all(|v| v.is_finite()) {
+        if jw_scaled.nrows() == 0
+            || p == 0
+            || rw.len() != jw_scaled.nrows()
+            || !jw_scaled.iter().all(|v| v.is_finite())
+            || !rw.iter().all(|v| v.is_finite())
+        {
             return None;
         }
         let svd = jw_scaled.clone().svd(true, true);
@@ -135,7 +140,9 @@ impl MoreSorensenFactor {
     /// and descent gradient $g_s \in \mathbb{R}^p$ via symmetric eigendecomposition.
     pub fn from_symmetric(h_scaled: &DMatrix<f64>, g_scaled: &DVector<f64>) -> Option<Self> {
         let p = h_scaled.ncols();
-        if p == 0
+        if h_scaled.nrows() != p
+            || p == 0
+            || g_scaled.len() != p
             || !h_scaled.iter().all(|v| v.is_finite())
             || !g_scaled.iter().all(|v| v.is_finite())
         {
@@ -185,7 +192,9 @@ impl MoreSorensenFactor {
         g_scaled: &DVector<f64>,
     ) -> Option<Self> {
         let p = h_scaled.ncols();
-        if p == 0
+        if h_scaled.nrows() != p
+            || p == 0
+            || g_scaled.len() != p
             || !h_scaled.iter().all(|v| v.is_finite())
             || !g_scaled.iter().all(|v| v.is_finite())
         {

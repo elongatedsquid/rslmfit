@@ -321,7 +321,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
                             jf[(i, c)] = jw_mat[(i, orig_j)] * inv_d;
                         }
                     }
-                    if jf.iter().all(|v| v.is_finite()) {
+                    if n_rows > 0 && jf.iter().all(|v| v.is_finite()) {
                         let svd = jf.svd(true, true);
                         let s_max = svd
                             .singular_values

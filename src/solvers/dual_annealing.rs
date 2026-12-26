@@ -345,6 +345,10 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DualAnnealing {
                         best_cost = p_cost;
                         best_phi.copy_from_slice(&rep.phi);
                     }
+                    if matches!(rep.termination, TerminationReason::UserStopped) {
+                        termination = TerminationReason::UserStopped;
+                        break;
+                    }
                 }
             }
 

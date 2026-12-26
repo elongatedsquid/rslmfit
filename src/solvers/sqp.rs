@@ -183,6 +183,9 @@ fn solve_kkt_active(
     let p = g.len();
     let q = working.len();
     let dim = p + q;
+    if dim == 0 {
+        return None;
+    }
     let mut kkt = DMatrix::<f64>::zeros(dim, dim);
     let mut rhs = DVector::<f64>::zeros(dim);
 
@@ -223,6 +226,12 @@ fn solve_kkt_active(
 }
 
 impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
+    /// The covariance is projected onto the active-constraint nullspace in latent
+    /// coordinates, which a bound-free recompute would discard.
+    fn supports_unconstrained_covariance(&self) -> bool {
+        false
+    }
+
     fn solve(
         &self,
         compiled: &CompiledModel<X>,

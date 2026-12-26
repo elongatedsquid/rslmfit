@@ -214,7 +214,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DfoLs {
             return Err(FitError::NoFreeParameters);
         }
         let n_eff_priors = count_effective_prior_terms(problem.priors);
-        if m + n_eff_priors < p {
+        if m == 0 || m + n_eff_priors < p {
             return Err(FitError::NotEnoughData {
                 data_points: m,
                 free_params: p,
