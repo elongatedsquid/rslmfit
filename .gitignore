@@ -1,4 +1,6 @@
 /target/
+/Cargo.lock
+/.licenses/
 /fuzz/target/
 /fuzz/corpus/
 /fuzz/artifacts/
