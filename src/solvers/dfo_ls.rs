@@ -84,13 +84,15 @@ impl DfoLs {
 }
 
 /// Evaluate the weighted model prediction vector $w \odot f(\phi)$ (or GLS whitened
-/// $L^{-1} f(\phi)$) and total objective cost without computing any derivatives.
-fn eval_weighted_pred_and_cost<X: Copy + Send + Sync + 'static>(
+/// $L^{-1} f(\phi)$) into preallocated `pred_out` and return total objective cost without
+/// computing any derivatives.
+fn eval_weighted_pred_and_cost_into<X: Copy + Send + Sync + 'static>(
     compiled: &CompiledModel<X>,
     problem: &FitProblem<'_, X>,
     scratch: &mut EvalScratch,
     phi: &[f64],
-) -> Option<(DVector<f64>, f64)> {
+    pred_out: &mut DVector<f64>,
+) -> Option<f64> {
     let m = problem.x.len();
     compiled.eval(scratch, problem.x, phi).ok()?;
     let cost = eval_problem_cost(&scratch.reg_vals[..m], problem, compiled, scratch).ok()?;
@@ -98,22 +100,22 @@ fn eval_weighted_pred_and_cost<X: Copy + Send + Sync + 'static>(
         return None;
     }
     let vals = &scratch.reg_vals[..m];
-    let w_pred = if let Some(l) = problem.cov_cholesky {
-        let f_vec = DVector::from_column_slice(vals);
-        l.solve_lower_triangular(&f_vec)?
+    if let Some(l) = problem.cov_cholesky {
+        pred_out.copy_from_slice(vals);
+        if !l.solve_lower_triangular_mut(pred_out) {
+            return None;
+        }
+    } else if let Some(sw) = problem.sqrt_weights {
+        for i in 0..m {
+            pred_out[i] = sw[i] * vals[i];
+        }
     } else {
-        DVector::from_iterator(
-            m,
-            (0..m).map(|i| {
-                let sw = problem.sqrt_weights.map_or(1.0, |s| s[i]);
-                sw * vals[i]
-            }),
-        )
-    };
-    if !w_pred.iter().all(|v| v.is_finite()) {
+        pred_out.copy_from_slice(vals);
+    }
+    if !pred_out.iter().all(|v| v.is_finite()) {
         return None;
     }
-    Some((w_pred, cost))
+    Some(cost)
 }
 
 /// Compute weighted observation vector $w \odot y$ (or $L^{-1} y$ under GLS).
@@ -139,19 +141,21 @@ fn weighted_target<X: Copy + Send + Sync + 'static>(
 }
 
 /// Build the linear interpolation Jacobian $J \in \mathbb{R}^{m \times p}$ from $p+1$ points
-/// around `base_idx`, returning `(J, smallest_sv_ratio, worst_dir)`.
+/// around `base_idx` into reusable workspace matrices `s_mat` and `df_mat`, returning
+/// `(J, smallest_sv_ratio, worst_dir)`.
 fn build_interp_jacobian(
     pts: &[Vec<f64>],
     preds: &[DVector<f64>],
     base_idx: usize,
-    m: usize,
-    p: usize,
+    s_mat: &mut DMatrix<f64>,
+    df_mat: &mut DMatrix<f64>,
+    inv_sv: &mut DVector<f64>,
 ) -> Option<(DMatrix<f64>, f64, DVector<f64>)> {
+    let m = df_mat.nrows();
+    let p = s_mat.ncols();
     let base_phi = &pts[base_idx];
     let base_pred = &preds[base_idx];
 
-    let mut s_mat = DMatrix::<f64>::zeros(p, p);
-    let mut df_mat = DMatrix::<f64>::zeros(m, p);
     let mut col = 0_usize;
     for idx in 0..=p {
         if idx == base_idx {
@@ -172,7 +176,7 @@ fn build_interp_jacobian(
 
     // Solve J * S = dF  <=>  S^T * J^T = dF^T via SVD of S = U * diag(sv) * V^T:
     // J = dF * V * diag(1/sv) * U^T
-    let svd = s_mat.svd(true, true);
+    let svd = s_mat.clone().svd(true, true);
     let u = svd.u?;
     let vt = svd.v_t?;
     let sv = &svd.singular_values;
@@ -183,11 +187,18 @@ fn build_interp_jacobian(
     }
     let ratio = s_min / s_max;
     let tol = s_max * 1e-12;
-    let inv_sv = DVector::from_iterator(
-        p,
-        sv.iter().map(|&s| if s > tol { 1.0 / s } else { 0.0 }),
-    );
-    let j_mat = &df_mat * vt.transpose() * DMatrix::from_diagonal(&inv_sv) * u.transpose();
+    for i in 0..p {
+        inv_sv[i] = if sv[i] > tol { 1.0 / sv[i] } else { 0.0 };
+    }
+    // Right-scale V by inv_sv in-place (avoids p x p diagonal matrix allocation)
+    let mut v_scaled = vt.transpose();
+    for c in 0..p {
+        let s_inv = inv_sv[c];
+        for r in 0..p {
+            v_scaled[(r, c)] *= s_inv;
+        }
+    }
+    let j_mat = (&*df_mat * v_scaled) * u.transpose();
     if !j_mat.iter().all(|v| v.is_finite()) {
         return None;
     }
@@ -235,7 +246,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DfoLs {
         };
 
         let phi0 = compiled.initial_phi().to_vec();
-        let (pred0, cost0) = eval_weighted_pred_and_cost(compiled, problem, scratch, &phi0)
+        let mut pred0 = DVector::<f64>::zeros(m);
+        let cost0 = eval_weighted_pred_and_cost_into(compiled, problem, scratch, &phi0, &mut pred0)
             .ok_or(FitError::NonFiniteEvaluation)?;
         let mut nfev = 1_usize;
 
@@ -250,18 +262,19 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DfoLs {
         for j in 0..p {
             let step = delta * phi0[j].abs().max(1.0);
             let mut pj = phi0.clone();
+            let mut pred_j = DVector::<f64>::zeros(m);
             pj[j] += step;
-            let eval_res = eval_weighted_pred_and_cost(compiled, problem, scratch, &pj)
+            let cost_j = eval_weighted_pred_and_cost_into(compiled, problem, scratch, &pj, &mut pred_j)
                 .or_else(|| {
                     pj[j] = phi0[j] - step;
-                    eval_weighted_pred_and_cost(compiled, problem, scratch, &pj)
+                    eval_weighted_pred_and_cost_into(compiled, problem, scratch, &pj, &mut pred_j)
                 })
                 .or_else(|| {
                     pj[j] = phi0[j] + 0.1 * step;
-                    eval_weighted_pred_and_cost(compiled, problem, scratch, &pj)
-                });
+                    eval_weighted_pred_and_cost_into(compiled, problem, scratch, &pj, &mut pred_j)
+                })
+                .ok_or(FitError::NonFiniteEvaluation)?;
             nfev += 1;
-            let (pred_j, cost_j) = eval_res.ok_or(FitError::NonFiniteEvaluation)?;
             pts.push(pj);
             preds.push(pred_j);
             costs.push(cost_j);
@@ -280,6 +293,11 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DfoLs {
         let mut phi_try = vec![0.0_f64; p];
         let mut s_vec = DVector::<f64>::zeros(p);
         let mut js_buf = DVector::<f64>::zeros(m);
+        let mut rw_buf = DVector::<f64>::zeros(m);
+        let mut pred_try_buf = DVector::<f64>::zeros(m);
+        let mut s_mat = DMatrix::<f64>::zeros(p, p);
+        let mut df_mat = DMatrix::<f64>::zeros(m, p);
+        let mut inv_sv = DVector::<f64>::zeros(p);
 
         while nfev < max_evals {
             niter += 1;
@@ -307,9 +325,9 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DfoLs {
                 break;
             }
 
-            // Build linear interpolation Jacobian J around base_idx
+            // Build linear interpolation Jacobian J around base_idx using reusable workspace
             let Some((j_mat, sv_ratio, worst_dir)) =
-                build_interp_jacobian(&pts, &preds, base_idx, m, p)
+                build_interp_jacobian(&pts, &preds, base_idx, &mut s_mat, &mut df_mat, &mut inv_sv)
             else {
                 // Rebuild fresh coordinate simplex around base_idx at current delta
                 let base_phi = pts[base_idx].clone();
@@ -320,14 +338,18 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DfoLs {
                         break;
                     }
                     let slot = if j < base_idx { j } else { j + 1 };
-                    let mut pj = base_phi.clone();
-                    pj[j] += delta;
+                    phi_try.copy_from_slice(&base_phi);
+                    phi_try[j] += delta;
                     nfev += 1;
-                    if let Some((pr, c)) =
-                        eval_weighted_pred_and_cost(compiled, problem, scratch, &pj)
-                    {
-                        pts[slot] = pj;
-                        preds[slot] = pr;
+                    if let Some(c) = eval_weighted_pred_and_cost_into(
+                        compiled,
+                        problem,
+                        scratch,
+                        &phi_try,
+                        &mut pred_try_buf,
+                    ) {
+                        pts[slot].copy_from_slice(&phi_try);
+                        std::mem::swap(&mut preds[slot], &mut pred_try_buf);
                         costs[slot] = c;
                     } else {
                         rebuilt = false;
@@ -346,9 +368,11 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DfoLs {
                 continue;
             };
 
-            // Weighted residual r = w_y - w_pred(base)
-            let rw = &w_y - &preds[base_idx];
-            let Some(factor) = MoreSorensenFactor::from_svd(&j_mat, &rw) else {
+            // Weighted residual r = w_y - w_pred(base) (zero alloc)
+            for i in 0..m {
+                rw_buf[i] = w_y[i] - preds[base_idx][i];
+            }
+            let Some(factor) = MoreSorensenFactor::from_svd(&j_mat, &rw_buf) else {
                 delta *= 0.5;
                 continue;
             };
@@ -377,7 +401,13 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DfoLs {
                 phi_try[j] = pts[base_idx][j] + step_buf[j];
             }
             nfev += 1;
-            let trial_eval = eval_weighted_pred_and_cost(compiled, problem, scratch, &phi_try);
+            let trial_cost = eval_weighted_pred_and_cost_into(
+                compiled,
+                problem,
+                scratch,
+                &phi_try,
+                &mut pred_try_buf,
+            );
 
             // Identify farthest interpolation point from base_idx for replacement
             let mut far_idx = if base_idx == 0 { 1 } else { 0 };
@@ -398,21 +428,21 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DfoLs {
             }
             let max_dist = max_dist_sq.max(0.0).sqrt();
 
-            if let Some((pred_try, cost_try)) = trial_eval {
+            if let Some(cost_try) = trial_cost {
                 let actual_red = base_cost - cost_try;
                 s_vec.copy_from_slice(&step_buf);
                 j_mat.mul_to(&s_vec, &mut js_buf);
-                let pred_red = (rw.dot(&js_buf) - 0.5 * js_buf.norm_squared()).max(0.0);
+                let pred_red = (rw_buf.dot(&js_buf) - 0.5 * js_buf.norm_squared()).max(0.0);
 
                 if actual_red > 0.0 {
-                    // Accept trial step into interpolation set (replacing farthest point)
+                    // Accept trial step into interpolation set (zero-alloc swap into farthest slot)
                     let rho = if pred_red > 1e-300 {
                         actual_red / pred_red
                     } else {
                         1.0
                     };
                     pts[far_idx].copy_from_slice(&phi_try);
-                    preds[far_idx] = pred_try;
+                    std::mem::swap(&mut preds[far_idx], &mut pred_try_buf);
                     costs[far_idx] = cost_try;
                     base_idx = far_idx;
 
@@ -436,7 +466,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DfoLs {
                 // Rejected step: still insert if it improves geometry (closer than farthest point)
                 if step_norm < max_dist && max_dist > 2.0 * delta {
                     pts[far_idx].copy_from_slice(&phi_try);
-                    preds[far_idx] = pred_try;
+                    std::mem::swap(&mut preds[far_idx], &mut pred_try_buf);
                     costs[far_idx] = cost_try;
                 }
             }
@@ -449,11 +479,15 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DfoLs {
                         phi_try[j] = pts[base_idx][j] + delta * (worst_dir[j] / dir_norm);
                     }
                     nfev += 1;
-                    if let Some((pr, c)) =
-                        eval_weighted_pred_and_cost(compiled, problem, scratch, &phi_try)
-                    {
+                    if let Some(c) = eval_weighted_pred_and_cost_into(
+                        compiled,
+                        problem,
+                        scratch,
+                        &phi_try,
+                        &mut pred_try_buf,
+                    ) {
                         pts[far_idx].copy_from_slice(&phi_try);
-                        preds[far_idx] = pr;
+                        std::mem::swap(&mut preds[far_idx], &mut pred_try_buf);
                         costs[far_idx] = c;
                         if c < costs[base_idx] {
                             base_idx = far_idx;

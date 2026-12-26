@@ -157,11 +157,19 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CubicRegularization {
         let mut dphi = DVector::<f64>::zeros(p);
         let mut hd_buf = DVector::<f64>::zeros(p);
 
-        // Optional DGW (NL2SOL) residual-curvature matrix S_k
+        // Optional DGW (NL2SOL) residual-curvature matrix S_k and reusable scratch vectors
         let mut s_curv = DMatrix::<f64>::zeros(p, p);
-        let mut prev_phi: Option<Vec<f64>> = None;
+        let mut has_prev_dgw = false;
+        let mut prev_phi = vec![0.0_f64; p];
         let mut prev_jac: Vec<f64> = Vec::new();
         let mut prev_grad = DVector::<f64>::zeros(p);
+        let mut data_grad_buf = DVector::<f64>::zeros(p);
+        let mut s_vec = DVector::<f64>::zeros(p);
+        let mut j_prev_tr = DVector::<f64>::zeros(p);
+        let mut y_sharp = DVector::<f64>::zeros(p);
+        let mut y_full = DVector::<f64>::zeros(p);
+        let mut s_curv_s = DVector::<f64>::zeros(p);
+        let mut v_buf = DVector::<f64>::zeros(p);
 
         let mut sigma = if self.initial_sigma.is_finite() && self.initial_sigma > 0.0 {
             self.initial_sigma
@@ -189,7 +197,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CubicRegularization {
                 .mapping()
                 .latent_jacobian_diag(&phi, &mut dtheta_dphi);
 
-            let (cost, data_grad) = if quad_priors {
+            let cost = if quad_priors {
                 let c = assemble_problem_weighted_system(
                     vals,
                     jac,
@@ -201,20 +209,16 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CubicRegularization {
                 )?;
                 h_mat.gemm_tr(1.0, &jw_mat, &jw_mat, 0.0);
                 grad.gemv_tr(1.0, &jw_mat, &rw_vec, 0.0);
-                let dg = if self.large_residual {
-                    let mut g0 = DVector::<f64>::zeros(p);
+                if self.large_residual {
                     for j in 0..p {
                         let mut acc = 0.0;
                         for i in 0..m {
                             acc += jw_mat[(i, j)] * rw_vec[i];
                         }
-                        g0[j] = acc;
+                        data_grad_buf[j] = acc;
                     }
-                    Some(g0)
-                } else {
-                    None
-                };
-                (c, dg)
+                }
+                c
             } else {
                 let mut c = if problem.cov_cholesky.is_some()
                     || !matches!(problem.objective, Objective::LeastSquares)
@@ -246,11 +250,9 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CubicRegularization {
                         &mut grad,
                     )
                 };
-                let dg = if self.large_residual {
-                    Some(grad.clone())
-                } else {
-                    None
-                };
+                if self.large_residual {
+                    data_grad_buf.copy_from(&grad);
+                }
                 if !problem.priors.is_empty() {
                     c += add_priors_to_normal_eqs(
                         problem.priors,
@@ -260,7 +262,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CubicRegularization {
                         &mut grad,
                     )?;
                 }
-                (c, dg)
+                c
             };
 
             if !cost.is_finite() || !grad.iter().all(|v| v.is_finite()) {
@@ -268,10 +270,11 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CubicRegularization {
             }
 
             if self.large_residual {
-                if let Some(ref p_prev) = prev_phi {
-                    let s_vec =
-                        DVector::from_iterator(p, (0..p).map(|j| phi[j] - p_prev[j]));
-                    let mut j_prev_tr = DVector::<f64>::zeros(p);
+                if has_prev_dgw {
+                    for j in 0..p {
+                        s_vec[j] = phi[j] - prev_phi[j];
+                    }
+                    j_prev_tr.fill(0.0);
                     for i in 0..m {
                         let swi = problem.sqrt_weights.map_or(1.0, |sw| sw[i]);
                         let r = swi * (problem.y[i] - vals[i]);
@@ -281,28 +284,36 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CubicRegularization {
                             j_prev_tr[c_idx] += prev_jac[c_idx * m + i] * wr;
                         }
                     }
-                    let y_sharp = &j_prev_tr - data_grad.as_ref().unwrap_or(&grad);
-                    let y_full = &prev_grad - &grad;
+                    for j in 0..p {
+                        y_sharp[j] = j_prev_tr[j] - data_grad_buf[j];
+                        y_full[j] = prev_grad[j] - grad[j];
+                    }
                     let s_dot_y_sharp = s_vec.dot(&y_sharp);
-                    let s_dot_s_s = s_vec.dot(&(&s_curv * &s_vec));
+                    s_curv.mul_to(&s_vec, &mut s_curv_s);
+                    let s_dot_s_s = s_vec.dot(&s_curv_s);
                     if s_dot_s_s.abs() > 1e-30 && s_dot_y_sharp.is_finite() {
                         let tau = (s_dot_y_sharp / s_dot_s_s).clamp(0.0, 1.0);
                         s_curv *= tau;
+                        s_curv_s *= tau;
                     }
                     let denom = s_vec.dot(&y_full);
                     if denom > 1e-14 * s_vec.norm() * y_full.norm() {
-                        let v = &y_sharp - &s_curv * &s_vec;
-                        let alpha_dgw = v.dot(&s_vec) / (denom * denom);
+                        for j in 0..p {
+                            v_buf[j] = y_sharp[j] - s_curv_s[j];
+                        }
+                        let inv_denom = 1.0 / denom;
+                        let alpha_dgw = v_buf.dot(&s_vec) * inv_denom * inv_denom;
                         for r in 0..p {
                             for c_idx in 0..p {
-                                let num = y_full[r] * v[c_idx] + v[r] * y_full[c_idx];
+                                let num = y_full[r] * v_buf[c_idx] + v_buf[r] * y_full[c_idx];
                                 s_curv[(r, c_idx)] +=
-                                    (alpha_dgw * y_full[r]) * -y_full[c_idx] + num / denom;
+                                    (alpha_dgw * y_full[r]) * -y_full[c_idx] + num * inv_denom;
                             }
                         }
                     }
                 }
-                prev_phi = Some(phi.clone());
+                has_prev_dgw = true;
+                prev_phi.copy_from_slice(&phi);
                 prev_jac.clear();
                 prev_jac.extend_from_slice(jac);
                 prev_grad.copy_from(&grad);

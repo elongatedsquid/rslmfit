@@ -13,7 +13,7 @@
 //! - Nocedal, J., & Wright, S. J. (2006). *Numerical Optimization* (2nd ed.), Ch. 18
 //!   (*Sequential Quadratic Programming*), Springer.
 
-use nalgebra::{DMatrix, DVector};
+use nalgebra::{Cholesky, DMatrix, DVector};
 
 use crate::autodiff::Dual;
 use crate::constraints::{Constraint, project_active_constraints_covariance};
@@ -297,10 +297,19 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
         let mut c_vals_try = vec![0.0_f64; n_c];
         let mut c_jac = DMatrix::<f64>::zeros(n_c, p);
         let mut mults = vec![0.0_f64; n_c];
+        let mut nu_full = vec![0.0_f64; n_c];
+        let mut c_soc = vec![0.0_f64; n_c];
+        let mut working: Vec<usize> = Vec::with_capacity(n_c);
         let mut phi = compiled.initial_phi().to_vec();
         let mut phi_try = vec![0.0_f64; p];
         let mut phi_soc = vec![0.0_f64; p];
         let mut dphi = DVector::<f64>::zeros(p);
+        let mut g_lag = DVector::<f64>::zeros(p);
+        let mut g_lag_prev = DVector::<f64>::zeros(p);
+        let mut s_vec = DVector::<f64>::zeros(p);
+        let mut y_lag = DVector::<f64>::zeros(p);
+        let mut bs_vec = DVector::<f64>::zeros(p);
+        let mut r_vec = DVector::<f64>::zeros(p);
         let mut c_in_buf: Vec<f64> = Vec::new();
         let mut d_in_buf: Vec<Dual> = Vec::new();
 
@@ -397,8 +406,10 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
             )?;
             let (max_viol, l1_viol) = constraint_violations(&self.constraints, &c_vals);
 
-            // Compute Lagrangian gradient: nabla L = -grad + J_c^T * mults
-            let mut g_lag = -&grad;
+            // Compute Lagrangian gradient: nabla L = -grad + J_c^T * mults (zero alloc)
+            for j in 0..p {
+                g_lag[j] = -grad[j];
+            }
             for (ci, &lam_i) in mults.iter().enumerate() {
                 if lam_i != 0.0 {
                     for j in 0..p {
@@ -412,10 +423,14 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
                 if let (Some(p_prev), Some(g_obj_prev), Some(jc_prev), Some(b_cur)) =
                     (&prev_phi, &prev_grad_obj, &prev_c_jac, b_lag.as_mut())
                 {
-                    let s = DVector::from_iterator(p, (0..p).map(|j| phi[j] - p_prev[j]));
-                    if s.norm() > 1e-14 {
+                    for j in 0..p {
+                        s_vec[j] = phi[j] - p_prev[j];
+                    }
+                    if s_vec.norm() > 1e-14 {
                         // Evaluate both Lagrangian gradients at the SAME current multipliers `mults`
-                        let mut g_lag_prev = -g_obj_prev;
+                        for j in 0..p {
+                            g_lag_prev[j] = -g_obj_prev[j];
+                        }
                         for (ci, &lam_i) in mults.iter().enumerate() {
                             if lam_i != 0.0 {
                                 for j in 0..p {
@@ -423,28 +438,32 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
                                 }
                             }
                         }
-                        let y_lag = &g_lag - &g_lag_prev;
-                        let bs = &*b_cur * &s;
-                        let s_bs = s.dot(&bs);
+                        for j in 0..p {
+                            y_lag[j] = g_lag[j] - g_lag_prev[j];
+                        }
+                        b_cur.mul_to(&s_vec, &mut bs_vec);
+                        let s_bs = s_vec.dot(&bs_vec);
                         if s_bs > 1e-20 {
-                            let s_y = s.dot(&y_lag);
+                            let s_y = s_vec.dot(&y_lag);
                             let theta_p = if s_y >= 0.2 * s_bs {
                                 1.0
                             } else {
                                 (0.8 * s_bs) / (s_bs - s_y).max(1e-30)
                             };
-                            let r_vec = &y_lag * theta_p + &bs * (1.0 - theta_p);
-                            let s_r = s.dot(&r_vec);
+                            for j in 0..p {
+                                r_vec[j] = theta_p * y_lag[j] + (1.0 - theta_p) * bs_vec[j];
+                            }
+                            let s_r = s_vec.dot(&r_vec);
                             if s_r > 1e-20
                                 && r_vec.iter().all(|v| v.is_finite())
-                                && bs.iter().all(|v| v.is_finite())
+                                && bs_vec.iter().all(|v| v.is_finite())
                             {
                                 let inv_sr = 1.0 / s_r;
                                 let inv_sbs = 1.0 / s_bs;
                                 for r in 0..p {
                                     for c in 0..p {
-                                        b_cur[(r, c)] +=
-                                            r_vec[r] * r_vec[c] * inv_sr - bs[r] * bs[c] * inv_sbs;
+                                        b_cur[(r, c)] += r_vec[r] * r_vec[c] * inv_sr
+                                            - bs_vec[r] * bs_vec[c] * inv_sbs;
                                     }
                                 }
                             }
@@ -506,21 +525,29 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
                 let bound_curv = (-grad[r] * cur_ratio).max(0.0);
                 h_reg[(r, r)] += bound_curv + reg_lam * h_diag_max;
             }
-            // Project H_reg eigenvalues to strictly positive definite so QP is strictly convex
-            let eig_h = h_reg.clone().symmetric_eigen();
+            // Fast Cholesky SPD check (O(p^3/3)): skip expensive symmetric_eigen + 2 matmuls
+            // whenever H_reg is already strictly positive definite above ev_floor.
             let ev_floor = (reg_lam * h_diag_max).max(1e-10);
-            if eig_h.eigenvalues.iter().any(|&ev| ev < ev_floor) {
-                let ev_pos = DVector::from_iterator(
-                    p,
-                    eig_h.eigenvalues.iter().map(|&ev| ev.max(ev_floor)),
-                );
-                h_reg = &eig_h.eigenvectors
-                    * DMatrix::from_diagonal(&ev_pos)
-                    * eig_h.eigenvectors.transpose();
+            let already_spd = Cholesky::new(h_reg.clone()).is_some_and(|chol| {
+                let l_dirty = chol.l_dirty();
+                let min_diag = ev_floor.sqrt();
+                (0..p).all(|i| l_dirty[(i, i)] >= min_diag)
+            });
+            if !already_spd {
+                let eig_h = h_reg.clone().symmetric_eigen();
+                if eig_h.eigenvalues.iter().any(|&ev| ev < ev_floor) {
+                    let ev_pos = DVector::from_iterator(
+                        p,
+                        eig_h.eigenvalues.iter().map(|&ev| ev.max(ev_floor)),
+                    );
+                    h_reg = &eig_h.eigenvectors
+                        * DMatrix::from_diagonal(&ev_pos)
+                        * eig_h.eigenvectors.transpose();
+                }
             }
 
             // Active-set working set: all Eq + active/violated Leq
-            let mut working: Vec<usize> = Vec::with_capacity(n_c);
+            working.clear();
             for (ci, c) in self.constraints.iter().enumerate() {
                 match c {
                     Constraint::Eq(_) => working.push(ci),
@@ -532,7 +559,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
                 }
             }
 
-            let mut nu_full = vec![0.0_f64; n_c];
+            nu_full.fill(0.0);
             let mut solved_qp = false;
             for _ws_iter in 0..(2 * n_c + 4) {
                 let Some((d_cand, nu_w)) =
@@ -658,7 +685,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Sqp {
 
                         // Second-order correction (SOC) on first rejected full step when constraints curved
                         if ls_step == 0 && !working.is_empty() && l1_try > l1_viol {
-                            let mut c_soc = c_vals_try.clone();
+                            c_soc.copy_from_slice(&c_vals_try);
                             for &ci in &working {
                                 c_soc[ci] = c_vals_try[ci]
                                     - (0..p).map(|j| c_jac[(ci, j)] * dphi[j]).sum::<f64>();

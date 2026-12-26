@@ -175,17 +175,21 @@ fn halton(mut index: usize, base: usize) -> f64 {
     r
 }
 
-/// Isotropic Matérn-5/2 correlation kernel $k(u, v) = (1 + \sqrt{5} r + \frac{5}{3} r^2) e^{-\sqrt{5} r}$.
+/// Isotropic Matérn-5/2 correlation kernel from pre-scaled $s = \sqrt{5} \|u - v\|_2 / \ell$.
 #[inline]
-fn matern52_corr(u: &[f64], v: &[f64], ell: f64) -> f64 {
-    let inv_ell = 1.0 / ell.max(1e-6);
+fn matern52_from_s(s: f64) -> f64 {
+    (1.0 + s + (s * s) * (1.0 / 3.0)) * (-s).exp()
+}
+
+/// Isotropic Matérn-5/2 correlation kernel $k(u, v)$ using precomputed `sqrt5_over_ell = sqrt(5) / ell`.
+#[inline]
+fn matern52_corr_scaled(u: &[f64], v: &[f64], sqrt5_over_ell: f64) -> f64 {
     let mut sq = 0.0_f64;
     for (&ui, &vi) in u.iter().zip(v.iter()) {
-        let d = (ui - vi) * inv_ell;
+        let d = ui - vi;
         sq += d * d;
     }
-    let s = SQRT_5 * sq.sqrt();
-    (1.0 + s + (s * s) / 3.0) * (-s).exp()
+    matern52_from_s(sqrt5_over_ell * sq.sqrt())
 }
 
 /// Standard normal PDF $\phi(z)$ and CDF $\Phi(z)$.
@@ -203,7 +207,7 @@ struct Matern52Surrogate {
     n_obs: usize,
     l_mat: DMatrix<f64>,
     alpha: DVector<f64>,
-    ell: f64,
+    sqrt5_over_ell: f64,
     sigma_f2: f64,
     y_best: f64,
 }
@@ -255,6 +259,21 @@ impl Matern52Surrogate {
         let y_std = DVector::from_iterator(n, log_y.iter().map(|&v| (v - mean) / std));
         let y_best = y_std.iter().copied().fold(f64::INFINITY, f64::min);
 
+        // Precompute upper-triangular pairwise Euclidean distances ONCE across all 7 length-scale trials
+        let mut pair_dist = vec![0.0_f64; n * n];
+        for i in 0..n {
+            let xi = &xs_flat[i * dim..(i + 1) * dim];
+            for j in (i + 1)..n {
+                let xj = &xs_flat[j * dim..(j + 1) * dim];
+                let mut sq = 0.0_f64;
+                for (&a, &b) in xi.iter().zip(xj.iter()) {
+                    let d = a - b;
+                    sq += d * d;
+                }
+                pair_dist[i * n + j] = sq.sqrt();
+            }
+        }
+
         // Select length-scale ell by exact profiled Cholesky marginal log-likelihood
         type GpFitState = (Cholesky<f64, nalgebra::Dyn>, DVector<f64>, f64, f64);
         let noise = 1e-4_f64;
@@ -263,13 +282,13 @@ impl Matern52Surrogate {
         let mut best_state: Option<GpFitState> = None;
 
         for &ell in &ell_grid {
+            let s5_inv_ell = SQRT_5 / ell;
             let mut k_mat = DMatrix::<f64>::zeros(n, n);
             for i in 0..n {
                 k_mat[(i, i)] = 1.0 + noise;
-                let xi = &xs_flat[i * dim..(i + 1) * dim];
+                let row_off = i * n;
                 for j in (i + 1)..n {
-                    let xj = &xs_flat[j * dim..(j + 1) * dim];
-                    let kij = matern52_corr(xi, xj, ell);
+                    let kij = matern52_from_s(s5_inv_ell * pair_dist[row_off + j]);
                     k_mat[(i, j)] = kij;
                     k_mat[(j, i)] = kij;
                 }
@@ -302,7 +321,7 @@ impl Matern52Surrogate {
             n_obs: n,
             l_mat,
             alpha,
-            ell,
+            sqrt5_over_ell: SQRT_5 / ell.max(1e-6),
             sigma_f2,
             y_best,
         })
@@ -313,7 +332,7 @@ impl Matern52Surrogate {
     fn predict_into(&self, u: &[f64], k_buf: &mut DVector<f64>) -> (f64, f64) {
         for i in 0..self.n_obs {
             let xi = &self.xs_flat[i * self.dim..(i + 1) * self.dim];
-            k_buf[i] = matern52_corr(u, xi, self.ell);
+            k_buf[i] = matern52_corr_scaled(u, xi, self.sqrt5_over_ell);
         }
         let mu = k_buf.dot(&self.alpha);
         // In-place forward substitution L v = k_star (overwrites k_buf with v)
@@ -554,7 +573,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for BayesOpt {
             if let Some(gp) = Matern52Surrogate::fit(&obs_u_flat, p, &obs_cost) {
                 let n_obs = obs_cost.len();
                 #[cfg(feature = "parallel")]
-                let (best_cand_idx, mut best_score) = {
+                let (best_cand_idx, mut best_score) = if n_cands * n_obs >= 8192 {
                     use rayon::prelude::*;
                     (0..n_cands)
                         .into_par_iter()
@@ -569,6 +588,18 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for BayesOpt {
                             || (0, f64::NEG_INFINITY),
                             |a, b| if b.1 > a.1 { b } else { a },
                         )
+                } else {
+                    let mut k_buf = DVector::<f64>::zeros(n_obs);
+                    (0..n_cands)
+                        .map(|idx| {
+                            let u = &cands_flat[idx * p..(idx + 1) * p];
+                            (
+                                idx,
+                                gp.acquisition_score_into(u, self.acquisition, &mut k_buf),
+                            )
+                        })
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                        .unwrap_or((0, f64::NEG_INFINITY))
                 };
                 #[cfg(not(feature = "parallel"))]
                 let (best_cand_idx, mut best_score) = {

@@ -1,6 +1,6 @@
 //! Stress benchmark for Layer 3: all 8 `Objective` variants, robust `Loss`
-//! functions, GLS `Weights::Covariance`, all 12 built-in `Solver` backends,
-//! `AugmentedLagrangian` (nonlinear `Constraint`s + `Prior`s), and
+//! functions, GLS `Weights::Covariance`, all 19 built-in `Solver` backends,
+//! `AugmentedLagrangian` & `Sqp` (nonlinear `Constraint`s + `Prior`s), and
 //! `FitBuilder::fit_auto_smooth` (`REML`, `GCV`, `AICc`).
 
 #![allow(
@@ -15,8 +15,9 @@ use common::{BenchRunner, Rng, make_multi_gaussian_spectrum, parse_args};
 use nalgebra::DMatrix;
 use rslmfit::models::{BSpline, Constant, Gaussian, Linear, LogisticStep};
 use rslmfit::solvers::{
-    BasinHopping, DifferentialEvolution, Lbfgs, LbfgsB, MultiStart, NelderMead, NnlsLasso,
-    PoissonFisher, SparseLm, Trf, TrustRegionLm, VarPro,
+    BasinHopping, BayesOpt, CmaEs, CubicRegularization, DfoLs, DifferentialEvolution, Dogbox,
+    DualAnnealing, Lbfgs, LbfgsB, MultiStart, NelderMead, NnlsLasso, PoissonFisher, SparseLm, Sqp,
+    Trf, TrustRegionLm, VarPro,
 };
 use rslmfit::{
     AutoSmoothConfig, AugmentedLagrangian, Constraint, Loss, Model, Objective, Prior,
@@ -48,12 +49,30 @@ fn main() {
         });
     }
 
-    // 2. Trf (Trust-Region Reflective with tight box bounds & ties)
+    // 2. Trf, Dogbox & CubicRegularization (bounded multi-peak spectrum head-to-head)
     {
         runner.run("trf_bounded", scale.pick(5, 15, 30), || {
             let rep = model
                 .fit(&init_params, &x, &y)
                 .solver(Trf::default())
+                .run()
+                .unwrap();
+            assert!(rep.chisq.is_finite());
+            rep.chisq
+        });
+        runner.run("dogbox_bounded", scale.pick(5, 15, 30), || {
+            let rep = model
+                .fit(&init_params, &x, &y)
+                .solver(Dogbox::default())
+                .run()
+                .unwrap();
+            assert!(rep.chisq.is_finite());
+            rep.chisq
+        });
+        runner.run("cubic_regularization", scale.pick(5, 15, 30), || {
+            let rep = model
+                .fit(&init_params, &x, &y)
+                .solver(CubicRegularization::default())
                 .run()
                 .unwrap();
             assert!(rep.chisq.is_finite());
@@ -302,7 +321,8 @@ fn main() {
         });
     }
 
-    // 9. Derivative-free & global meta-solvers: NelderMead, DifferentialEvolution, MultiStart, BasinHopping
+    // 9. Derivative-free & global meta-solvers: NelderMead, DfoLs, DifferentialEvolution,
+    //    CmaEs, DualAnnealing, BayesOpt, MultiStart, BasinHopping
     {
         let (m_small, p_small, x_small, y_small) =
             make_multi_gaussian_spectrum(scale.pick(60, 120, 240), 2, 0.5, 0x610B_A101);
@@ -311,11 +331,22 @@ fn main() {
             max_iter: scale.pick(200, 500, 1000),
             ..NelderMead::default()
         };
+        let dfo = DfoLs::default().with_max_evals(scale.pick(200, 500, 800));
         let de = DifferentialEvolution {
             max_generations: scale.pick(20, 50, 100),
             seed: 42,
             ..DifferentialEvolution::default()
         };
+        let cma = CmaEs::default()
+            .with_max_generations(scale.pick(20, 40, 80))
+            .with_seed(42);
+        let da = DualAnnealing::default()
+            .with_max_iter(scale.pick(20, 40, 80))
+            .with_seed(42);
+        let bo = BayesOpt::default()
+            .with_n_initial(scale.pick(8, 12, 16))
+            .with_n_iter(scale.pick(12, 20, 30))
+            .with_seed(42);
         let ms = MultiStart::new(TrustRegionLm::default(), scale.pick(4, 8, 16));
         let bh = BasinHopping::new(TrustRegionLm::default(), scale.pick(4, 8, 16));
 
@@ -328,9 +359,19 @@ fn main() {
             assert!(total.is_finite());
             total
         });
+
+        runner.run("v06_dfo_and_global_solvers", scale.pick(2, 5, 10), || {
+            let r1 = m_small.fit(&p_small, &x_small, &y_small).solver(dfo.clone()).run().unwrap();
+            let r2 = m_small.fit(&p_small, &x_small, &y_small).solver(cma.clone()).run().unwrap();
+            let r3 = m_small.fit(&p_small, &x_small, &y_small).solver(da.clone()).run().unwrap();
+            let r4 = m_small.fit(&p_small, &x_small, &y_small).solver(bo.clone()).run().unwrap();
+            let total = r1.chisq + r2.chisq + r3.chisq + r4.chisq;
+            assert!(total.is_finite());
+            total
+        });
     }
 
-    // 10. AugmentedLagrangian with nonlinear Constraint + MAP Prior
+    // 10. AugmentedLagrangian & Sqp with nonlinear Constraint + MAP Prior
     {
         let g1 = Gaussian::new("a_");
         let g2 = Gaussian::new("b_");
@@ -355,13 +396,25 @@ fn main() {
         // Inequality constraint: center_b - center_a >= 8.0  =>  8.0 - (center_b - center_a) <= 0
         let sep_constraint: Constraint =
             constraint_expr!(leq [g1.center(), g2.center()], |v| S::constant(8.0) - (v[1] - v[0]));
-        let aug_lag = AugmentedLagrangian::new(Lbfgs::default(), vec![sep_constraint]);
+        let aug_lag = AugmentedLagrangian::new(Lbfgs::default(), vec![sep_constraint.clone()]);
+        let sqp = Sqp::new().add_constraint(sep_constraint);
 
         runner.run("augmented_lagrangian", scale.pick(4, 12, 24), || {
             let rep = m_con
                 .fit(&p_c, &x_c, &y_c)
                 .prior(sigma_prior.clone())
                 .solver(aug_lag.clone())
+                .run()
+                .unwrap();
+            assert!(rep.chisq.is_finite());
+            rep.chisq
+        });
+
+        runner.run("sqp_constrained", scale.pick(4, 12, 24), || {
+            let rep = m_con
+                .fit(&p_c, &x_c, &y_c)
+                .prior(sigma_prior.clone())
+                .solver(sqp.clone())
                 .run()
                 .unwrap();
             assert!(rep.chisq.is_finite());

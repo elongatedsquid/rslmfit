@@ -207,11 +207,11 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CmaEs {
             .max(1.0) as usize;
         let mut gens_since_eig = 0_usize;
 
-        let mut z_pop: Vec<DVector<f64>> = vec![DVector::zeros(p); lambda];
-        let mut y_pop: Vec<DVector<f64>> = vec![DVector::zeros(p); lambda];
         let mut x_pop: Vec<Vec<f64>> = vec![vec![0.0; p]; lambda];
+        let mut costs: Vec<f64> = vec![0.0; lambda];
         let mut order: Vec<usize> = (0..lambda).collect();
         let mut dz_buf = DVector::<f64>::zeros(p);
+        let mut y_k_buf = DVector::<f64>::zeros(p);
         let mut old_mean = DVector::<f64>::zeros(p);
         let mut y_w = DVector::<f64>::zeros(p);
         let mut step_k_buf = DVector::<f64>::zeros(p);
@@ -221,37 +221,41 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CmaEs {
         for generation in 0..self.max_generations {
             niter = generation + 1;
 
-            // Sample lambda offspring: x_k = mean + sigma * B * D * z_k
-            for k in 0..lambda {
+            // Sample lambda offspring: x_k = mean + sigma * B * D * z_k (zero per-gen alloc)
+            for cand in &mut x_pop {
                 for j in 0..p {
-                    let zj = rng.next_normal();
-                    z_pop[k][j] = zj;
-                    dz_buf[j] = eig_d[j] * zj;
+                    dz_buf[j] = eig_d[j] * rng.next_normal();
                 }
-                eig_b.mul_to(&dz_buf, &mut y_pop[k]);
+                eig_b.mul_to(&dz_buf, &mut y_k_buf);
                 for j in 0..p {
-                    x_pop[k][j] = (mean[j] + sigma * y_pop[k][j]).clamp(-30.0, 30.0);
+                    cand[j] = (mean[j] + sigma * y_k_buf[j]).clamp(-30.0, 30.0);
                 }
             }
 
+            // Use rayon only when evaluation workload exceeds thread-pool dispatch overhead
             #[cfg(feature = "parallel")]
-            let costs: Vec<f64> = {
+            let use_par = lambda * m >= 512;
+            #[cfg(feature = "parallel")]
+            if use_par {
                 use rayon::prelude::*;
                 x_pop
                     .par_iter()
-                    .map_init(
+                    .zip(costs.par_iter_mut())
+                    .for_each_init(
                         || EvalScratch::new(compiled, m),
-                        |local_scratch, cand| {
-                            eval_candidate_cost(compiled, problem, local_scratch, cand)
+                        |local_scratch, (cand, c_out)| {
+                            *c_out = eval_candidate_cost(compiled, problem, local_scratch, cand);
                         },
-                    )
-                    .collect()
-            };
+                    );
+            } else {
+                for (cand, c_out) in x_pop.iter().zip(costs.iter_mut()) {
+                    *c_out = eval_candidate_cost(compiled, problem, scratch, cand);
+                }
+            }
             #[cfg(not(feature = "parallel"))]
-            let costs: Vec<f64> = x_pop
-                .iter()
-                .map(|cand| eval_candidate_cost(compiled, problem, scratch, cand))
-                .collect();
+            for (cand, c_out) in x_pop.iter().zip(costs.iter_mut()) {
+                *c_out = eval_candidate_cost(compiled, problem, scratch, cand);
+            }
             nfev += lambda;
 
             for (slot, item) in order.iter_mut().enumerate() {

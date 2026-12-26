@@ -121,18 +121,14 @@ impl SplitMix64 {
     }
 }
 
-/// Sample one heavy-tailed Tsallis–Stariolo distorted Cauchy–Lorentz step at normalized
-/// temperature ratio `t_ratio = temp / t0 in (0, 1]`.
-fn sample_tsallis_step(rng: &mut SplitMix64, t_ratio: f64, qv: f64, factor1: f64) -> f64 {
-    let f2 = (4.0 - qv) * (qv - 1.0);
-    let f3 = (2.0 * (qv - 1.0) / PI).sqrt();
-    let f4 = (1.0 / (qv - 1.0)) - 0.5;
-    let sigmax = (factor1 / (f2.abs().max(1e-12) * f3)).powf(1.0 / (3.0 - qv));
+/// Sample one heavy-tailed Tsallis–Stariolo distorted Cauchy–Lorentz step using
+/// precomputed loop-invariant constants `(sigmax, f4)` and per-temperature scale `t_scale`.
+#[inline]
+fn sample_tsallis_step(rng: &mut SplitMix64, sigmax: f64, f4: f64, t_scale: f64) -> f64 {
     let x = rng.next_normal() * sigmax;
     let y = rng.next_normal().abs().max(1e-12);
     let den = y.powf(f4);
     let step = x / den.max(1e-12);
-    let t_scale = t_ratio.max(1e-12).powf(1.0 / (qv - 1.0));
     (step * t_scale).clamp(-1e3, 1e3)
 }
 
@@ -200,8 +196,12 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DualAnnealing {
             5.0
         };
         let t1_factor = 2.0_f64.powf(qv - 1.0) - 1.0;
-        let factor1 = (libm::lgamma(1.0 / (qv - 1.0) - 0.5) - libm::lgamma(1.0 / (qv - 1.0) - 1.0))
-            .exp();
+        let inv_qv_m1 = 1.0 / (qv - 1.0);
+        let factor1 = (libm::lgamma(inv_qv_m1 - 0.5) - libm::lgamma(inv_qv_m1 - 1.0)).exp();
+        let f2 = (4.0 - qv) * (qv - 1.0);
+        let f3 = (2.0 * (qv - 1.0) / PI).sqrt();
+        let f4 = inv_qv_m1 - 0.5;
+        let sigmax = (factor1 / (f2.abs().max(1e-12) * f3)).powf(1.0 / (3.0 - qv));
 
         let phi_origin = compiled.initial_phi().to_vec();
         // Per-parameter latent search bounds matching DifferentialEvolution / MultiStart:
@@ -264,6 +264,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DualAnnealing {
             }
             let temp_eff = t_qv.max(t0 * restart_ratio);
             let t_ratio = temp_eff / t0;
+            let t_scale = t_ratio.max(1e-12).powf(inv_qv_m1);
             let temp_accept = temp_eff / (step_in_cycle as f64);
 
             // Visiting chain: full-vector move followed by coordinate-wise moves
@@ -274,14 +275,14 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for DualAnnealing {
                 if sub == 0 {
                     for j in 0..p {
                         let span = 0.5 * (phi_hi[j] - phi_lo[j]);
-                        let s = sample_tsallis_step(&mut rng, t_ratio, qv, factor1);
+                        let s = sample_tsallis_step(&mut rng, sigmax, f4, t_scale);
                         trial_phi[j] =
                             wrap_into_interval(cur_phi[j] + s * span, phi_lo[j], phi_hi[j]);
                     }
                 } else {
                     let j = (sub - 1) % p;
                     let span = 0.5 * (phi_hi[j] - phi_lo[j]);
-                    let s = sample_tsallis_step(&mut rng, t_ratio, qv, factor1);
+                    let s = sample_tsallis_step(&mut rng, sigmax, f4, t_scale);
                     trial_phi[j] =
                         wrap_into_interval(cur_phi[j] + s * span, phi_lo[j], phi_hi[j]);
                 }

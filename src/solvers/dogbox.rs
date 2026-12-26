@@ -12,16 +12,17 @@
 //!   for unconstrained and bound constrained nonlinear optimization."* WSEAS Int. Conf.
 //!   on Applied Mathematics.
 
-use nalgebra::{DMatrix, DVector};
+use nalgebra::{Cholesky, DMatrix, DVector};
 
 use crate::error::{FitError, Result};
+use crate::objective::Objective;
 use crate::prior::count_effective_prior_terms;
 use crate::report::{FitReport, TerminationReason};
 use crate::solver::{CallbackAction, FitProblem, IterationInfo, Solver};
 use crate::solvers::common::{
-    TrustRegionScale, add_priors_to_normal_eqs, assemble_problem_weighted_system, build_report,
-    eval_problem_cost, eval_problem_cost_and_grad, finalize_box_constrained_report,
-    is_step_converged, prior_row_count, priors_are_quadratic,
+    TrustRegionScale, add_priors_to_normal_eqs, assemble_normal_equations,
+    assemble_problem_weighted_system, build_report, eval_problem_cost, eval_problem_cost_and_grad,
+    finalize_box_constrained_report, is_step_converged, prior_row_count, priors_are_quadratic,
 };
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -155,9 +156,20 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
             0
         };
         let n_rows = m + n_prior_rows;
+        let use_jw = quad_priors
+            || problem.cov_cholesky.is_some()
+            || !matches!(problem.objective, Objective::LeastSquares);
 
-        let mut jw_mat = DMatrix::<f64>::zeros(n_rows, p);
-        let mut rw_vec = DVector::<f64>::zeros(n_rows);
+        let mut jw_mat = if use_jw {
+            DMatrix::<f64>::zeros(n_rows, p)
+        } else {
+            DMatrix::<f64>::zeros(0, 0)
+        };
+        let mut rw_vec = if use_jw {
+            DVector::<f64>::zeros(n_rows)
+        } else {
+            DVector::<f64>::zeros(0)
+        };
         let mut h_mat = DMatrix::<f64>::zeros(p, p);
         let mut grad = DVector::<f64>::zeros(p);
         let mut diag_scale = vec![1.0_f64; p];
@@ -173,7 +185,6 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
         let mut free_idx: Vec<usize> = Vec::with_capacity(p);
         let mut g_dir = DVector::<f64>::zeros(p);
         let mut sv_buf = DVector::<f64>::zeros(p);
-        let mut js_buf = DVector::<f64>::zeros(n_rows);
         let mut hs_buf = DVector::<f64>::zeros(p);
 
         let mut delta: Option<f64> = self
@@ -202,9 +213,10 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
                     &mut jw_mat,
                     &mut rw_vec,
                 )?;
+                h_mat.gemm_tr(1.0, &jw_mat, &jw_mat, 0.0);
                 grad.gemv_tr(1.0, &jw_mat, &rw_vec, 0.0);
                 c
-            } else {
+            } else if use_jw {
                 let no_prior_problem = FitProblem {
                     priors: &[],
                     ..problem.clone()
@@ -220,13 +232,35 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
                 )?;
                 h_mat.gemm_tr(1.0, &jw_mat, &jw_mat, 0.0);
                 grad.gemv_tr(1.0, &jw_mat, &rw_vec, 0.0);
-                c += add_priors_to_normal_eqs(
-                    problem.priors,
-                    &raw_compiled,
-                    &raw_scratch,
+                if !problem.priors.is_empty() {
+                    c += add_priors_to_normal_eqs(
+                        problem.priors,
+                        &raw_compiled,
+                        &raw_scratch,
+                        &mut h_mat,
+                        &mut grad,
+                    )?;
+                }
+                c
+            } else {
+                let mut c = assemble_normal_equations(
+                    &raw_scratch.reg_vals[..m],
+                    &raw_scratch.reg_jacs[..m * p],
+                    problem.y,
+                    problem.sqrt_weights,
+                    problem.loss,
                     &mut h_mat,
                     &mut grad,
-                )?;
+                );
+                if !problem.priors.is_empty() {
+                    c += add_priors_to_normal_eqs(
+                        problem.priors,
+                        &raw_compiled,
+                        &raw_scratch,
+                        &mut h_mat,
+                        &mut grad,
+                    )?;
+                }
                 c
             };
 
@@ -241,11 +275,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
             };
             let mut max_kkt_cos = 0.0_f64;
             for j in 0..p {
-                let col_norm = if quad_priors {
-                    jw_mat.column(j).norm()
-                } else {
-                    h_mat[(j, j)].max(0.0).sqrt()
-                };
+                let col_norm = h_mat[(j, j)].max(0.0).sqrt();
                 match self.scale {
                     TrustRegionScale::Isotropic => {
                         diag_scale[j] = 1.0;
@@ -309,54 +339,85 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
                     free_idx.push(j);
                 }
             }
+            // Compute exact Gauss-Newton step on free coordinates:
+            // Try fast O(p^3/3) Cholesky on scaled normal equations first (when well-conditioned),
+            // falling back to SVD only when singular / near-singular.
             p_gn.fill(0.0);
             let mut gn_valid = false;
             if !free_idx.is_empty() {
                 let nf = free_idx.len();
-                if quad_priors {
-                    let mut jf = DMatrix::<f64>::zeros(n_rows, nf);
-                    for (c, &orig_j) in free_idx.iter().enumerate() {
-                        let inv_d = 1.0 / diag_scale[orig_j];
-                        for i in 0..n_rows {
-                            jf[(i, c)] = jw_mat[(i, orig_j)] * inv_d;
-                        }
+                let mut hf = DMatrix::<f64>::zeros(nf, nf);
+                let mut gf = DVector::<f64>::zeros(nf);
+                for (r, &rj) in free_idx.iter().enumerate() {
+                    let inv_dr = 1.0 / diag_scale[rj];
+                    gf[r] = grad[rj] * inv_dr;
+                    for (c, &cj) in free_idx.iter().enumerate() {
+                        hf[(r, c)] = h_mat[(rj, cj)] * inv_dr / diag_scale[cj];
                     }
-                    if n_rows > 0 && jf.iter().all(|v| v.is_finite()) {
-                        let svd = jf.svd(true, true);
-                        let s_max = svd
-                            .singular_values
-                            .iter()
-                            .copied()
-                            .fold(0.0_f64, f64::max);
-                        let tol = s_max * (n_rows.max(nf) as f64) * f64::EPSILON;
-                        if let Ok(sol) = svd.solve(&rw_vec, tol.max(1e-300))
-                            && sol.iter().all(|v| v.is_finite())
-                        {
-                            for (c, &orig_j) in free_idx.iter().enumerate() {
-                                p_gn[orig_j] = sol[c] / diag_scale[orig_j];
+                }
+                if hf.iter().all(|v| v.is_finite()) && gf.iter().all(|v| v.is_finite()) {
+                    let mut chol_ok = false;
+                    if let Some(chol) = Cholesky::new(hf.clone()) {
+                        let l_dirty = chol.l_dirty();
+                        let mut l_min = f64::INFINITY;
+                        let mut l_max = 0.0_f64;
+                        for i in 0..nf {
+                            let d = l_dirty[(i, i)];
+                            l_min = l_min.min(d);
+                            l_max = l_max.max(d);
+                        }
+                        if l_max > 0.0 && l_min > l_max * 1e-6 {
+                            let sol = chol.solve(&gf);
+                            if sol.iter().all(|v| v.is_finite()) {
+                                for (c, &orig_j) in free_idx.iter().enumerate() {
+                                    p_gn[orig_j] = sol[c] / diag_scale[orig_j];
+                                }
+                                gn_valid = true;
+                                chol_ok = true;
                             }
-                            gn_valid = true;
                         }
                     }
-                } else {
-                    let mut hf = DMatrix::<f64>::zeros(nf, nf);
-                    let mut gf = DVector::<f64>::zeros(nf);
-                    for (r, &rj) in free_idx.iter().enumerate() {
-                        let inv_dr = 1.0 / diag_scale[rj];
-                        gf[r] = grad[rj] * inv_dr;
-                        for (c, &cj) in free_idx.iter().enumerate() {
-                            hf[(r, c)] = h_mat[(rj, cj)] * inv_dr / diag_scale[cj];
-                        }
-                    }
-                    if hf.iter().all(|v| v.is_finite()) {
-                        let svd = hf.svd(true, true);
-                        if let Ok(sol) = svd.solve(&gf, 1e-14)
-                            && sol.iter().all(|v| v.is_finite())
-                        {
+                    if !chol_ok {
+                        if quad_priors && n_rows > 0 {
+                            let mut jf = DMatrix::<f64>::zeros(n_rows, nf);
                             for (c, &orig_j) in free_idx.iter().enumerate() {
-                                p_gn[orig_j] = sol[c] / diag_scale[orig_j];
+                                let inv_d = 1.0 / diag_scale[orig_j];
+                                for i in 0..n_rows {
+                                    jf[(i, c)] = jw_mat[(i, orig_j)] * inv_d;
+                                }
                             }
-                            gn_valid = true;
+                            if jf.iter().all(|v| v.is_finite()) {
+                                let svd = jf.svd(true, true);
+                                let s_max = svd
+                                    .singular_values
+                                    .iter()
+                                    .copied()
+                                    .fold(0.0_f64, f64::max);
+                                let tol = s_max * (n_rows.max(nf) as f64) * f64::EPSILON;
+                                if let Ok(sol) = svd.solve(&rw_vec, tol.max(1e-300))
+                                    && sol.iter().all(|v| v.is_finite())
+                                {
+                                    for (c, &orig_j) in free_idx.iter().enumerate() {
+                                        p_gn[orig_j] = sol[c] / diag_scale[orig_j];
+                                    }
+                                    gn_valid = true;
+                                }
+                            }
+                        } else {
+                            let svd = hf.svd(true, true);
+                            let s_max = svd
+                                .singular_values
+                                .iter()
+                                .copied()
+                                .fold(0.0_f64, f64::max);
+                            if let Ok(sol) = svd.solve(&gf, (s_max * 1e-13).max(1e-300))
+                                && sol.iter().all(|v| v.is_finite())
+                            {
+                                for (c, &orig_j) in free_idx.iter().enumerate() {
+                                    p_gn[orig_j] = sol[c] / diag_scale[orig_j];
+                                }
+                                gn_valid = true;
+                            }
                         }
                     }
                 }
@@ -371,13 +432,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
                 g_dir[j] = gd;
                 g_dot_gdir += grad[j] * gd;
             }
-            let quad_gdir = if quad_priors {
-                jw_mat.mul_to(&g_dir, &mut js_buf);
-                js_buf.norm_squared()
-            } else {
-                h_mat.mul_to(&g_dir, &mut hs_buf);
-                g_dir.dot(&hs_buf)
-            };
+            h_mat.mul_to(&g_dir, &mut hs_buf);
+            let quad_gdir = g_dir.dot(&hs_buf);
             let alpha_cauchy = if quad_gdir > 1e-300 && g_dot_gdir > 0.0 {
                 g_dot_gdir / quad_gdir
             } else {
@@ -428,18 +484,12 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
                     true
                 };
 
-                // Verify quadratic model reduction using preallocated buffers (0 heap allocs);
+                // O(p^2) quadratic model reduction using preallocated H_mat buffers (0 heap allocs);
                 // if GN-dogleg lost descent on ill-conditioned step, fall back to Cauchy point.
                 let mut eval_quad_red = |s: &[f64]| -> f64 {
                     sv_buf.copy_from_slice(s);
-                    let qt = if quad_priors {
-                        jw_mat.mul_to(&sv_buf, &mut js_buf);
-                        js_buf.norm_squared()
-                    } else {
-                        h_mat.mul_to(&sv_buf, &mut hs_buf);
-                        sv_buf.dot(&hs_buf)
-                    };
-                    grad.dot(&sv_buf) - 0.5 * qt
+                    h_mat.mul_to(&sv_buf, &mut hs_buf);
+                    grad.dot(&sv_buf) - 0.5 * sv_buf.dot(&hs_buf)
                 };
                 let mut pred_red = eval_quad_red(&step_buf);
                 if pred_red <= 0.0 {
