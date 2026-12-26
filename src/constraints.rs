@@ -36,6 +36,20 @@ macro_rules! constraint_expr {
             _ => unreachable!(),
         }
     }};
+    (eq [$($dep:expr),+ $(,)?], capture [$($cap:ident = $cap_expr:expr),+ $(,)?] => |$($arg:ident),+ $(,)?| $body:expr) => {{
+        let tie = $crate::tie_expr!([$($dep),+], capture [$($cap = $cap_expr),+] => |$($arg),+| $body);
+        match tie {
+            $crate::params::Tie::Expr(nl) => $crate::constraints::Constraint::Eq(nl),
+            _ => unreachable!(),
+        }
+    }};
+    (leq [$($dep:expr),+ $(,)?], capture [$($cap:ident = $cap_expr:expr),+ $(,)?] => |$($arg:ident),+ $(,)?| $body:expr) => {{
+        let tie = $crate::tie_expr!([$($dep),+], capture [$($cap = $cap_expr),+] => |$($arg),+| $body);
+        match tie {
+            $crate::params::Tie::Expr(nl) => $crate::constraints::Constraint::Leq(nl),
+            _ => unreachable!(),
+        }
+    }};
     (eq [$($dep:expr),+ $(,)?] => |$($arg:ident),+ $(,)?| $body:expr) => {{
         #[derive(Debug)]
         struct InlineConstraintKernel;

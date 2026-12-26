@@ -415,6 +415,58 @@ macro_rules! tie_expr {
         let deps: Vec<String> = vec![$($crate::params::ParamKey::as_param_name(&$dep).to_owned()),+];
         $crate::params::Tie::expr(deps, InlineTieKernel)
     }};
+    ([$($dep:expr),+ $(,)?], capture [$($cap:ident = $cap_expr:expr),+ $(,)?] => |$($arg:ident),+ $(,)?| $body:expr) => {{
+        #[derive(Debug)]
+        struct InlineTieKernel {
+            $($cap: f64,)+
+        }
+        impl $crate::params::ScalarTieKernel for InlineTieKernel {
+            fn eval_f64(&self, __args: &[f64]) -> f64 {
+                #[allow(dead_code)]
+                type S = f64;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                $(let $cap = self.$cap;)+
+                let mut __idx = 0_usize;
+                $(
+                    let $arg = __args[__idx];
+                    #[allow(unused_assignments)]
+                    { __idx += 1; }
+                )+
+                $body
+            }
+            fn eval_dual(&self, __args: &[$crate::autodiff::Dual]) -> $crate::autodiff::Dual {
+                #[allow(dead_code)]
+                type S = $crate::autodiff::Dual;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                $(let $cap = $crate::autodiff::Dual::constant(self.$cap);)+
+                let mut __idx = 0_usize;
+                $(
+                    let $arg = __args[__idx];
+                    #[allow(unused_assignments)]
+                    { __idx += 1; }
+                )+
+                $body
+            }
+            fn eval_jet2(&self, __args: &[$crate::autodiff::Jet2]) -> $crate::autodiff::Jet2 {
+                #[allow(dead_code)]
+                type S = $crate::autodiff::Jet2;
+                #[allow(unused_imports)]
+                use $crate::autodiff::Scalar as _;
+                $(let $cap = $crate::autodiff::Jet2::constant(self.$cap);)+
+                let mut __idx = 0_usize;
+                $(
+                    let $arg = __args[__idx];
+                    #[allow(unused_assignments)]
+                    { __idx += 1; }
+                )+
+                $body
+            }
+        }
+        let deps: Vec<String> = vec![$($crate::params::ParamKey::as_param_name(&$dep).to_owned()),+];
+        $crate::params::Tie::expr(deps, InlineTieKernel { $($cap: ($cap_expr) as f64,)+ })
+    }};
 }
 
 // ===========================================================================

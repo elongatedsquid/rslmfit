@@ -51,6 +51,16 @@ impl ParamSpec {
         }
     }
 
+    /// Create an unbounded parameter specification with a dynamically constructed `name`
+    /// (deduplicated via the crate-wide interning pool so repeated constructions never leak).
+    pub fn owned(name: impl AsRef<str>, default: f64, linearity: ParamLinearity) -> Self {
+        Self::new(
+            crate::expr::intern_param_name(name.as_ref()),
+            default,
+            linearity,
+        )
+    }
+
     /// Set both lower and upper default bounds `[min, max]`.
     pub const fn with_bounds(mut self, min: f64, max: f64) -> Self {
         self.min = min;

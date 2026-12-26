@@ -104,6 +104,13 @@ impl ProfileOptions {
         }
     }
 
+    /// Construct [`ProfileOptions`] with default settings and an explicit coverage probability
+    /// `confidence` in `(0, 1)` (e.g. `ProfileOptions::confidence(0.95)`).
+    #[must_use]
+    pub fn confidence(confidence: f64) -> Self {
+        Self::default().with_confidence(confidence)
+    }
+
     /// Set the residual weighting scheme for profile re-optimization.
     #[must_use]
     pub fn with_weights(mut self, weights: Weights) -> Self {
