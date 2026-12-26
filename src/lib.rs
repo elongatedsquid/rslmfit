@@ -189,8 +189,9 @@ pub use solver::{
     ProgressCallback, Solver,
 };
 pub use solvers::{
-    BasinHopping, CmaEs, CubicRegularization, DfoLs, DifferentialEvolution, Dogbox, DualAnnealing,
-    Lbfgs, LbfgsB, MultiStart, NelderMead, NnlsLasso, PoissonFisher, SamplingStrategy,
-    SparseJacobian, SparseLm, Sqp, Trf, TrustRegionLm, TrustRegionScale, TrustRegionStep, VarPro,
+    Acquisition, BasinHopping, BayesOpt, CmaEs, CubicRegularization, DfoLs, DifferentialEvolution,
+    Dogbox, DualAnnealing, Lbfgs, LbfgsB, MultiStart, NelderMead, NnlsLasso, PoissonFisher,
+    SamplingStrategy, SparseJacobian, SparseLm, Sqp, Trf, TrustRegionLm, TrustRegionScale,
+    TrustRegionStep, VarPro,
 };
 pub use tape::{CompiledModel, EvalScratch};

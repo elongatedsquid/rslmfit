@@ -1,6 +1,7 @@
 //! Built-in optimization backends.
 
 pub mod arc;
+pub mod bayes_opt;
 pub mod cma_es;
 pub(crate) mod common;
 pub mod dfo_ls;
@@ -20,6 +21,7 @@ pub mod varpro;
 
 pub use crate::solver::IterationCallback;
 pub use arc::CubicRegularization;
+pub use bayes_opt::{Acquisition, BayesOpt};
 pub use cma_es::CmaEs;
 pub use common::{TrustRegionScale, TrustRegionStep};
 pub use dfo_ls::DfoLs;
