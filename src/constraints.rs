@@ -209,7 +209,7 @@ impl Constraint {
         })
     }
 
-    const fn inner(&self) -> &NonlinearTie {
+    pub(crate) const fn inner(&self) -> &NonlinearTie {
         match self {
             Self::Leq(t) | Self::Eq(t) => t,
         }
@@ -504,211 +504,230 @@ impl<X: Copy + Send + Sync + 'static, S: Solver<X>> Solver<X> for AugmentedLagra
         )?;
         final_rep.cost_history = cost_history;
 
-        // Project covariance onto the tangent nullspace of active constraints:
-        // Sigma_con = Sigma - Sigma * A^T * (A * Sigma * A^T)^+ * A * Sigma
-        let p = compiled.n_free();
-        let n_total = compiled.n_total_params();
-        let mut active_rows: Vec<Vec<f64>> = Vec::new();
-        for (idx, c) in self.constraints.iter().enumerate() {
-            let is_active = match c {
-                Constraint::Eq(_) => true,
-                Constraint::Leq(_) => mults[idx] > 0.0 || last_cv[idx] >= -1e-6,
-            };
-            if !is_active {
-                continue;
-            }
-            let nl = c.inner();
-            let idxs: Vec<usize> = nl
-                .inputs
-                .iter()
-                .map(|n| {
-                    compiled
-                        .mapping()
-                        .index_of(n)
-                        .ok_or_else(|| FitError::UnknownParameter(n.clone()))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let mut d_in = vec![Dual::constant(0.0); idxs.len()];
-            let mut row = vec![0.0_f64; p];
-            for (f, slot_f) in row.iter_mut().enumerate().take(p) {
-                let col_off = f * n_total;
-                for (slot, &ti) in idxs.iter().enumerate() {
-                    d_in[slot] = Dual::new(scratch.theta[ti], scratch.m_jac[col_off + ti]);
-                }
-                let res = nl.kernel.eval_dual(&d_in);
-                if res.eps.is_finite() {
-                    *slot_f = res.eps;
-                }
-            }
-            if row.iter().any(|&v| v.abs() > 0.0) {
-                active_rows.push(row);
-            }
-        }
-
-        if !active_rows.is_empty() && p > 0 {
-            let q = active_rows.len();
-            let mut a_mat = DMatrix::<f64>::zeros(q, p);
-            for (r, row) in active_rows.iter().enumerate() {
-                for (c_idx, &v) in row.iter().enumerate() {
-                    a_mat[(r, c_idx)] = v;
-                }
-            }
-            let s_a = &final_rep.cov_phi * a_mat.transpose();
-            let asa = &a_mat * &s_a;
-            if a_mat.iter().any(|v| !v.is_finite()) || asa.iter().any(|v| !v.is_finite()) {
-                return Err(FitError::NonFiniteEvaluation);
-            }
-            let eig = asa.symmetric_eigen();
-            let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
-            let tol = max_ev * 1e-13;
-            let inv_ev = DVector::from_iterator(
-                q,
-                eig.eigenvalues
-                    .iter()
-                    .map(|&ev| if ev > tol { 1.0 / ev } else { 0.0 }),
-            );
-            let asa_inv =
-                &eig.eigenvectors * DMatrix::from_diagonal(&inv_ev) * eig.eigenvectors.transpose();
-            let mut cov_con = &final_rep.cov_phi - &s_a * asa_inv * s_a.transpose();
-
-            // Determine independent active constraint rank from SVD of A so residual DOF
-            // and scale_covar s^2 reflect the reduced parameter dimension (p - q_rank).
-            let svd_a = a_mat.svd(false, false);
-            let s_a_max = svd_a
-                .singular_values
-                .iter()
-                .copied()
-                .fold(0.0_f64, f64::max);
-            let q_rank = svd_a
-                .singular_values
-                .iter()
-                .filter(|&&sv| sv > s_a_max * 1e-12)
-                .count()
-                .min(p);
-            if q_rank > 0 {
-                let penalized = !problem.priors.is_empty();
-                let old_eff_dof = final_rep.effective_dof;
-                let new_eff_dof = (old_eff_dof - (q_rank as f64)).max(0.0);
-                let old_resid_dof = if penalized {
-                    ((final_rep.n_active as f64) - old_eff_dof).max(0.0)
-                } else {
-                    final_rep.dof as f64
-                };
-                let new_resid_dof = if penalized {
-                    ((final_rep.n_active as f64) - new_eff_dof).max(0.0)
-                } else {
-                    (final_rep.n_active.saturating_sub(p.saturating_sub(q_rank))) as f64
-                };
-                let new_dof = if penalized {
-                    if new_resid_dof > 1e-6 {
-                        (new_resid_dof.round() as usize).max(1)
-                    } else {
-                        0
-                    }
-                } else {
-                    final_rep.n_active.saturating_sub(p.saturating_sub(q_rank))
-                };
-                if final_rep.scale_covar
-                    && final_rep.objective == crate::objective::Objective::LeastSquares
-                    && old_resid_dof > 1e-6
-                    && new_resid_dof > 1e-6
-                {
-                    let ratio = old_resid_dof / new_resid_dof;
-                    cov_con *= ratio;
-                    final_rep.var_scale *= ratio;
-                }
-                final_rep.dof = new_dof;
-                final_rep.effective_dof = new_eff_dof;
-                final_rep.reduced_chisq =
-                    (new_resid_dof > 1e-6).then(|| final_rep.chisq / new_resid_dof);
-                final_rep.p_value = crate::report::compute_gof_p_value(
-                    final_rep.chisq,
-                    new_dof,
-                    final_rep.scale_covar,
-                    &final_rep.objective,
-                    final_rep.loss,
-                );
-            }
-
-            // Symmetrize and project onto PSD cone so nullspace cancellation never leaves negative variances
-            for r in 0..p {
-                for c_idx in 0..r {
-                    let avg = 0.5 * (cov_con[(r, c_idx)] + cov_con[(c_idx, r)]);
-                    cov_con[(r, c_idx)] = avg;
-                    cov_con[(c_idx, r)] = avg;
-                }
-            }
-            if cov_con.iter().any(|v| !v.is_finite()) {
-                return Err(FitError::NonFiniteEvaluation);
-            }
-            let eig_con = cov_con.symmetric_eigen();
-            let pos_ev_con =
-                DVector::from_iterator(p, eig_con.eigenvalues.iter().map(|&ev| ev.max(0.0)));
-            let mut cov_psd = &eig_con.eigenvectors
-                * DMatrix::from_diagonal(&pos_ev_con)
-                * eig_con.eigenvectors.transpose();
-            for r in 0..p {
-                cov_psd[(r, r)] = cov_psd[(r, r)].max(0.0);
-                for c_idx in 0..r {
-                    let avg = 0.5 * (cov_psd[(r, c_idx)] + cov_psd[(c_idx, r)]);
-                    cov_psd[(r, c_idx)] = avg;
-                    cov_psd[(c_idx, r)] = avg;
-                }
-            }
-            final_rep.cov_phi = cov_psd;
-
-            let mut m_mat = DMatrix::<f64>::zeros(n_total, p);
-            for c_idx in 0..p {
-                for r in 0..n_total {
-                    m_mat[(r, c_idx)] = scratch.m_jac[c_idx * n_total + r];
-                }
-            }
-            let mut phys_cov = &m_mat * &final_rep.cov_phi * m_mat.transpose();
-            for r in 0..n_total {
-                phys_cov[(r, r)] = phys_cov[(r, r)].max(0.0);
-                for c_idx in 0..r {
-                    let avg = 0.5 * (phys_cov[(r, c_idx)] + phys_cov[(c_idx, r)]);
-                    phys_cov[(r, c_idx)] = avg;
-                    phys_cov[(c_idx, r)] = avg;
-                }
-            }
-            final_rep.covariance = phys_cov;
-            for i in 0..n_total {
-                let si = final_rep.covariance[(i, i)].max(0.0).sqrt();
-                final_rep
-                    .uncertainties
-                    .insert(final_rep.param_names[i].clone(), si);
-                for j in 0..n_total {
-                    let sj = final_rep.covariance[(j, j)].max(0.0).sqrt();
-                    final_rep.correlation[(i, j)] = if si > 0.0 && sj > 0.0 {
-                        (final_rep.covariance[(i, j)] / (si * sj)).clamp(-1.0, 1.0)
-                    } else if i == j {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                }
-            }
-            // Recompute leaf & nested composite derived standard errors against constrained covariance
-            final_rep.derived =
-                compiled.compute_derived_values(&scratch.theta, &final_rep.covariance);
-            if !final_rep.var_scale.is_finite()
-                || final_rep.reduced_chisq.is_some_and(|v| !v.is_finite())
-                || final_rep.p_value.is_some_and(|v| !v.is_finite())
-                || final_rep.cov_phi.iter().any(|v| !v.is_finite())
-                || final_rep.covariance.iter().any(|v| !v.is_finite())
-                || final_rep.correlation.iter().any(|v| !v.is_finite())
-                || final_rep
-                    .derived
-                    .values()
-                    .any(|dv| !dv.value.is_finite() || !dv.stderr.is_finite())
-            {
-                return Err(FitError::NonFiniteEvaluation);
-            }
-        }
+        project_active_constraints_covariance(
+            &mut final_rep,
+            &self.constraints,
+            &mults,
+            &last_cv,
+            compiled,
+            problem,
+            scratch,
+        )?;
 
         Ok(final_rep)
     }
+}
+
+/// Project a converged [`FitReport`]'s covariance matrix onto the tangent nullspace of active
+/// constraints ($\Sigma_{\text{con}} = \Sigma - \Sigma A^T (A \Sigma A^T)^+ A \Sigma$), adjust
+/// DOF / `var_scale` / `reduced_chisq` / `p_value` for the independent active-constraint rank
+/// `q_rank`, and recompute derived standard errors.
+pub(crate) fn project_active_constraints_covariance<X: Copy + Send + Sync + 'static>(
+    final_rep: &mut FitReport<X>,
+    constraints: &[Constraint],
+    mults: &[f64],
+    last_cv: &[f64],
+    compiled: &CompiledModel<X>,
+    problem: &FitProblem<'_, X>,
+    scratch: &EvalScratch,
+) -> Result<()> {
+    let p = compiled.n_free();
+    let n_total = compiled.n_total_params();
+    let mut active_rows: Vec<Vec<f64>> = Vec::new();
+    for (idx, c) in constraints.iter().enumerate() {
+        let is_active = match c {
+            Constraint::Eq(_) => true,
+            Constraint::Leq(_) => mults[idx] > 0.0 || last_cv[idx] >= -1e-6,
+        };
+        if !is_active {
+            continue;
+        }
+        let nl = c.inner();
+        let idxs: Vec<usize> = nl
+            .inputs
+            .iter()
+            .map(|n| {
+                compiled
+                    .mapping()
+                    .index_of(n)
+                    .ok_or_else(|| FitError::UnknownParameter(n.clone()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut d_in = vec![Dual::constant(0.0); idxs.len()];
+        let mut row = vec![0.0_f64; p];
+        for (f, slot_f) in row.iter_mut().enumerate().take(p) {
+            let col_off = f * n_total;
+            for (slot, &ti) in idxs.iter().enumerate() {
+                d_in[slot] = Dual::new(scratch.theta[ti], scratch.m_jac[col_off + ti]);
+            }
+            let res = nl.kernel.eval_dual(&d_in);
+            if res.eps.is_finite() {
+                *slot_f = res.eps;
+            }
+        }
+        if row.iter().any(|&v| v.abs() > 0.0) {
+            active_rows.push(row);
+        }
+    }
+
+    if !active_rows.is_empty() && p > 0 {
+        let q = active_rows.len();
+        let mut a_mat = DMatrix::<f64>::zeros(q, p);
+        for (r, row) in active_rows.iter().enumerate() {
+            for (c_idx, &v) in row.iter().enumerate() {
+                a_mat[(r, c_idx)] = v;
+            }
+        }
+        let s_a = &final_rep.cov_phi * a_mat.transpose();
+        let asa = &a_mat * &s_a;
+        if a_mat.iter().any(|v| !v.is_finite()) || asa.iter().any(|v| !v.is_finite()) {
+            return Err(FitError::NonFiniteEvaluation);
+        }
+        let eig = asa.symmetric_eigen();
+        let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+        let tol = max_ev * 1e-13;
+        let inv_ev = DVector::from_iterator(
+            q,
+            eig.eigenvalues
+                .iter()
+                .map(|&ev| if ev > tol { 1.0 / ev } else { 0.0 }),
+        );
+        let asa_inv =
+            &eig.eigenvectors * DMatrix::from_diagonal(&inv_ev) * eig.eigenvectors.transpose();
+        let mut cov_con = &final_rep.cov_phi - &s_a * asa_inv * s_a.transpose();
+
+        let svd_a = a_mat.svd(false, false);
+        let s_a_max = svd_a
+            .singular_values
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
+        let q_rank = svd_a
+            .singular_values
+            .iter()
+            .filter(|&&sv| sv > s_a_max * 1e-12)
+            .count()
+            .min(p);
+        if q_rank > 0 {
+            let penalized = !problem.priors.is_empty();
+            let old_eff_dof = final_rep.effective_dof;
+            let new_eff_dof = (old_eff_dof - (q_rank as f64)).max(0.0);
+            let old_resid_dof = if penalized {
+                ((final_rep.n_active as f64) - old_eff_dof).max(0.0)
+            } else {
+                final_rep.dof as f64
+            };
+            let new_resid_dof = if penalized {
+                ((final_rep.n_active as f64) - new_eff_dof).max(0.0)
+            } else {
+                (final_rep.n_active.saturating_sub(p.saturating_sub(q_rank))) as f64
+            };
+            let new_dof = if penalized {
+                if new_resid_dof > 1e-6 {
+                    (new_resid_dof.round() as usize).max(1)
+                } else {
+                    0
+                }
+            } else {
+                final_rep.n_active.saturating_sub(p.saturating_sub(q_rank))
+            };
+            if final_rep.scale_covar
+                && final_rep.objective == crate::objective::Objective::LeastSquares
+                && old_resid_dof > 1e-6
+                && new_resid_dof > 1e-6
+            {
+                let ratio = old_resid_dof / new_resid_dof;
+                cov_con *= ratio;
+                final_rep.var_scale *= ratio;
+            }
+            final_rep.dof = new_dof;
+            final_rep.effective_dof = new_eff_dof;
+            final_rep.reduced_chisq =
+                (new_resid_dof > 1e-6).then(|| final_rep.chisq / new_resid_dof);
+            final_rep.p_value = crate::report::compute_gof_p_value(
+                final_rep.chisq,
+                new_dof,
+                final_rep.scale_covar,
+                &final_rep.objective,
+                final_rep.loss,
+            );
+        }
+
+        for r in 0..p {
+            for c_idx in 0..r {
+                let avg = 0.5 * (cov_con[(r, c_idx)] + cov_con[(c_idx, r)]);
+                cov_con[(r, c_idx)] = avg;
+                cov_con[(c_idx, r)] = avg;
+            }
+        }
+        if cov_con.iter().any(|v| !v.is_finite()) {
+            return Err(FitError::NonFiniteEvaluation);
+        }
+        let eig_con = cov_con.symmetric_eigen();
+        let pos_ev_con =
+            DVector::from_iterator(p, eig_con.eigenvalues.iter().map(|&ev| ev.max(0.0)));
+        let mut cov_psd = &eig_con.eigenvectors
+            * DMatrix::from_diagonal(&pos_ev_con)
+            * eig_con.eigenvectors.transpose();
+        for r in 0..p {
+            cov_psd[(r, r)] = cov_psd[(r, r)].max(0.0);
+            for c_idx in 0..r {
+                let avg = 0.5 * (cov_psd[(r, c_idx)] + cov_psd[(c_idx, r)]);
+                cov_psd[(r, c_idx)] = avg;
+                cov_psd[(c_idx, r)] = avg;
+            }
+        }
+        final_rep.cov_phi = cov_psd;
+
+        let mut m_mat = DMatrix::<f64>::zeros(n_total, p);
+        for c_idx in 0..p {
+            for r in 0..n_total {
+                m_mat[(r, c_idx)] = scratch.m_jac[c_idx * n_total + r];
+            }
+        }
+        let mut phys_cov = &m_mat * &final_rep.cov_phi * m_mat.transpose();
+        for r in 0..n_total {
+            phys_cov[(r, r)] = phys_cov[(r, r)].max(0.0);
+            for c_idx in 0..r {
+                let avg = 0.5 * (phys_cov[(r, c_idx)] + phys_cov[(c_idx, r)]);
+                phys_cov[(r, c_idx)] = avg;
+                phys_cov[(c_idx, r)] = avg;
+            }
+        }
+        final_rep.covariance = phys_cov;
+        for i in 0..n_total {
+            let si = final_rep.covariance[(i, i)].max(0.0).sqrt();
+            final_rep
+                .uncertainties
+                .insert(final_rep.param_names[i].clone(), si);
+            for j in 0..n_total {
+                let sj = final_rep.covariance[(j, j)].max(0.0).sqrt();
+                final_rep.correlation[(i, j)] = if si > 0.0 && sj > 0.0 {
+                    (final_rep.covariance[(i, j)] / (si * sj)).clamp(-1.0, 1.0)
+                } else if i == j {
+                    1.0
+                } else {
+                    0.0
+                };
+            }
+        }
+        final_rep.derived = compiled.compute_derived_values(&scratch.theta, &final_rep.covariance);
+        if !final_rep.var_scale.is_finite()
+            || final_rep.reduced_chisq.is_some_and(|v| !v.is_finite())
+            || final_rep.p_value.is_some_and(|v| !v.is_finite())
+            || final_rep.cov_phi.iter().any(|v| !v.is_finite())
+            || final_rep.covariance.iter().any(|v| !v.is_finite())
+            || final_rep.correlation.iter().any(|v| !v.is_finite())
+            || final_rep
+                .derived
+                .values()
+                .any(|dv| !dv.value.is_finite() || !dv.stderr.is_finite())
+        {
+            return Err(FitError::NonFiniteEvaluation);
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
