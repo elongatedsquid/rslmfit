@@ -51,6 +51,7 @@ struct OdeScratch {
     bwd: Vec<(f64, usize, usize)>,
     trbdf2_params_val: Vec<f64>,
     trbdf2_params_dual: Vec<Dual>,
+    sens_buf: Vec<f64>,
 }
 
 impl OdeScratch {
@@ -61,6 +62,7 @@ impl OdeScratch {
             bwd: Vec::new(),
             trbdf2_params_val: Vec::new(),
             trbdf2_params_dual: Vec::new(),
+            sens_buf: Vec::new(),
         }
     }
 }
@@ -1069,6 +1071,7 @@ fn integrate_direction_trbdf2_with_jac<const D: usize, Sys: OdeSystem<D>>(
     targets: &[(f64, usize, usize)],
     cfg: &OdeConfig,
     params_dual: &mut Vec<Dual>,
+    sens_buf: &mut Vec<f64>,
     out: &mut [f64],
     jac_col_major: &mut [f64],
     m_total: usize,
@@ -1077,6 +1080,7 @@ fn integrate_direction_trbdf2_with_jac<const D: usize, Sys: OdeSystem<D>>(
         return true;
     }
     let k = params_val.len();
+    let kd = k * D;
     let rtol = cfg.rtol.max(1e-13);
     let atol = cfg.atol.max(1e-15);
 
@@ -1087,13 +1091,23 @@ fn integrate_direction_trbdf2_with_jac<const D: usize, Sys: OdeSystem<D>>(
     if y.iter().any(|v| !v.is_finite()) {
         return false;
     }
-    let mut sy = vec![[0.0_f64; D]; k];
+    sens_buf.clear();
+    sens_buf.resize(5 * kd, 0.0);
+    let (sy_buf, rest) = sens_buf.split_at_mut(kd);
+    let (sf_n_buf, rest) = rest.split_at_mut(kd);
+    let (sy_gamma_buf, rest) = rest.split_at_mut(kd);
+    let (sy_next_buf, sf_next_buf) = rest.split_at_mut(kd);
+    let mut sy = sy_buf;
+    let mut sf_n = sf_n_buf;
+    let mut sy_next = sy_next_buf;
+    let mut sf_next = sf_next_buf;
+
     for j in 0..k {
         params_dual[j] = Dual::variable(params_val[j]);
         let y_d = sys.initial_state(params_dual);
         params_dual[j] = Dual::constant(params_val[j]);
         for c in 0..D {
-            sy[j][c] = y_d[c].eps;
+            sy[j * D + c] = y_d[c].eps;
         }
     }
 
@@ -1101,8 +1115,8 @@ fn integrate_direction_trbdf2_with_jac<const D: usize, Sys: OdeSystem<D>>(
     while idx < targets.len() && (targets[idx].0 - t0).abs() <= 1e-15 {
         let (_, ch, slot) = targets[idx];
         out[slot] = if ch < D { y[ch] } else { f64::NAN };
-        for (j, sy_j) in sy.iter().enumerate() {
-            jac_col_major[j * m_total + slot] = if ch < D { sy_j[ch] } else { f64::NAN };
+        for j in 0..k {
+            jac_col_major[j * m_total + slot] = if ch < D { sy[j * D + ch] } else { f64::NAN };
         }
         idx += 1;
     }
@@ -1116,18 +1130,17 @@ fn integrate_direction_trbdf2_with_jac<const D: usize, Sys: OdeSystem<D>>(
     if f_n.iter().any(|v| !v.is_finite()) {
         return false;
     }
-    let mut sf_n = vec![[0.0_f64; D]; k];
     let t0_d = Dual::constant(t0);
     for j in 0..k {
         let mut y_d = [Dual::constant(0.0); D];
         for c in 0..D {
-            y_d[c] = Dual::new(y[c], sy[j][c]);
+            y_d[c] = Dual::new(y[c], sy[j * D + c]);
         }
         params_dual[j] = Dual::variable(params_val[j]);
         let f_d = sys.rhs(t0_d, &y_d, params_dual);
         params_dual[j] = Dual::constant(params_val[j]);
         for c in 0..D {
-            sf_n[j][c] = f_d[c].eps;
+            sf_n[j * D + c] = f_d[c].eps;
         }
     }
 
@@ -1170,9 +1183,6 @@ fn integrate_direction_trbdf2_with_jac<const D: usize, Sys: OdeSystem<D>>(
     let mut r1 = [0.0_f64; D];
     let mut r2 = [0.0_f64; D];
     let mut e_raw_vec = [0.0_f64; D];
-    let mut sy_gamma = vec![[0.0_f64; D]; k];
-    let mut sy_next = vec![[0.0_f64; D]; k];
-    let mut sf_next = vec![[0.0_f64; D]; k];
 
     for _step in 0..cfg.max_steps {
         let rem = (t_end - t) * dir;
@@ -1180,8 +1190,9 @@ fn integrate_direction_trbdf2_with_jac<const D: usize, Sys: OdeSystem<D>>(
             while idx < targets.len() {
                 let (_, ch, slot) = targets[idx];
                 out[slot] = if ch < D { y[ch] } else { f64::NAN };
-                for (j, sy_j) in sy.iter().enumerate() {
-                    jac_col_major[j * m_total + slot] = if ch < D { sy_j[ch] } else { f64::NAN };
+                for j in 0..k {
+                    jac_col_major[j * m_total + slot] =
+                        if ch < D { sy[j * D + ch] } else { f64::NAN };
                 }
                 idx += 1;
             }
@@ -1313,6 +1324,7 @@ fn integrate_direction_trbdf2_with_jac<const D: usize, Sys: OdeSystem<D>>(
             let inv_beta = 1.0 / beta;
 
             for j in 0..k {
+                let base = j * D;
                 params_dual[j] = Dual::variable(params_val[j]);
                 let df1 = sys.rhs(tg_d, &yg_const, params_dual);
                 let df2 = sys.rhs(tn_d, &yn_const, params_dual);
@@ -1320,26 +1332,26 @@ fn integrate_direction_trbdf2_with_jac<const D: usize, Sys: OdeSystem<D>>(
 
                 let mut rhs1 = [0.0_f64; D];
                 for c in 0..D {
-                    rhs1[c] = beta * (sf_n[j][c] + df1[c].eps) + sy[j][c];
+                    rhs1[c] = beta * (sf_n[base + c] + df1[c].eps) + sy[base + c];
                 }
                 let Some(s1) = lu_1.solve_f64(&rhs1) else {
                     return false;
                 };
-                sy_gamma[j] = s1;
+                sy_gamma_buf[base..base + D].copy_from_slice(&s1);
 
                 let mut r2_s = [0.0_f64; D];
                 let mut rhs2 = [0.0_f64; D];
                 for c in 0..D {
-                    let r2c = w_gamma * s1[c] + w_0 * sy[j][c];
+                    let r2c = w_gamma * s1[c] + w_0 * sy[base + c];
                     r2_s[c] = r2c;
                     rhs2[c] = beta * df2[c].eps + r2c;
                 }
                 let Some(s2) = lu_2.solve_f64(&rhs2) else {
                     return false;
                 };
-                sy_next[j] = s2;
+                sy_next[base..base + D].copy_from_slice(&s2);
                 for c in 0..D {
-                    sf_next[j][c] = (s2[c] - r2_s[c]) * inv_beta;
+                    sf_next[base + c] = (s2[c] - r2_s[c]) * inv_beta;
                 }
             }
 
@@ -1355,16 +1367,18 @@ fn integrate_direction_trbdf2_with_jac<const D: usize, Sys: OdeSystem<D>>(
                         };
                         if ch < D {
                             out[slot] = eval_hermite_state(theta, h, &y, &f_n, &y_next, &f_next, ch);
+                            let t2 = theta * theta;
+                            let t3 = t2 * theta;
+                            let h00 = (2.0 * t3 - 3.0 * t2) + 1.0;
+                            let h10 = (t3 - 2.0 * t2 + theta) * h;
+                            let h01 = -2.0 * t3 + 3.0 * t2;
+                            let h11 = (t3 - t2) * h;
                             for j in 0..k {
-                                jac_col_major[j * m_total + slot] = eval_hermite_state(
-                                    theta,
-                                    h,
-                                    &sy[j],
-                                    &sf_n[j],
-                                    &sy_next[j],
-                                    &sf_next[j],
-                                    ch,
-                                );
+                                let idx_c = j * D + ch;
+                                jac_col_major[j * m_total + slot] = h00 * sy[idx_c]
+                                    + h10 * sf_n[idx_c]
+                                    + h01 * sy_next[idx_c]
+                                    + h11 * sf_next[idx_c];
                             }
                         } else {
                             out[slot] = f64::NAN;
@@ -1421,6 +1435,7 @@ fn integrate_direction_dopri5_with_jac<const D: usize, Sys: OdeSystem<D>>(
     targets: &[(f64, usize, usize)],
     cfg: &OdeConfig,
     params_dual: &mut Vec<Dual>,
+    sens_buf: &mut Vec<f64>,
     out: &mut [f64],
     jac_col_major: &mut [f64],
     m_total: usize,
@@ -1429,6 +1444,7 @@ fn integrate_direction_dopri5_with_jac<const D: usize, Sys: OdeSystem<D>>(
         return true;
     }
     let k = params_val.len();
+    let kd = k * D;
     let rtol = cfg.rtol.max(1e-14);
     let atol = cfg.atol.max(1e-15);
 
@@ -1439,13 +1455,26 @@ fn integrate_direction_dopri5_with_jac<const D: usize, Sys: OdeSystem<D>>(
     if y.iter().any(|v| !v.is_finite()) {
         return false;
     }
-    let mut sy = vec![[0.0_f64; D]; k];
+    sens_buf.clear();
+    sens_buf.resize(8 * kd, 0.0);
+    let (sy_buf, rest) = sens_buf.split_at_mut(kd);
+    let (sk1_buf, rest) = rest.split_at_mut(kd);
+    let (sy_next_buf, rest) = rest.split_at_mut(kd);
+    let (sk7_buf, rest) = rest.split_at_mut(kd);
+    let (sr2, rest) = rest.split_at_mut(kd);
+    let (sr3, rest) = rest.split_at_mut(kd);
+    let (sr4, sr5) = rest.split_at_mut(kd);
+    let mut sy = sy_buf;
+    let mut sk1 = sk1_buf;
+    let mut sy_next = sy_next_buf;
+    let mut sk7 = sk7_buf;
+
     for j in 0..k {
         params_dual[j] = Dual::variable(params_val[j]);
         let y_d = sys.initial_state(params_dual);
         params_dual[j] = Dual::constant(params_val[j]);
         for c in 0..D {
-            sy[j][c] = y_d[c].eps;
+            sy[j * D + c] = y_d[c].eps;
         }
     }
 
@@ -1453,8 +1482,8 @@ fn integrate_direction_dopri5_with_jac<const D: usize, Sys: OdeSystem<D>>(
     while idx < targets.len() && (targets[idx].0 - t0).abs() <= 1e-15 {
         let (_, ch, slot) = targets[idx];
         out[slot] = if ch < D { y[ch] } else { f64::NAN };
-        for (j, sy_j) in sy.iter().enumerate() {
-            jac_col_major[j * m_total + slot] = if ch < D { sy_j[ch] } else { f64::NAN };
+        for j in 0..k {
+            jac_col_major[j * m_total + slot] = if ch < D { sy[j * D + ch] } else { f64::NAN };
         }
         idx += 1;
     }
@@ -1468,18 +1497,17 @@ fn integrate_direction_dopri5_with_jac<const D: usize, Sys: OdeSystem<D>>(
     if k1.iter().any(|v| !v.is_finite()) {
         return false;
     }
-    let mut sk1 = vec![[0.0_f64; D]; k];
     let t0_d = Dual::constant(t0);
     for j in 0..k {
         let mut y_d = [Dual::constant(0.0); D];
         for c in 0..D {
-            y_d[c] = Dual::new(y[c], sy[j][c]);
+            y_d[c] = Dual::new(y[c], sy[j * D + c]);
         }
         params_dual[j] = Dual::variable(params_val[j]);
         let f_d = sys.rhs(t0_d, &y_d, params_dual);
         params_dual[j] = Dual::constant(params_val[j]);
         for c in 0..D {
-            sk1[j][c] = f_d[c].eps;
+            sk1[j * D + c] = f_d[c].eps;
         }
     }
 
@@ -1517,12 +1545,6 @@ fn integrate_direction_dopri5_with_jac<const D: usize, Sys: OdeSystem<D>>(
     let mut r3 = [0.0_f64; D];
     let mut r4 = [0.0_f64; D];
     let mut r5 = [0.0_f64; D];
-    let mut sy_next = vec![[0.0_f64; D]; k];
-    let mut sk7 = vec![[0.0_f64; D]; k];
-    let mut sr2 = vec![[0.0_f64; D]; k];
-    let mut sr3 = vec![[0.0_f64; D]; k];
-    let mut sr4 = vec![[0.0_f64; D]; k];
-    let mut sr5 = vec![[0.0_f64; D]; k];
 
     for _step in 0..cfg.max_steps {
         let rem = (t_end - t) * dir;
@@ -1530,8 +1552,9 @@ fn integrate_direction_dopri5_with_jac<const D: usize, Sys: OdeSystem<D>>(
             while idx < targets.len() {
                 let (_, ch, slot) = targets[idx];
                 out[slot] = if ch < D { y[ch] } else { f64::NAN };
-                for (j, sy_j) in sy.iter().enumerate() {
-                    jac_col_major[j * m_total + slot] = if ch < D { sy_j[ch] } else { f64::NAN };
+                for j in 0..k {
+                    jac_col_major[j * m_total + slot] =
+                        if ch < D { sy[j * D + ch] } else { f64::NAN };
                 }
                 idx += 1;
             }
@@ -1614,9 +1637,10 @@ fn integrate_direction_dopri5_with_jac<const D: usize, Sys: OdeSystem<D>>(
             let mut y_d = [Dual::constant(0.0); D];
 
             for j in 0..k {
+                let base = j * D;
                 params_dual[j] = Dual::variable(params_val[j]);
-                let syj = &sy[j];
-                let sk1j = &sk1[j];
+                let syj = &sy[base..base + D];
+                let sk1j = &sk1[base..base + D];
 
                 for c in 0..D {
                     y_d[c] = Dual::new(y_s2[c], syj[c] + h * (A21 * sk1j[c]));
@@ -1668,29 +1692,29 @@ fn integrate_direction_dopri5_with_jac<const D: usize, Sys: OdeSystem<D>>(
                             + B4 * f4[c].eps
                             + B5 * f5[c].eps
                             + B6 * f6[c].eps);
-                    sy_next[j][c] = s_next_c;
+                    sy_next[base + c] = s_next_c;
                     y_d[c] = Dual::new(y_next[c], s_next_c);
                 }
                 let f7 = sys.rhs(tn_d, &y_d, params_dual);
                 params_dual[j] = Dual::constant(params_val[j]);
 
                 for c in 0..D {
-                    sk7[j][c] = f7[c].eps;
+                    sk7[base + c] = f7[c].eps;
                 }
                 if has_targets {
                     for c in 0..D {
-                        let r2c = sy_next[j][c] - syj[c];
+                        let r2c = sy_next[base + c] - syj[c];
                         let r3c = h * sk1j[c] - r2c;
-                        sr2[j][c] = r2c;
-                        sr3[j][c] = r3c;
-                        sr4[j][c] = r2c - h * sk7[j][c] - r3c;
-                        sr5[j][c] = h
+                        sr2[base + c] = r2c;
+                        sr3[base + c] = r3c;
+                        sr4[base + c] = r2c - h * sk7[base + c] - r3c;
+                        sr5[base + c] = h
                             * (D1 * sk1j[c]
                                 + D3 * f3[c].eps
                                 + D4 * f4[c].eps
                                 + D5 * f5[c].eps
                                 + D6 * f6[c].eps
-                                + D7 * sk7[j][c]);
+                                + D7 * sk7[base + c]);
                     }
                 }
             }
@@ -1714,16 +1738,13 @@ fn integrate_direction_dopri5_with_jac<const D: usize, Sys: OdeSystem<D>>(
                         };
                         if ch < D {
                             out[slot] = eval_dense_state(theta, &y, &r2, &r3, &r4, &r5, ch);
+                            let one_m = 1.0 - theta;
                             for j in 0..k {
-                                jac_col_major[j * m_total + slot] = eval_dense_state(
-                                    theta,
-                                    &sy[j],
-                                    &sr2[j],
-                                    &sr3[j],
-                                    &sr4[j],
-                                    &sr5[j],
-                                    ch,
-                                );
+                                let ic = j * D + ch;
+                                jac_col_major[j * m_total + slot] = sy[ic]
+                                    + theta
+                                        * (sr2[ic]
+                                            + one_m * (sr3[ic] + theta * (sr4[ic] + one_m * sr5[ic])));
                             }
                         } else {
                             out[slot] = f64::NAN;
@@ -1779,6 +1800,7 @@ fn eval_requests_with_jac<const D: usize, Sys: OdeSystem<D>>(
     fwd: &mut Vec<(f64, usize, usize)>,
     bwd: &mut Vec<(f64, usize, usize)>,
     params_dual: &mut Vec<Dual>,
+    sens_buf: &mut Vec<f64>,
     out: &mut [f64],
     jac_col_major: &mut [f64],
 ) {
@@ -1833,6 +1855,7 @@ fn eval_requests_with_jac<const D: usize, Sys: OdeSystem<D>>(
                 fwd,
                 cfg,
                 params_dual,
+                sens_buf,
                 out,
                 jac_col_major,
                 m,
@@ -1845,6 +1868,7 @@ fn eval_requests_with_jac<const D: usize, Sys: OdeSystem<D>>(
                 bwd,
                 cfg,
                 params_dual,
+                sens_buf,
                 out,
                 jac_col_major,
                 m,
@@ -1859,6 +1883,7 @@ fn eval_requests_with_jac<const D: usize, Sys: OdeSystem<D>>(
                 fwd,
                 cfg,
                 params_dual,
+                sens_buf,
                 out,
                 jac_col_major,
                 m,
@@ -1871,6 +1896,7 @@ fn eval_requests_with_jac<const D: usize, Sys: OdeSystem<D>>(
                 bwd,
                 cfg,
                 params_dual,
+                sens_buf,
                 out,
                 jac_col_major,
                 m,
@@ -2128,6 +2154,7 @@ impl<const D: usize, Sys: OdeSystem<D>> Component<f64> for OdeComponent<D, Sys> 
                 bwd,
                 trbdf2_params_val,
                 trbdf2_params_dual,
+                sens_buf,
             } = &mut *sc;
             reqs.clear();
             reqs.extend(x.iter().map(|&t| (t, self.output_state)));
@@ -2153,6 +2180,7 @@ impl<const D: usize, Sys: OdeSystem<D>> Component<f64> for OdeComponent<D, Sys> 
                 fwd,
                 bwd,
                 trbdf2_params_dual,
+                sens_buf,
                 out,
                 jac_col_major,
             );
@@ -2245,6 +2273,7 @@ impl<const D: usize, Sys: OdeSystem<D>> Component<ChannelPoint<f64>> for OdeComp
                 bwd,
                 trbdf2_params_val,
                 trbdf2_params_dual,
+                sens_buf,
             } = &mut *sc;
             reqs.clear();
             reqs.extend(x.iter().map(|cp| (cp.point, cp.channel)));
@@ -2270,6 +2299,7 @@ impl<const D: usize, Sys: OdeSystem<D>> Component<ChannelPoint<f64>> for OdeComp
                 fwd,
                 bwd,
                 trbdf2_params_dual,
+                sens_buf,
                 out,
                 jac_col_major,
             );
