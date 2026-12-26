@@ -132,7 +132,11 @@ fn verify_compiled_ad_vs_fd<X: Copy + Send + Sync + 'static>(
                 .max(fm1[i].abs())
                 .max(fp2[i].abs())
                 .max(fm2[i].abs());
-            let ulp = 512.0 * f64::EPSILON * f_mag / h;
+            // 4th difference |fp2 - 4*fp1 + 6*f0 - 4*fm1 + fm2| / h is O(h^3 |f''''|) ~ 0 for
+            // smooth functions (never masking real AD bugs) while directly measuring internal
+            // catastrophic-cancellation quantization jumps (e.g. ((P - H) - P) * P).
+            let d4_noise = (fp2[i] - 4.0 * fp1[i] + 6.0 * vals0[i] - 4.0 * fm1[i] + fm2[i]).abs() / h;
+            let ulp = (512.0 * f64::EPSILON * f_mag / h).max(2.0 * d4_noise);
             assert_close_tol(
                 ad,
                 fd,
