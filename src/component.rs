@@ -580,11 +580,17 @@ impl<X: Copy + Send + Sync + 'static> Component<X> for FdComponent<X> {
 
         let valid_step = self.step_scale.filter(|s| s.is_finite() && *s > 0.0);
         let param_scale = |p0: f64, lo: f64, hi: f64| -> f64 {
-            let floor = if lo.is_finite() && hi.is_finite() {
+            let mut floor = if lo.is_finite() && hi.is_finite() {
                 (hi - lo).abs().clamp(1e-12, 1.0)
             } else {
                 1.0
             };
+            if lo.is_finite() && p0 > lo {
+                floor = floor.min((p0 - lo).max(1e-12));
+            }
+            if hi.is_finite() && p0 < hi {
+                floor = floor.min((hi - p0).max(1e-12));
+            }
             p0.abs().max(floor)
         };
 
