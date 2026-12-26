@@ -1414,7 +1414,9 @@ impl<const D: usize> GaussianProcess<D> {
                 eta0.push(fixed_log_noise);
             }
 
-            let eval_nlml_and_grad = |eta: &[f64], grad: &mut [f64]| -> Option<f64> {
+            let mut exact_ws = ExactGpWorkspace::new(n, if opt_k { n_k } else { 0 }, y);
+
+            let mut eval_nlml = |eta: &[f64], grad_opt: Option<&mut [f64]>| -> Option<f64> {
                 let mut k_cand = self.kernel.clone();
                 let offset = if opt_k {
                     k_cand.set_log_hyperparams(&eta[..n_k]);
@@ -1429,87 +1431,108 @@ impl<const D: usize> GaussianProcess<D> {
                 };
 
                 if let Some(ref u_pts) = inducing_opt {
-                    let f0 = eval_fitc_nlml(
-                        &k_cand,
-                        &coords,
-                        y,
+                    let stage1 = build_fitc_kernel_state(&k_cand, &coords, self.config.jitter, u_pts)?;
+                    let f0 = eval_fitc_from_state(
+                        &stage1,
+                        &exact_ws.y_vec,
                         &extra_var,
                         noise_cand,
                         self.config.jitter,
                         drift_mat.as_ref(),
-                        u_pts,
                     )?;
-                    let h_fd = 1e-5_f64;
-                    let mut eta_p = eta.to_vec();
-                    for j in 0..eta.len() {
-                        let orig = eta_p[j];
-                        eta_p[j] = (orig + h_fd).clamp(LOG_HYPER_MIN, LOG_HYPER_MAX);
-                        let mut kp = self.kernel.clone();
-                        if opt_k {
-                            kp.set_log_hyperparams(&eta_p[..n_k]);
+                    if let Some(grad) = grad_opt {
+                        let h_fd = 1e-5_f64;
+                        let mut eta_p = eta.to_vec();
+                        for j in 0..eta.len() {
+                            let orig = eta_p[j];
+                            let hi = (orig + h_fd).clamp(LOG_HYPER_MIN, LOG_HYPER_MAX);
+                            let lo = (orig - h_fd).clamp(LOG_HYPER_MIN, LOG_HYPER_MAX);
+                            let span = hi - lo;
+                            if opt_n && j == offset {
+                                // Noise variance does not affect K_uu, K_uf, or V = L_u^{-1} K_uf.
+                                let fp = eval_fitc_from_state(
+                                    &stage1,
+                                    &exact_ws.y_vec,
+                                    &extra_var,
+                                    hi.exp(),
+                                    self.config.jitter,
+                                    drift_mat.as_ref(),
+                                )?;
+                                let fm = eval_fitc_from_state(
+                                    &stage1,
+                                    &exact_ws.y_vec,
+                                    &extra_var,
+                                    lo.exp(),
+                                    self.config.jitter,
+                                    drift_mat.as_ref(),
+                                )?;
+                                grad[j] = if span > 0.0 { (fp - fm) / span } else { 0.0 };
+                                continue;
+                            }
+                            eta_p[j] = hi;
+                            let mut kp = self.kernel.clone();
+                            if opt_k {
+                                kp.set_log_hyperparams(&eta_p[..n_k]);
+                            }
+                            let fp = eval_fitc_nlml(
+                                &kp,
+                                &coords,
+                                &exact_ws.y_vec,
+                                &extra_var,
+                                noise_cand,
+                                self.config.jitter,
+                                drift_mat.as_ref(),
+                                u_pts,
+                            )?;
+                            eta_p[j] = lo;
+                            let mut km = self.kernel.clone();
+                            if opt_k {
+                                km.set_log_hyperparams(&eta_p[..n_k]);
+                            }
+                            let fm = eval_fitc_nlml(
+                                &km,
+                                &coords,
+                                &exact_ws.y_vec,
+                                &extra_var,
+                                noise_cand,
+                                self.config.jitter,
+                                drift_mat.as_ref(),
+                                u_pts,
+                            )?;
+                            grad[j] = if span > 0.0 { (fp - fm) / span } else { 0.0 };
+                            eta_p[j] = orig;
                         }
-                        let np = if opt_n {
-                            eta_p[offset].clamp(LOG_HYPER_MIN, LOG_HYPER_MAX).exp()
-                        } else {
-                            self.config.noise_variance
-                        };
-                        let fp = eval_fitc_nlml(
-                            &kp,
-                            &coords,
-                            y,
-                            &extra_var,
-                            np,
-                            self.config.jitter,
-                            drift_mat.as_ref(),
-                            u_pts,
-                        )?;
-                        eta_p[j] = (orig - h_fd).clamp(LOG_HYPER_MIN, LOG_HYPER_MAX);
-                        let mut km = self.kernel.clone();
-                        if opt_k {
-                            km.set_log_hyperparams(&eta_p[..n_k]);
-                        }
-                        let nm = if opt_n {
-                            eta_p[offset].clamp(LOG_HYPER_MIN, LOG_HYPER_MAX).exp()
-                        } else {
-                            self.config.noise_variance
-                        };
-                        let fm = eval_fitc_nlml(
-                            &km,
-                            &coords,
-                            y,
-                            &extra_var,
-                            nm,
-                            self.config.jitter,
-                            drift_mat.as_ref(),
-                            u_pts,
-                        )?;
-                        let span = (orig + h_fd).clamp(LOG_HYPER_MIN, LOG_HYPER_MAX)
-                            - (orig - h_fd).clamp(LOG_HYPER_MIN, LOG_HYPER_MAX);
-                        grad[j] = if span > 0.0 { (fp - fm) / span } else { 0.0 };
-                        eta_p[j] = orig;
                     }
                     Some(f0)
-                } else {
-                    let mut g_k = vec![0.0_f64; if opt_k { n_k } else { 0 }];
+                } else if let Some(grad) = grad_opt {
                     let mut g_n = 0.0_f64;
-                    let f0 = eval_exact_nlml_and_grad(
+                    let f0 = eval_exact_nlml_and_grad_ws(
                         &k_cand,
                         &coords,
-                        y,
                         &extra_var,
                         noise_cand,
                         self.config.jitter,
                         drift_mat.as_ref(),
-                        opt_k.then_some(g_k.as_mut_slice()),
+                        opt_k.then_some(&mut grad[..n_k]),
                         opt_n.then_some(&mut g_n),
+                        &mut exact_ws,
                     )?;
-                    if opt_k {
-                        grad[..n_k].copy_from_slice(&g_k);
-                    }
                     if opt_n {
                         grad[offset] = g_n;
                     }
                     Some(f0)
+                } else {
+                    eval_exact_nlml_and_grad_ws(
+                        &k_cand,
+                        &coords,
+                        &extra_var,
+                        noise_cand,
+                        self.config.jitter,
+                        drift_mat.as_ref(),
+                        None,
+                        None,
+                        &mut exact_ws,
+                    )
                 }
             };
 
@@ -1546,7 +1569,7 @@ impl<const D: usize> GaussianProcess<D> {
                     }
                 }
                 if let Some((cand_eta, cand_f)) =
-                    minimize_box_lbfgs(&start_eta, self.config.max_iter, &eval_nlml_and_grad)
+                    minimize_box_lbfgs(&start_eta, self.config.max_iter, &mut eval_nlml)
                     && cand_f < best_f
                 {
                     best_f = cand_f;
@@ -2444,8 +2467,28 @@ fn chol_solve_mat(l: &DMatrix<f64>, b: &DMatrix<f64>) -> DMatrix<f64> {
         .unwrap_or_else(|| DMatrix::zeros(b.nrows(), b.ncols()))
 }
 
+struct ExactGpWorkspace {
+    y_vec: DVector<f64>,
+    /// Upper-triangle kernel derivatives stored as `n_k` contiguous blocks of length `n*(n+1)/2`
+    /// in column-major order (`c in 0..n`, `r in 0..=c`).
+    dk_upper: Vec<f64>,
+    g_buf: Vec<f64>,
+}
+
+impl ExactGpWorkspace {
+    fn new(n: usize, n_k: usize, y: &[f64]) -> Self {
+        let tri = n * (n + 1) / 2;
+        Self {
+            y_vec: DVector::from_column_slice(y),
+            dk_upper: vec![0.0_f64; n_k * tri],
+            g_buf: vec![0.0_f64; n_k],
+        }
+    }
+}
+
 /// Evaluate exact GP negative log marginal likelihood (or REML when `drift_mat` is `Some`)
 /// and exact analytical log-hyperparameter gradients.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 #[expect(clippy::too_many_arguments, reason = "internal kernel + noise + optional REML gradient kernel")]
 fn eval_exact_nlml_and_grad<const D: usize>(
     kernel: &GpKernel<D>,
@@ -2458,79 +2501,116 @@ fn eval_exact_nlml_and_grad<const D: usize>(
     grad_kernel: Option<&mut [f64]>,
     grad_noise: Option<&mut f64>,
 ) -> Option<f64> {
+    let n_k = if grad_kernel.is_some() {
+        kernel.num_hyperparams()
+    } else {
+        0
+    };
+    let mut ws = ExactGpWorkspace::new(coords.len(), n_k, y);
+    eval_exact_nlml_and_grad_ws(
+        kernel,
+        coords,
+        extra_var,
+        noise_var,
+        jitter,
+        drift_mat,
+        grad_kernel,
+        grad_noise,
+        &mut ws,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal workspace-backed exact NLML evaluator")]
+fn eval_exact_nlml_and_grad_ws<const D: usize>(
+    kernel: &GpKernel<D>,
+    coords: &[[f64; D]],
+    extra_var: &[f64],
+    noise_var: f64,
+    jitter: f64,
+    drift_mat: Option<&DMatrix<f64>>,
+    grad_kernel: Option<&mut [f64]>,
+    grad_noise: Option<&mut f64>,
+    ws: &mut ExactGpWorkspace,
+) -> Option<f64> {
     let n = coords.len();
     let n_k = kernel.num_hyperparams();
     let need_k_grad = grad_kernel.is_some();
+    let tri = n * (n + 1) / 2;
+
+    if need_k_grad {
+        if ws.dk_upper.len() < n_k * tri {
+            ws.dk_upper.resize(n_k * tri, 0.0);
+        }
+        if ws.g_buf.len() < n_k {
+            ws.g_buf.resize(n_k, 0.0);
+        }
+    }
 
     let mut ky = DMatrix::zeros(n, n);
-    let mut dk_mats: Vec<DMatrix<f64>> = if need_k_grad {
-        (0..n_k).map(|_| DMatrix::zeros(n, n)).collect()
-    } else {
-        Vec::new()
-    };
-    let mut g_buf = vec![0.0_f64; n_k];
-
-    for i in 0..n {
-        let kii = if need_k_grad {
-            let v = kernel.eval_with_hyper_grad(&coords[i], &coords[i], &mut g_buf);
-            for (m, &gv) in dk_mats.iter_mut().zip(g_buf.iter()) {
-                m[(i, i)] = gv;
-            }
-            v
-        } else {
-            kernel.eval(&coords[i], &coords[i])
-        };
-        ky[(i, i)] = kii + noise_var + extra_var[i] + jitter;
-
-        for j in (i + 1)..n {
-            let kij = if need_k_grad {
-                let v = kernel.eval_with_hyper_grad(&coords[i], &coords[j], &mut g_buf);
-                for (m, &gv) in dk_mats.iter_mut().zip(g_buf.iter()) {
-                    m[(i, j)] = gv;
-                    m[(j, i)] = gv;
+    let mut tri_idx = 0_usize;
+    for c in 0..n {
+        let cc = &coords[c];
+        for r in 0..c {
+            let krc = if need_k_grad {
+                let v = kernel.eval_with_hyper_grad(&coords[r], cc, &mut ws.g_buf[..n_k]);
+                for m in 0..n_k {
+                    ws.dk_upper[m * tri + tri_idx] = ws.g_buf[m];
                 }
                 v
             } else {
-                kernel.eval(&coords[i], &coords[j])
+                kernel.eval(&coords[r], cc)
             };
-            ky[(i, j)] = kij;
-            ky[(j, i)] = kij;
+            ky[(r, c)] = krc;
+            ky[(c, r)] = krc;
+            tri_idx += 1;
         }
+        let kcc = if need_k_grad {
+            let v = kernel.eval_with_hyper_grad(cc, cc, &mut ws.g_buf[..n_k]);
+            for m in 0..n_k {
+                ws.dk_upper[m * tri + tri_idx] = ws.g_buf[m];
+            }
+            v
+        } else {
+            kernel.eval(cc, cc)
+        };
+        ky[(c, c)] = kcc + noise_var + extra_var[c] + jitter;
+        tri_idx += 1;
     }
 
     if ky.iter().any(|v| !v.is_finite()) {
         return None;
     }
     let chol = Cholesky::new(ky)?;
-    let l_ky = chol.unpack();
+    let l_dirty = chol.l_dirty();
     let mut log_det_ky = 0.0_f64;
     for i in 0..n {
-        log_det_ky += l_ky[(i, i)].ln();
+        log_det_ky += l_dirty[(i, i)].ln();
     }
     log_det_ky *= 2.0;
 
-    let y_vec = DVector::from_column_slice(y);
+    let y_vec = &ws.y_vec;
     let (alpha, log_det_reml, drift_proj, n_eff) = if let Some(h_mat) = drift_mat {
         let p = h_mat.ncols();
-        let ky_inv_h = chol_solve_mat(&l_ky, h_mat);
+        let ky_inv_h = chol.solve(h_mat);
         let mut a_mat = h_mat.transpose() * &ky_inv_h;
         for d in 0..p {
             a_mat[(d, d)] += 1e-12;
         }
-        let l_a = Cholesky::new(a_mat)?.unpack();
+        let chol_a = Cholesky::new(a_mat)?;
+        let la_dirty = chol_a.l_dirty();
         let mut ld_a = 0.0_f64;
         for d in 0..p {
-            ld_a += l_a[(d, d)].ln();
+            ld_a += la_dirty[(d, d)].ln();
         }
         ld_a *= 2.0;
 
-        let ht_ky_inv_y = ky_inv_h.transpose() * &y_vec;
-        let beta = chol_solve_vec(&l_a, &ht_ky_inv_y);
-        let r_vec = &y_vec - h_mat * beta;
-        let alpha_v = chol_solve_vec(&l_ky, &r_vec);
-        (alpha_v, ld_a, Some((ky_inv_h, l_a)), n - p)
+        let ht_ky_inv_y = ky_inv_h.transpose() * y_vec;
+        let beta = chol_a.solve(&ht_ky_inv_y);
+        let r_vec = y_vec - h_mat * beta;
+        let alpha_v = chol.solve(&r_vec);
+        (alpha_v, ld_a, Some((ky_inv_h, chol_a)), n - p)
     } else {
-        let alpha_v = chol_solve_vec(&l_ky, &y_vec);
+        let alpha_v = chol.solve(y_vec);
         (alpha_v, 0.0, None, n)
     };
 
@@ -2539,27 +2619,36 @@ fn eval_exact_nlml_and_grad<const D: usize>(
 
     if grad_kernel.is_some() || grad_noise.is_some() {
         // Projection / precision matrix P = K_y^{-1} (- K_y^{-1} H A^{-1} H^T K_y^{-1} for REML)
-        let mut p_minus_aa = chol_solve_mat(&l_ky, &DMatrix::identity(n, n));
-        if let Some((ky_inv_h, l_a)) = drift_proj {
+        let mut p_minus_aa = chol.inverse();
+        if let Some((ky_inv_h, chol_a)) = drift_proj {
+            let l_a = chol_a.unpack();
             let w = chol_forward_mat(&l_a, &ky_inv_h.transpose());
             p_minus_aa -= w.transpose() * w;
         }
+        // Only the upper triangle (r <= c) is needed for symmetric trace & diagonal noise grad.
         for c in 0..n {
             let ac = alpha[c];
-            for r in 0..n {
-                p_minus_aa[(r, c)] += (-alpha[r]) * ac;
+            for r in 0..=c {
+                p_minus_aa[(r, c)] -= alpha[r] * ac;
             }
         }
 
         if let Some(gk) = grad_kernel {
-            for (idx, dk) in dk_mats.iter().enumerate() {
-                let mut tr = 0.0_f64;
+            for (idx, gk_slot) in gk.iter_mut().enumerate().take(n_k) {
+                let dk = &ws.dk_upper[idx * tri..(idx + 1) * tri];
+                let mut tr_off = 0.0_f64;
+                let mut tr_diag = 0.0_f64;
+                let mut t = 0_usize;
                 for c in 0..n {
-                    for r in 0..n {
-                        tr += p_minus_aa[(r, c)] * dk[(r, c)];
+                    let col = p_minus_aa.column(c);
+                    for r in 0..c {
+                        tr_off += col[r] * dk[t];
+                        t += 1;
                     }
+                    tr_diag += col[c] * dk[t];
+                    t += 1;
                 }
-                gk[idx] = 0.5 * tr;
+                *gk_slot = 0.5 * (2.0 * tr_off + tr_diag);
             }
         }
         if let Some(gn) = grad_noise {
@@ -2572,17 +2661,17 @@ fn eval_exact_nlml_and_grad<const D: usize>(
     nlml.is_finite().then_some(nlml)
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal FITC marginal likelihood evaluator")]
-fn eval_fitc_nlml<const D: usize>(
+struct FitcKernelState {
+    v_mat: DMatrix<f64>,
+    q_res_diag: Vec<f64>,
+}
+
+fn build_fitc_kernel_state<const D: usize>(
     kernel: &GpKernel<D>,
     coords: &[[f64; D]],
-    y: &[f64],
-    extra_var: &[f64],
-    noise_var: f64,
     jitter: f64,
-    drift_mat: Option<&DMatrix<f64>>,
     inducing: &[[f64; D]],
-) -> Option<f64> {
+) -> Option<FitcKernelState> {
     let n = coords.len();
     let m = inducing.len();
 
@@ -2618,17 +2707,37 @@ fn eval_fitc_nlml<const D: usize>(
     }
     let v_mat = l_u.solve_lower_triangular(&kuf)?;
 
+    let mut q_res_diag = Vec::with_capacity(n);
+    for (j, pt) in coords.iter().enumerate() {
+        let k_jj = kernel.eval(pt, pt);
+        let col = v_mat.column(j);
+        let q_jj: f64 = col.iter().map(|&v| v * v).sum();
+        q_res_diag.push((k_jj - q_jj).max(0.0));
+    }
+
+    Some(FitcKernelState { v_mat, q_res_diag })
+}
+
+fn eval_fitc_from_state(
+    state: &FitcKernelState,
+    y_vec: &DVector<f64>,
+    extra_var: &[f64],
+    noise_var: f64,
+    jitter: f64,
+    drift_mat: Option<&DMatrix<f64>>,
+) -> Option<f64> {
+    let m = state.v_mat.nrows();
+    let n = state.v_mat.ncols();
+
     let mut lambda_diag = Vec::with_capacity(n);
     let mut log_det_lam = 0.0_f64;
     for j in 0..n {
-        let k_jj = kernel.eval(&coords[j], &coords[j]);
-        let q_jj: f64 = (0..m).map(|r| v_mat[(r, j)] * v_mat[(r, j)]).sum();
-        let lam_j = (k_jj - q_jj).max(0.0) + noise_var + extra_var[j] + jitter;
+        let lam_j = state.q_res_diag[j] + noise_var + extra_var[j] + jitter;
         log_det_lam += lam_j.ln();
         lambda_diag.push(lam_j);
     }
 
-    let mut v_tilde = v_mat.clone();
+    let mut v_tilde = state.v_mat.clone();
     for j in 0..n {
         let inv_sqrt = 1.0 / lambda_diag[j].sqrt();
         for r in 0..m {
@@ -2649,33 +2758,48 @@ fn eval_fitc_nlml<const D: usize>(
     }
     log_det_b *= 2.0;
 
-    let y_vec = DVector::from_column_slice(y);
     let (quad, log_det_reml, n_eff) = if let Some(h_mat) = drift_mat {
         let p = h_mat.ncols();
-        let sig_inv_h = apply_fitc_inv_mat(&v_mat, &l_b, &lambda_diag, h_mat);
+        let sig_inv_h = apply_fitc_inv_mat(&state.v_mat, &l_b, &lambda_diag, h_mat);
         let mut a_mat = h_mat.transpose() * &sig_inv_h;
         for d in 0..p {
             a_mat[(d, d)] += 1e-12;
         }
-        let l_a = Cholesky::new(a_mat)?.unpack();
+        let chol_a = Cholesky::new(a_mat)?;
+        let la_dirty = chol_a.l_dirty();
         let mut ld_a = 0.0_f64;
         for d in 0..p {
-            ld_a += l_a[(d, d)].ln();
+            ld_a += la_dirty[(d, d)].ln();
         }
         ld_a *= 2.0;
-        let ht_sig_inv_y = sig_inv_h.transpose() * &y_vec;
-        let beta = chol_solve_vec(&l_a, &ht_sig_inv_y);
-        let r_vec = &y_vec - h_mat * beta;
-        let sig_inv_r = apply_fitc_inv_vec(&v_mat, &l_b, &lambda_diag, &r_vec);
+        let ht_sig_inv_y = sig_inv_h.transpose() * y_vec;
+        let beta = chol_a.solve(&ht_sig_inv_y);
+        let r_vec = y_vec - h_mat * beta;
+        let sig_inv_r = apply_fitc_inv_vec(&state.v_mat, &l_b, &lambda_diag, &r_vec);
         (r_vec.dot(&sig_inv_r), ld_a, n - p)
     } else {
-        let sig_inv_y = apply_fitc_inv_vec(&v_mat, &l_b, &lambda_diag, &y_vec);
+        let sig_inv_y = apply_fitc_inv_vec(&state.v_mat, &l_b, &lambda_diag, y_vec);
         (y_vec.dot(&sig_inv_y), 0.0, n)
     };
 
     let nlml =
         0.5 * ((n_eff as f64) * TAU.ln() + quad + log_det_lam + log_det_b + log_det_reml);
     nlml.is_finite().then_some(nlml)
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal FITC marginal likelihood evaluator")]
+fn eval_fitc_nlml<const D: usize>(
+    kernel: &GpKernel<D>,
+    coords: &[[f64; D]],
+    y_vec: &DVector<f64>,
+    extra_var: &[f64],
+    noise_var: f64,
+    jitter: f64,
+    drift_mat: Option<&DMatrix<f64>>,
+    inducing: &[[f64; D]],
+) -> Option<f64> {
+    let state = build_fitc_kernel_state(kernel, coords, jitter, inducing)?;
+    eval_fitc_from_state(&state, y_vec, extra_var, noise_var, jitter, drift_mat)
 }
 
 fn apply_fitc_inv_vec(
@@ -3066,9 +3190,13 @@ fn average_coord_span<const D: usize>(coords: &[[f64; D]]) -> f64 {
 }
 
 /// Self-contained projected L-BFGS minimizer over `[LOG_HYPER_MIN, LOG_HYPER_MAX]^p`.
-fn minimize_box_lbfgs<F>(x0: &[f64], max_iter: usize, eval_fg: &F) -> Option<(Vec<f64>, f64)>
+///
+/// `eval(x, Some(g))` evaluates both objective and gradient; `eval(x, None)` evaluates
+/// objective only during backtracking steps so rejected line-search trials skip expensive
+/// gradient computation ($K_y^{-1}$ / finite differences).
+fn minimize_box_lbfgs<F>(x0: &[f64], max_iter: usize, eval: &mut F) -> Option<(Vec<f64>, f64)>
 where
-    F: Fn(&[f64], &mut [f64]) -> Option<f64>,
+    F: FnMut(&[f64], Option<&mut [f64]>) -> Option<f64>,
 {
     let p = x0.len();
     if p == 0 {
@@ -3079,7 +3207,7 @@ where
         .map(|&v| v.clamp(LOG_HYPER_MIN, LOG_HYPER_MAX))
         .collect();
     let mut g = vec![0.0_f64; p];
-    let mut f = eval_fg(&x, &mut g)?;
+    let mut f = eval(&x, Some(&mut g))?;
     if !f.is_finite() || g.iter().any(|v| !v.is_finite()) {
         return None;
     }
@@ -3187,16 +3315,28 @@ where
         let mut accepted = false;
         let mut f_new = f;
 
-        for _bt in 0..20 {
+        for bt in 0..20 {
             for ((xt, &xi), &di) in x_try.iter_mut().zip(x.iter()).zip(dir.iter()) {
                 *xt = (step * di + xi).clamp(LOG_HYPER_MIN, LOG_HYPER_MAX);
             }
-            if let Some(ft) = eval_fg(&x_try, &mut g_try)
+            if bt == 0 {
+                if let Some(ft) = eval(&x_try, Some(&mut g_try))
+                    && ft.is_finite()
+                    && g_try.iter().all(|v| v.is_finite())
+                    && ft <= (1e-4 * step) * dg + f
+                {
+                    f_new = ft;
+                    accepted = true;
+                    break;
+                }
+            } else if let Some(ft) = eval(&x_try, None)
                 && ft.is_finite()
-                && g_try.iter().all(|v| v.is_finite())
                 && ft <= (1e-4 * step) * dg + f
+                && let Some(fg) = eval(&x_try, Some(&mut g_try))
+                && fg.is_finite()
+                && g_try.iter().all(|v| v.is_finite())
             {
-                f_new = ft;
+                f_new = fg;
                 accepted = true;
                 break;
             }
