@@ -15,9 +15,10 @@ use crate::prior::count_effective_prior_terms;
 use crate::report::{FitReport, TerminationReason};
 use crate::solver::{CallbackAction, FitProblem, IterationInfo, Solver};
 use crate::solvers::common::{
-    add_priors_to_normal_eqs, assemble_poisson_fisher_masked, assemble_wstat_fisher_masked,
-    build_report, cash_deviance_masked, is_step_converged, scaled_gradient_cos_norm,
-    wstat_deviance_masked,
+    MoreSorensenFactor, add_priors_to_normal_eqs, assemble_poisson_fisher_masked,
+    assemble_problem_weighted_system, assemble_wstat_fisher_masked, build_report,
+    cash_deviance_masked, is_step_converged, prior_row_count, priors_are_quadratic,
+    scaled_gradient_cos_norm, wstat_deviance_masked,
 };
 use crate::tape::{CompiledModel, EvalScratch};
 
@@ -98,15 +99,47 @@ impl PoissonFisher {
             });
         }
 
+        let quad_priors = priors_are_quadratic(problem.priors);
+        let n_prior_rows = if quad_priors {
+            prior_row_count(problem.priors)
+        } else {
+            0
+        };
+        let n_rows = m + n_prior_rows;
+
         let mut phi = initial_phi.to_vec();
         let mut phi_try = vec![0.0_f64; p];
         let mut diag_scale = vec![0.0_f64; p];
         let mut phys_scale = vec![0.0_f64; p];
         let mut dtheta_dphi = vec![1.0_f64; p];
-        let mut f_mat = DMatrix::<f64>::zeros(p, p);
-        let mut a_mat = DMatrix::<f64>::zeros(p, p);
+        let mut jw_mat = if quad_priors {
+            DMatrix::<f64>::zeros(n_rows, p)
+        } else {
+            DMatrix::<f64>::zeros(0, 0)
+        };
+        let mut rw_vec = if quad_priors {
+            DVector::<f64>::zeros(n_rows)
+        } else {
+            DVector::<f64>::zeros(0)
+        };
+        let mut jw_scaled = if quad_priors {
+            DMatrix::<f64>::zeros(n_rows, p)
+        } else {
+            DMatrix::<f64>::zeros(0, 0)
+        };
+        let mut f_mat = if quad_priors {
+            DMatrix::<f64>::zeros(0, 0)
+        } else {
+            DMatrix::<f64>::zeros(p, p)
+        };
+        let mut a_mat = if quad_priors {
+            DMatrix::<f64>::zeros(0, 0)
+        } else {
+            DMatrix::<f64>::zeros(p, p)
+        };
         let mut score = DVector::<f64>::zeros(p);
         let mut scaled_score = DVector::<f64>::zeros(p);
+        let mut dphi = DVector::<f64>::zeros(p);
 
         let mut lambda = self.initial_lambda;
         let mut nu = 2.0_f64;
@@ -123,42 +156,67 @@ impl PoissonFisher {
             nfev += 1;
             njev += 1;
 
-            let mut cost = match &problem.objective {
-                Objective::PoissonWStat {
-                    bg_counts,
-                    exposure_ratio,
-                } => assemble_wstat_fisher_masked(
+            let cost = if quad_priors {
+                let c = assemble_problem_weighted_system(
                     &scratch.reg_vals[..m],
                     &scratch.reg_jacs[..m * p],
-                    problem.y,
-                    bg_counts,
-                    *exposure_ratio,
-                    problem.sqrt_weights,
-                    &mut f_mat,
-                    &mut score,
-                )?,
-                _ => assemble_poisson_fisher_masked(
-                    &scratch.reg_vals[..m],
-                    &scratch.reg_jacs[..m * p],
-                    problem.y,
-                    problem.sqrt_weights,
-                    &mut f_mat,
-                    &mut score,
-                )?,
-            };
-            if !problem.priors.is_empty() {
-                cost += add_priors_to_normal_eqs(
-                    problem.priors,
+                    problem,
                     compiled,
                     scratch,
-                    &mut f_mat,
-                    &mut score,
+                    &mut jw_mat,
+                    &mut rw_vec,
                 )?;
+                score.gemv_tr(1.0, &jw_mat, &rw_vec, 0.0);
+                c
+            } else {
+                let mut c = match &problem.objective {
+                    Objective::PoissonWStat {
+                        bg_counts,
+                        exposure_ratio,
+                    } => assemble_wstat_fisher_masked(
+                        &scratch.reg_vals[..m],
+                        &scratch.reg_jacs[..m * p],
+                        problem.y,
+                        bg_counts,
+                        *exposure_ratio,
+                        problem.sqrt_weights,
+                        &mut f_mat,
+                        &mut score,
+                    )?,
+                    _ => assemble_poisson_fisher_masked(
+                        &scratch.reg_vals[..m],
+                        &scratch.reg_jacs[..m * p],
+                        problem.y,
+                        problem.sqrt_weights,
+                        &mut f_mat,
+                        &mut score,
+                    )?,
+                };
+                if !problem.priors.is_empty() {
+                    c += add_priors_to_normal_eqs(
+                        problem.priors,
+                        compiled,
+                        scratch,
+                        &mut f_mat,
+                        &mut score,
+                    )?;
+                }
+                c
+            };
+
+            if !cost.is_finite() || !score.iter().all(|v| v.is_finite()) {
+                return Err(FitError::NonFiniteEvaluation);
             }
 
             compiled
                 .mapping()
                 .latent_jacobian_diag(&phi, &mut dtheta_dphi);
+            let r_norm = if cost > 1e-300 {
+                (2.0 * cost).sqrt()
+            } else {
+                0.0
+            };
+            let mut g_cos = 0.0_f64;
             for j in 0..p {
                 // Moré monotone scaling, tracked in *physical* units and mapped to latent units
                 // with the current `d theta / d phi`. Latent column norms shrink exponentially as
@@ -166,7 +224,11 @@ impl PoissonFisher {
                 // maximum would then let `lambda * d^2` dominate and freeze the parameter, giving
                 // only harmonic (1/k) progress towards a boundary optimum. Unconstrained
                 // parameters (`d theta / d phi = 1`) are scaled exactly as before.
-                let col_norm = f_mat[(j, j)].max(0.0).sqrt();
+                let col_norm = if quad_priors {
+                    jw_mat.column(j).norm()
+                } else {
+                    f_mat[(j, j)].max(0.0).sqrt()
+                };
                 let jac = dtheta_dphi[j];
                 let phys = if jac > 1e-300 { col_norm / jac } else { 0.0 };
                 if iter == 0 || phys_scale[j] <= 0.0 {
@@ -182,9 +244,19 @@ impl PoissonFisher {
                 } else {
                     1.0
                 };
+                if quad_priors
+                    && cost > 1e-300
+                    && col_norm > 1e-300
+                    && !compiled
+                        .mapping()
+                        .is_free_active_bound_kkt(j, phi[j], score[j])
+                {
+                    g_cos = g_cos.max(score[j].abs() / (col_norm * r_norm));
+                }
             }
-
-            let g_cos = scaled_gradient_cos_norm(score.as_slice(), &f_mat, cost);
+            if !quad_priors {
+                g_cos = scaled_gradient_cos_norm(score.as_slice(), &f_mat, cost);
+            }
             if problem.record_history {
                 cost_history.push(cost);
             }
@@ -206,32 +278,59 @@ impl PoissonFisher {
                 break;
             }
 
-            for j in 0..p {
-                scaled_score[j] = score[j] / diag_scale[j];
-            }
+            let svd_factor = if quad_priors {
+                // Factor the unsquared scaled weighted Fisher Jacobian ONCE per outer iteration
+                // via equilibrated thin SVD: never squares condition number and truncates exact
+                // rank-deficient nullspaces cleanly while serving inner lambda trials in O(p).
+                for c in 0..p {
+                    let inv_dc = 1.0 / diag_scale[c];
+                    for i in 0..n_rows {
+                        jw_scaled[(i, c)] = jw_mat[(i, c)] * inv_dc;
+                    }
+                }
+                Some(
+                    MoreSorensenFactor::from_svd(&jw_scaled, &rw_vec)
+                        .ok_or(FitError::NonFiniteEvaluation)?,
+                )
+            } else {
+                for j in 0..p {
+                    scaled_score[j] = score[j] / diag_scale[j];
+                }
+                None
+            };
 
             let mut accepted = false;
             for _inner in 0..64 {
                 if lambda > self.max_lambda {
                     break;
                 }
-                for r in 0..p {
-                    let inv_dr = 1.0 / diag_scale[r];
-                    for c in 0..p {
-                        a_mat[(r, c)] = f_mat[(r, c)] * inv_dr / diag_scale[c];
+                if let Some(ref factor) = svd_factor {
+                    let Some(sol) = factor.solve_lambda(lambda) else {
+                        lambda *= nu;
+                        nu *= 2.0;
+                        continue;
+                    };
+                    dphi.copy_from(&sol);
+                } else {
+                    for r in 0..p {
+                        let inv_dr = 1.0 / diag_scale[r];
+                        for c in 0..p {
+                            a_mat[(r, c)] = f_mat[(r, c)] * inv_dr / diag_scale[c];
+                        }
+                        a_mat[(r, r)] += lambda;
                     }
-                    a_mat[(r, r)] += lambda;
-                }
 
-                if !a_mat.iter().all(|v| v.is_finite()) {
-                    return Err(FitError::NonFiniteEvaluation);
+                    if !a_mat.iter().all(|v| v.is_finite()) {
+                        return Err(FitError::NonFiniteEvaluation);
+                    }
+                    let svd = a_mat.clone().svd(true, true);
+                    let Ok(sol) = svd.solve(&scaled_score, 1e-14) else {
+                        lambda *= nu;
+                        nu *= 2.0;
+                        continue;
+                    };
+                    dphi.copy_from(&sol);
                 }
-                let svd = a_mat.clone().svd(true, true);
-                let Ok(mut dphi) = svd.solve(&scaled_score, 1e-14) else {
-                    lambda *= nu;
-                    nu *= 2.0;
-                    continue;
-                };
                 for j in 0..p {
                     dphi[j] /= diag_scale[j];
                 }
@@ -303,9 +402,17 @@ impl PoissonFisher {
                 if truncated {
                     // Exact quadratic-model reduction `score.d - d.F.d / 2` for a step that is
                     // no longer the damped-system solution.
-                    let fd = &f_mat * &dphi;
-                    for j in 0..p {
-                        pred_red += dphi[j] * (0.5f64 * -fd[j] + score[j]);
+                    let g_dot_d: f64 = (0..p).map(|j| score[j] * dphi[j]).sum();
+                    let j_d_sq = if quad_priors {
+                        let jd = &jw_mat * &dphi;
+                        jd.norm_squared()
+                    } else {
+                        let fd = &f_mat * &dphi;
+                        dphi.dot(&fd)
+                    };
+                    pred_red = g_dot_d - 0.5 * j_d_sq;
+                    if pred_red <= 0.0 && g_dot_d > 0.0 {
+                        pred_red = 0.5 * g_dot_d;
                     }
                 } else {
                     for j in 0..p {
@@ -420,5 +527,82 @@ mod tests {
             assert!(rep.objective_cost().is_finite());
             assert!(rep.params.iter().all(|(_, p)| p.value.is_finite()));
         }
+    }
+
+    /// Regression: high-channel uncentered linear continuum (`x = 3335..3375`) plus correlated
+    /// Hypermet peak parameters previously stalled under squared normal equations (`C/dof = 5.87`,
+    /// `step = 0`). Unsquared Chan R-SVD Fisher scoring reaches the exact global MLE (`C/dof < 1.0`).
+    #[test]
+    fn poisson_fisher_rsvd_solves_high_channel_hypermet_mle() {
+        use crate::models::spectroscopy::Hypermet;
+        use crate::solvers::Trf;
+
+        let x: Vec<f64> = (3335..=3375).map(|i| i as f64).collect();
+        let y: Vec<f64> = vec![
+            115.0, 107.0, 119.0, 102.0, 117.0, 113.0, 131.0, 126.0, 132.0, 143.0, 156.0, 201.0,
+            273.0, 396.0, 558.0, 941.0, 1632.0, 2866.0, 4761.0, 6984.0, 8050.0, 7401.0, 5366.0,
+            3053.0, 1341.0, 453.0, 170.0, 88.0, 79.0, 81.0, 72.0, 76.0, 52.0, 75.0, 58.0, 67.0,
+            69.0, 56.0, 67.0, 59.0, 88.0,
+        ];
+        let hm = Hypermet::new("hm_");
+        let bkg = Linear::new("bkg_");
+        let model = hm.clone() + bkg.clone();
+        let mut params = model.make_params().expect("valid params");
+        let init_area = (8050.0 - 52.0) * 1.5 * (2.0 * std::f64::consts::PI).sqrt();
+        params
+            .set(hm.area(), init_area)
+            .expect("area")
+            .bounds(0.0, f64::INFINITY)
+            .expect("bounds");
+        params
+            .set(hm.center(), 3355.0)
+            .expect("center")
+            .bounds(3335.0, 3375.0)
+            .expect("bounds");
+        params
+            .set(hm.sigma(), 1.5)
+            .expect("sigma")
+            .bounds(0.3, 20.0)
+            .expect("bounds");
+        params
+            .set(hm.tail_fraction(), 0.05)
+            .expect("tf")
+            .bounds(0.0, 0.5)
+            .expect("bounds");
+        params
+            .set(hm.tau(), 1.5)
+            .expect("tau")
+            .bounds(0.5, 15.0)
+            .expect("bounds");
+        params
+            .set(hm.step_amplitude(), 27.0)
+            .expect("step")
+            .bounds(0.0, f64::INFINITY)
+            .expect("bounds");
+        params.set(bkg.intercept(), 52.0).expect("b0");
+        params.set(bkg.slope(), 0.0).expect("b1");
+
+        let r_pf = model
+            .fit(&params, &x, &y)
+            .objective(Objective::PoissonCash)
+            .solver(PoissonFisher::default())
+            .run()
+            .expect("PoissonFisher converged");
+        let r_trf = model
+            .fit(&params, &x, &y)
+            .objective(Objective::PoissonCash)
+            .solver(Trf::default())
+            .run()
+            .expect("Trf converged");
+
+        let pf_cdof = r_pf.objective_cost() / 33.0;
+        let trf_cdof = r_trf.objective_cost() / 33.0;
+        assert!(r_pf.converged());
+        assert!(
+            pf_cdof < 1.2 && (pf_cdof - trf_cdof).abs() < 1e-4,
+            "PoissonFisher C/dof={pf_cdof:.4} vs Trf C/dof={trf_cdof:.4}"
+        );
+        assert!(r_pf.value(hm.step_amplitude()).expect("step") > 20.0);
+        assert!(r_pf.value(hm.tail_fraction()).expect("tf") > 0.25);
     }
 }

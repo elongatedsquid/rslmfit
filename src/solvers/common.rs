@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 
-use nalgebra::{DMatrix, DVector};
+use nalgebra::{DMatrix, DVector, Dyn, QR};
 
 use crate::error::{FitError, Result};
 use crate::objective::{Loss, Objective};
@@ -60,18 +60,33 @@ pub struct MoreSorensenStep {
     pub pred_red: f64,
 }
 
+/// Compact left singular basis stored by [`MoreSorensenFactor::from_svd`].
+///
+/// For tall matrices ($m > 2 p$), Chan's R-SVD factors $J_s = Q R$ followed by a tiny
+/// $p \times p$ SVD of $R = U_R \Sigma V^T$, avoiding $O(m p^2)$ Householder $U$-accumulation
+/// while preserving exact unsquared conditioning and $O(m p)$ `U^T r` evaluation.
+#[derive(Debug, Clone)]
+enum LeftBasis {
+    Direct(DMatrix<f64>),
+    QrThenU {
+        qr: QR<f64, Dyn, Dyn>,
+        u_r: DMatrix<f64>,
+        nrows: usize,
+    },
+}
+
 /// Reusable spectral factorization for exact Moré–Sorensen trust-region subproblems.
 ///
-/// Built once per outer iteration from either the thin SVD of the scaled Jacobian
-/// ($J_s = U \Sigma V^T$) or the symmetric eigendecomposition of the scaled Hessian
-/// ($H_s = Q \Lambda Q^T$). Inner trust-region radius reductions only re-run the
-/// $O(p)$ scalar secular equation with zero matrix refactorizations.
+/// Built once per outer iteration from either the thin SVD (or Chan R-SVD for tall
+/// Jacobians) of the scaled Jacobian ($J_s = U \Sigma V^T$) or the symmetric
+/// eigendecomposition of the scaled Hessian ($H_s = Q \Lambda Q^T$). Inner trust-region
+/// radius or $\lambda$ trials only re-run $O(p)$ spectral solves with zero refactorizations.
 #[derive(Debug, Clone)]
 pub struct MoreSorensenFactor {
     /// Orthonormal columns $V \in \mathbb{R}^{p \times k}$ (right singular vectors or eigenvectors).
     basis: DMatrix<f64>,
-    /// Left singular vectors $U \in \mathbb{R}^{m \times k}$ when factored via [`from_svd`](Self::from_svd).
-    u_basis: Option<DMatrix<f64>>,
+    /// Left singular basis representation when factored via [`from_svd`](Self::from_svd).
+    u_basis: Option<LeftBasis>,
     /// Normalized singular values $\tilde{\sigma}_i = \sigma_i / s_{\max} \in [0, 1]$ for SVD factors.
     sigmas_norm: Vec<f64>,
     /// Maximum singular value $s_{\max} > 0$ for SVD factors (`0.0` otherwise).
@@ -135,10 +150,50 @@ impl MoreSorensenFactor {
         } else {
             jw_scaled / j_scale
         };
-        let svd = jw_work.svd(true, true);
-        let u = svd.u?;
-        let vt = svd.v_t?;
-        let s = &svd.singular_values;
+        let r_max = rw.iter().copied().map(f64::abs).fold(0.0_f64, f64::max);
+        let r_scale = if r_max > 0.0 && !(1e-100..=1e100).contains(&r_max) {
+            r_max
+        } else {
+            1.0
+        };
+
+        let nrows = jw_scaled.nrows();
+        let (left_basis, vt, s, uf) = if nrows > 2 * p {
+            // Chan's R-SVD: thin QR on tall (m x p) J_s, then tiny (p x p) SVD on R.
+            let qr = jw_work.qr();
+            let r_tri = qr.r();
+            let r_top = r_tri.rows(0, p).into_owned();
+            if !r_top.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let svd = r_top.svd(true, true);
+            let u_r = svd.u?;
+            let vt = svd.v_t?;
+            let mut qtr = if r_scale == 1.0 {
+                rw.clone()
+            } else {
+                rw / r_scale
+            };
+            qr.q_tr_mul(&mut qtr);
+            let uf = u_r.transpose() * qtr.rows(0, p);
+            (
+                LeftBasis::QrThenU { qr, u_r, nrows },
+                vt,
+                svd.singular_values,
+                uf,
+            )
+        } else {
+            let svd = jw_work.svd(true, true);
+            let u = svd.u?;
+            let vt = svd.v_t?;
+            let uf = if r_scale == 1.0 {
+                u.transpose() * rw
+            } else {
+                u.transpose() * (rw / r_scale)
+            };
+            (LeftBasis::Direct(u), vt, svd.singular_values, uf)
+        };
+
         let k = s.len();
         let s_max_work = s.iter().copied().fold(0.0_f64, f64::max);
         if !s_max_work.is_finite() {
@@ -157,17 +212,6 @@ impl MoreSorensenFactor {
                 p,
             });
         }
-        let r_max = rw.iter().copied().map(f64::abs).fold(0.0_f64, f64::max);
-        let r_scale = if r_max > 0.0 && !(1e-100..=1e100).contains(&r_max) {
-            r_max
-        } else {
-            1.0
-        };
-        let uf = if r_scale == 1.0 {
-            u.transpose() * rw
-        } else {
-            u.transpose() * (rw / r_scale)
-        };
         if !uf.iter().all(|v| v.is_finite()) {
             return None;
         }
@@ -198,7 +242,7 @@ impl MoreSorensenFactor {
         let scale_max = if s_max < 1e150 { s_max * s_max } else { f64::MAX };
         Some(Self {
             basis: vt.transpose(),
-            u_basis: Some(u),
+            u_basis: Some(left_basis),
             sigmas_norm,
             s_max,
             eigvals_norm,
@@ -560,6 +604,32 @@ impl MoreSorensenFactor {
         }
     }
 
+    /// Solve the Levenberg–Marquardt damped system $(H_s + \lambda I) p = g_s$ for an explicit
+    /// damping parameter `lambda >= 0` in $O(p)$ time, reusing the existing equilibrated SVD
+    /// or symmetric eigendecomposition without squaring the condition number.
+    pub fn solve_lambda(&self, lambda: f64) -> Option<DVector<f64>> {
+        let k = self.eigvals_norm.len();
+        if k == 0 || !lambda.is_finite() || lambda < 0.0 || self.scale_max <= 0.0 {
+            return Some(DVector::zeros(self.p));
+        }
+        let lam_norm = lambda / self.scale_max;
+        if !lam_norm.is_finite() {
+            return None;
+        }
+        let mut p_spec = DVector::<f64>::zeros(k);
+        for i in 0..k {
+            if self.eigvals_norm[i] <= self.eig_tol {
+                continue;
+            }
+            let denom = self.eigvals_norm[i] + lam_norm;
+            if denom > 0.0 {
+                p_spec[i] = self.rhs_norm[i] / denom;
+            }
+        }
+        let sol = &self.basis * &p_spec;
+        sol.iter().all(|v| v.is_finite()).then_some(sol)
+    }
+
     /// Solve the damped least-squares problem $\min_a \|J_s a - r_a\|_2^2 + \alpha \|a\|_2^2$
     /// reusing the existing SVD factorization without squaring the condition number.
     ///
@@ -570,13 +640,17 @@ impl MoreSorensenFactor {
         alpha_norm: f64,
         rw_rhs: &DVector<f64>,
     ) -> Option<DVector<f64>> {
-        let u = self.u_basis.as_ref()?;
+        let left = self.u_basis.as_ref()?;
+        let expected_nrows = match left {
+            LeftBasis::Direct(u) => u.nrows(),
+            LeftBasis::QrThenU { nrows, .. } => *nrows,
+        };
         let k = self.sigmas_norm.len();
         if k == 0
             || self.s_max <= 1e-300
             || !alpha_norm.is_finite()
             || alpha_norm < 0.0
-            || rw_rhs.len() != u.nrows()
+            || rw_rhs.len() != expected_nrows
             || !rw_rhs.iter().all(|v| v.is_finite())
         {
             return None;
@@ -594,10 +668,23 @@ impl MoreSorensenFactor {
         } else {
             1.0
         };
-        let uf = if r_scale == 1.0 {
-            u.transpose() * rw_rhs
-        } else {
-            u.transpose() * (rw_rhs / r_scale)
+        let uf = match left {
+            LeftBasis::Direct(u) => {
+                if r_scale == 1.0 {
+                    u.transpose() * rw_rhs
+                } else {
+                    u.transpose() * (rw_rhs / r_scale)
+                }
+            }
+            LeftBasis::QrThenU { qr, u_r, .. } => {
+                let mut qtr = if r_scale == 1.0 {
+                    rw_rhs.clone()
+                } else {
+                    rw_rhs / r_scale
+                };
+                qr.q_tr_mul(&mut qtr);
+                u_r.transpose() * qtr.rows(0, self.p)
+            }
         };
         if !uf.iter().all(|v| v.is_finite()) {
             return None;
