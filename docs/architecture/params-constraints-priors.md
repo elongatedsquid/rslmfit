@@ -7,9 +7,9 @@ flowchart TD
     subgraph PARAMS["Parameterization & Ties (params.rs)"]
         PID["ParamKey · ParamId · DerivedId"]
         PARAM["Parameter (initial value · bounds · vary · role)"]
-        TIE["Tie (alias · linear · NonlinearTie via ScalarTieKernel · named & slice tie_expr!)"]
+        TIE["Tie (alias · linear · NonlinearTie via ScalarTieKernel · named, slice & runtime-capture tie_expr!)"]
         PSET["Parameters (registry of free · fixed · tied params)"]
-        MAP["ParamMapping (topological CompiledTie order · BoundTransform · latent phi ↔ physical theta · Jacobian M · log_jacobian_det_and_grad · latent_jacobian_diag · clip_step_to_boundary)"]
+        MAP["ParamMapping (topological CompiledTie order · BoundTransform · latent phi ↔ physical theta · Jacobian M · log_jacobian_det_and_grad · is_free_active_bound_kkt · free_bound_curvature_ratio · clip_step_to_boundary)"]
     end
 
     subgraph PRIORS["Priors & Regularization (prior.rs)"]
@@ -18,7 +18,7 @@ flowchart TD
     end
 
     subgraph CONST["Constrained Optimization (constraints.rs)"]
-        CENUM["Constraint (Leq / Eq NonlinearTie · named & slice constraint_expr!)"]
+        CENUM["Constraint (Leq / Eq NonlinearTie · named, slice & runtime-capture constraint_expr!)"]
         KERN["LinearConstraintKernel · non-negative AlPenaltyKernel (implement ScalarTieKernel)"]
         AL["AugmentedLagrangian (add_constraint · outer multiplier/penalty updates · active q_rank DOF & constrained covariance)"]
     end

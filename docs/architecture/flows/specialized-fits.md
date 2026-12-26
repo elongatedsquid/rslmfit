@@ -51,7 +51,7 @@ flowchart TD
 
     subgraph GPKRIG["6. Gaussian Processes, Universal Kriging & Semiparametric GLS (gp.rs)"]
         GP_IN["GaussianProcess (GpKernel algebra · GpMean Zero/Constant/LinearTrend · Exact or FITC sparse inducing)"]
-        GP_OPT["Empirical-Bayes L-BFGS marginal log-likelihood / REML optimization (+ multi-start restarts)"]
+        GP_OPT["Empirical-Bayes L-BFGS marginal log-likelihood / REML optimization (exact O(N M^2) FITC grads + rayon multi-start restarts)"]
         GP_POST["FittedGp (predict · predict_covariance · predict_gradient · sample_posterior · O(N^2) analytic_loo_cv · FixedGpComponent)"]
         GP_SEMI["Kennedy-O'Hagan fit_semiparametric: alternate GP discrepancy fit + physical Model fit under Weights::Covariance(K_y) -> SemiparametricGpReport"]
         GP_IN --> GP_OPT --> GP_POST

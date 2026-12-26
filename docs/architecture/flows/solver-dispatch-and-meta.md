@@ -6,7 +6,7 @@ Shows how `FitBuilder` selects default backends, how `FitBuilder::fit_auto_smoot
 flowchart TD
     START["FitBuilder::run() or fit_auto_smooth(AutoSmoothConfig)"]
     SMOOTH{"fit_auto_smooth?"}
-    SM_LOOP["Outer Fellner-Schall REML / Nelder-Mead GCV or AICc loop updating Prior::SmoothnessL2 / SmoothnessGrid2D / Gaussian scales"]
+    SM_LOOP["Outer Fellner-Schall REML / Nelder-Mead GCV or AICc loop (reusing CompiledModel/EvalScratch + Cholesky log-det)"]
     EXP{"Explicit solver set?"}
     OBJ_CHK{"Objective == PoissonCash or PoissonWStat?"}
 
@@ -28,7 +28,7 @@ flowchart TD
         TRF["Trf (Coleman-Li physical theta bounds + all MAP priors)"]
         LBFGS["Lbfgs (phi) / LbfgsB (projected active-set theta)"]
         NM["NelderMead (derivative-free simplex in phi)"]
-        SP["SparseLm (zero-dense-alloc CSR SparseJacobian + colored FD + Jacobi-PCG)"]
+        SP["SparseLm (CSR SparseJacobian · banded Cholesky · CSR Gram Cholesky p <= 192 · adaptive Jacobi-PCG · colored FD)"]
     end
 
     REP["solvers/common::build_report / build_report_with_gram -> FitReport / AutoSmoothReport"]

@@ -11,7 +11,7 @@ flowchart TD
     end
 
     subgraph CONF["Profile Likelihood & Contours (confidence.rs)"]
-        PI["profile_confidence_interval (Venzon-Moolgavkar tangent predictor + sqrt-dS secant -> ProfileInterval)"]
+        PI["profile_confidence_interval (ProfileOptions::confidence · Venzon-Moolgavkar tangent predictor + sqrt-dS secant -> ProfileInterval)"]
         PDI["profile_derived_interval & profile_derived_spec_interval (Chen-Jennrich AL equality profiling over Tie & DerivedId)"]
         C2D["covariance_contour (ConfidenceContour2D ellipse) · profile_contour_grid (ProfileContourGrid2D · rayon)"]
     end

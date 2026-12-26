@@ -11,7 +11,7 @@ Every module, compiler layer, solver backend, statistical inference engine, and 
 | Models, Baselines, 2D Deconv, GPs, Global & ODR | [models-multioutput-global.md](architecture/models-multioutput-global.md) — 11 `models/*`, `baseline`, `ode`, `pde`, `deconv2d`, `gp`, `multi_output`, `global`, `odr` |
 | Objectives, Auto-Smoothing & 12 Solver Backends | [objectives-and-solvers.md](architecture/objectives-and-solvers.md) — `objective`, `smoothing`, `solver`, `solvers/common`, 12 solvers |
 | Inference, Profile Likelihood, MCMC/NUTS & Selection | [inference-sampling-selection.md](architecture/inference-sampling-selection.md) — `report`, `confidence`, `bootstrap`, `mcmc`, `nuts`, `model_selection` |
-| Batch Execution, Tests, Fuzzing & Profiling | [batch-and-tests.md](architecture/batch-and-tests.md) — `batch` (`rayon` thread-local `EvalScratch`), 33 integration suites, dual-runner fuzzing (`crates/rslmfit-fuzz-harnesses` + `fuzz/`), & 6-target `perf`/`heaptrack` stress benchmarks (`benches/` + `scripts/profile.sh`) |
+| Batch Execution, Tests, Fuzzing & Profiling | [batch-and-tests.md](architecture/batch-and-tests.md) — `batch` (`rayon` thread-local `EvalScratch`), 35 integration suites, dual-runner fuzzing (`crates/rslmfit-fuzz-harnesses` + `fuzz/`), & 6-target `perf`/`heaptrack` stress benchmarks (`benches/` + `scripts/profile.sh`) |
 
 ## End-to-End Runtime Execution Flows
 
@@ -44,8 +44,8 @@ flowchart TD
     subgraph SOLVE["3. Objectives, Auto-Smoothing & Optimization Engine"]
         OBJ["objective.rs (8 Objective variants incl. PoissonCash & PoissonWStat · Weights / GLS · Loss)"]
         FBLD["solver.rs (FitBuilder · FitProblem · Solver trait · IterationCallback) + smoothing.rs (fit_auto_smooth REML / GCV / AICc)"]
-        COM["solvers/common.rs (cost/grad · normal eqs · Poisson/W-stat Fisher · penalized EDF · SVD/Gram build_report)"]
-        SLVS["solvers/* (TrustRegionLm · Trf · PoissonFisher · SparseLm · NnlsLasso · VarPro · Lbfgs · LbfgsB · NelderMead · DiffEvol · MultiStart · BasinHopping)"]
+        COM["solvers/common.rs (cost/grad · normal eqs · Poisson/W-stat Fisher · penalized EDF · Cholesky/SVD build_report)"]
+        SLVS["solvers/* (TrustRegionLm · Trf · PoissonFisher · SparseLm banded/CSR-Gram/PCG · NnlsLasso · VarPro · Lbfgs · LbfgsB · NelderMead · DiffEvol · MultiStart · BasinHopping)"]
     end
 
     subgraph SPECIAL["4. Multi-Dataset, Multi-Output, ODR, 2D Deconv, GPs & Batch"]
@@ -54,7 +54,7 @@ flowchart TD
         ODR["odr.rs (OdrBuilder · ExactOdr 2x2 cov_xy · EffectiveVariance)"]
         BAT["batch.rs (fit_batch · fit_batch_heterogeneous · rayon thread-local EvalScratch)"]
         DECONV["deconv2d.rs (richardson_lucy_2d RL/RL-TV · fista_deconv_2d L1/TV · wiener_deconv_2d · radix2_fft_2d)"]
-        GPMOD["gp.rs (GaussianProcess · GpKernel algebra · Universal Kriging · FITC sparse GP · analytic_loo_cv · fit_semiparametric GLS)"]
+        GPMOD["gp.rs (GaussianProcess · GpKernel algebra · Universal Kriging · FITC exact O(N M^2) grads + rayon restarts · analytic_loo_cv · fit_semiparametric GLS)"]
     end
 
     subgraph INFER["5. Reports, Uncertainty, Sampling & Model Selection"]

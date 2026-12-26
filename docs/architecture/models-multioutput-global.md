@@ -22,7 +22,7 @@ flowchart TD
         GL["global.rs: GlobalFit · GlobalDataset (shared + local params · local_priors · Schur complement · penalized effective_dof · callbacks/history) -> GlobalFitReport"]
         ODR["odr.rs: OdrBuilder · OdrMethod (ExactOdr 2x2 cov_xy + exact eval_x_deriv + 2D Mahalanobis robust cov + Priors · EffectiveVariance) -> OdrReport"]
         DEC["deconv2d.rs: richardson_lucy_2d (RL / Dey RL-TV + Biggs-Andrews accel) · fista_deconv_2d (L1 + Huber-TV + restart) · wiener_deconv_2d"]
-        GPK["gp.rs: GaussianProcess (GpKernel algebra · Simple/Ordinary/Universal Kriging · Exact & FITC sparse GP · analytic_loo_cv · fit_semiparametric GLS)"]
+        GPK["gp.rs: GaussianProcess (GpKernel algebra · Simple/Ordinary/Universal Kriging · Exact & FITC exact O(N M^2) grads + rayon restarts · analytic_loo_cv · fit_semiparametric GLS)"]
     end
 
     subgraph SOLVE["Solver Infrastructure"]

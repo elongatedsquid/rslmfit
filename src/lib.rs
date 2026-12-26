@@ -40,8 +40,9 @@
 //!    geodesic acceleration, Transtrum–Sethna Broyden updates, optional `NL2SOL`
 //!    curvature, callbacks, and cost history), [`Trf`], [`VarPro`] (with GLS,
 //!    quadratic priors, and O'Leary–Rust bounded covariance projection),
-//!    [`PoissonFisher`] (`PoissonCash` & `PoissonWStat`), [`SparseLm`] (zero
-//!    dense allocation CSR + colored FD), [`NnlsLasso`] (FISTA + active-set
+//!    [`PoissonFisher`] (`PoissonCash` & `PoissonWStat`), [`SparseLm`] (exact
+//!    banded Cholesky, CSR Gram Cholesky fast path, CSR Jacobi-PCG & colored
+//!    FD), [`NnlsLasso`] (FISTA + active-set
 //!    Gauss–Newton sparse unmixing), [`Lbfgs`], [`LbfgsB`], [`NelderMead`],
 //!    [`DifferentialEvolution`], [`MultiStart`], [`BasinHopping`], or
 //!    [`AugmentedLagrangian`] — or automatically select P-spline/GAM smoothing
@@ -60,7 +61,7 @@
 //!
 //! | Feature | Default | Description |
 //! |---|---|---|
-//! | `parallel` | Yes | Parallelizes batch fitting, [`DifferentialEvolution`], [`MultiStart`], [`cross_validate`], [`FitReport::bootstrap`], [`EnsembleSampler`], [`NutsSampler`], and [`FitReport::profile_contour_grid`] via `rayon` |
+//! | `parallel` | Yes | Parallelizes batch fitting, [`GaussianProcess`] multi-start hyperparameter restarts, [`DifferentialEvolution`], [`MultiStart`], [`cross_validate`], [`FitReport::bootstrap`], [`EnsembleSampler`], [`NutsSampler`], and [`FitReport::profile_contour_grid`] via `rayon` |
 //! | `serde` | Yes | Enables `serde::Serialize` / `serde::Deserialize` on parameters, ties, priors, objectives, smoothing/sampler configs, and report/confidence structs |
 //!
 //! ## Example
