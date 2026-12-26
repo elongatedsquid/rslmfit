@@ -1031,12 +1031,17 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
             let mut max_cos = 0.0_f64;
             for j in 0..p {
                 let cn = col_norms[j];
-                diag_scale[j] = if iter == 0 {
-                    if cn > 1e-30 { cn } else { 1.0 }
-                } else {
-                    diag_scale[j].max(cn)
-                };
-                if cost > 1e-300 && cn > 1e-300 {
+                if iter == 0 {
+                    diag_scale[j] = if cn > 1e-30 { cn } else { 1.0 };
+                } else if cn > 1e-30 {
+                    diag_scale[j] = diag_scale[j].max(cn).min(cn * 1e6);
+                }
+                if cost > 1e-300
+                    && cn > 1e-300
+                    && !compiled
+                        .mapping()
+                        .is_free_active_bound_kkt(j, phi[j], grad[j])
+                {
                     max_cos = max_cos.max(grad[j].abs() / (cn * r_norm));
                 }
             }
@@ -1062,6 +1067,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
                 break;
             }
 
+            let eff_cg_tol = self.cg_tol.min(max_cos.sqrt().clamp(1e-8, 1e-4));
+            let eff_max_cg = self.max_cg_iter.max(4 * p);
             let mut accepted = false;
             for _inner in 0..48 {
                 if lambda > self.max_lambda {
@@ -1073,8 +1080,8 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
                     &col_norms,
                     lambda,
                     &grad,
-                    self.cg_tol,
-                    self.max_cg_iter,
+                    eff_cg_tol,
+                    eff_max_cg,
                     &mut pcg_ws,
                     &mut dphi,
                 );
@@ -1114,7 +1121,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for SparseLm {
                     let rho = actual_red / pred_red;
                     phi.copy_from_slice(&phi_try);
                     let factor = (1.0 - (2.0f64 * rho + -1.0).powi(3)).max(1.0 / 3.0);
-                    lambda = (lambda * factor).max(1e-15);
+                    lambda = (lambda * factor).max(1e-30);
                     nu = 2.0;
                     accepted = true;
 
