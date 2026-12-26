@@ -356,7 +356,8 @@ fn verify_component_smooth<X: Copy + Send + Sync + 'static>(
                     && matches!(bspec.spec.name, "mode" | "height" | "fwhm"))
                     || (label == "SkewedGaussian"
                         && matches!(bspec.spec.name, "mode" | "height" | "fwhm"))
-                    || (label == "Hypermet" && bspec.spec.name == "fwhm");
+                    || (matches!(label, "Hypermet" | "BilateralHypermet")
+                        && bspec.spec.name == "fwhm");
                 let (abs_t, rel_t) = if is_internal_fd {
                     (1e-4, 1e-4)
                 } else {

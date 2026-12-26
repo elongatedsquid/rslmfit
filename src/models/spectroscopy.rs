@@ -6,6 +6,7 @@
 //! - [`Moffat`] (astronomical PSF / spectroscopy peak)
 //! - [`CrystalBall`] (Gaussian core with smooth $C^1$ power-law left tail)
 //! - [`Hypermet`] (Phillips & Marlow 1976 semiconductor gamma/X-ray photopeak + incomplete-charge tail + Compton step)
+//! - [`BilateralHypermet`] (Two-sided Phillips & Marlow photopeak with both low-energy incomplete-charge and high-energy pulse pile-up exponential tails)
 
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI, FRAC_PI_2, SQRT_2};
 
@@ -1590,3 +1591,738 @@ impl Component<f64> for Hypermet {
 }
 
 impl_model_ops!(Hypermet);
+
+// ---------------------------------------------------------------------------
+// 8. BilateralHypermet (Phillips & Marlow 1976 + High-Energy Pile-Up Tail)
+// ---------------------------------------------------------------------------
+
+const BILATERAL_HYPERMET_SPECS: [ParamSpec; 8] = [
+    ParamSpec::new("area", 1.0, ParamLinearity::Linear).with_min(0.0),
+    ParamSpec::new("center", 0.0, ParamLinearity::Nonlinear),
+    ParamSpec::new("sigma", 1.0, ParamLinearity::Nonlinear).with_min(1e-9),
+    ParamSpec::new("tail_fraction", 0.1, ParamLinearity::Nonlinear)
+        .with_min(0.0)
+        .with_max(1.0),
+    ParamSpec::new("tau", 1.0, ParamLinearity::Nonlinear).with_min(1e-9),
+    ParamSpec::new("high_tail_fraction", 0.05, ParamLinearity::Nonlinear)
+        .with_min(0.0)
+        .with_max(1.0),
+    ParamSpec::new("high_tau", 1.0, ParamLinearity::Nonlinear).with_min(1e-9),
+    ParamSpec::new("step_amplitude", 0.0, ParamLinearity::Linear).with_min(0.0),
+];
+
+/// Evaluate one-sided unit-area EMG tail $T_-(d; \sigma, \tau)$ and its exact partial
+/// derivatives `(tail, d_tail/d_mu, d_tail/d_sigma, d_tail/d_tau)` for $d = x - \mu$.
+///
+/// For the mirror high-energy pile-up tail $T_+(d; \sigma, \tau_+) = T_-(-d; \sigma, \tau_+)$,
+/// call with `-d` and negate `d_tail/d_mu`.
+#[inline]
+fn emg_tail_and_derivs(
+    d: f64,
+    sigma: f64,
+    inv_sig: f64,
+    inv_s2_sig: f64,
+    tau: f64,
+    g_exp: f64,
+    gauss: f64,
+) -> (f64, f64, f64, f64) {
+    let inv_tau = 1.0 / tau;
+    let d_over_sig = d * inv_sig;
+    let d2_sig2 = d_over_sig * d_over_sig;
+    let z_step = d * inv_s2_sig;
+    let sig_over_tau = sigma * inv_tau;
+    let sig_over_s2_tau = sig_over_tau * FRAC_1_SQRT_2;
+    let sig2_over_tau2 = sig_over_tau * sig_over_tau;
+    let sig2_over_2tau2 = 0.5 * sig2_over_tau2;
+    let tail_pre = 0.5 * inv_tau;
+
+    let z_tail = z_step + sig_over_s2_tau;
+    if z_tail >= 0.0 {
+        let e_x = crate::special::erfcx(z_tail);
+        let de_x = if z_tail > 20.0 {
+            crate::special::erfcx_deriv(z_tail)
+        } else {
+            (2.0 * z_tail).mul_add(e_x, -FRAC_2_SQRT_PI)
+        };
+        let t_base = tail_pre * g_exp;
+        let tail = t_base * e_x;
+        let t_de = t_base * de_x;
+        let d_mu = tail * (d_over_sig * inv_sig) - t_de * inv_s2_sig;
+        let d_sig = tail * (d2_sig2 * inv_sig)
+            + t_de * (FRAC_1_SQRT_2 * inv_tau - z_step * inv_sig);
+        let d_tau = -tail * inv_tau - t_de * (sig_over_s2_tau * inv_tau);
+        (tail, d_mu, d_sig, d_tau)
+    } else {
+        let u = d * inv_tau + sig2_over_2tau2;
+        let tail = tail_pre * u.exp() * crate::special::erfc(z_tail);
+        let d_mu = (gauss - tail) * inv_tau;
+        let d_sig =
+            tail * (sig_over_tau * inv_tau) + gauss * inv_tau * (d_over_sig - sig_over_tau);
+        let d_tau = -tail * inv_tau * (1.0 + d * inv_tau + sig2_over_tau2)
+            + gauss * (sig2_over_tau2 * inv_tau);
+        (tail, d_mu, d_sig, d_tau)
+    }
+}
+
+#[inline]
+fn bilateral_hypermet_peak_unit_f64(
+    u: f64,
+    sigma: f64,
+    fl: f64,
+    tl: f64,
+    fh: f64,
+    th: f64,
+) -> f64 {
+    let inv_sig = 1.0 / sigma;
+    let inv_s2_sig = FRAC_1_SQRT_2 * inv_sig;
+    let inv_sqrt_2pi_sig = (0.5 * FRAC_2_SQRT_PI * FRAC_1_SQRT_2) * inv_sig;
+    let d_over_sig = u * inv_sig;
+    let g_exp = (-0.5 * d_over_sig * d_over_sig).exp();
+    let gauss = inv_sqrt_2pi_sig * g_exp;
+
+    let eval_one_tail = |d: f64, tau: f64| -> f64 {
+        let inv_tau = 1.0 / tau;
+        let z_tail = d * inv_s2_sig + sigma * FRAC_1_SQRT_2 * inv_tau;
+        if z_tail >= 0.0 {
+            (0.5 * inv_tau) * g_exp * crate::special::erfcx(z_tail)
+        } else {
+            let arg = d * inv_tau + 0.5 * sigma * sigma * inv_tau * inv_tau;
+            (0.5 * inv_tau) * arg.exp() * crate::special::erfc(z_tail)
+        }
+    };
+    let tail_l = if fl > 0.0 { eval_one_tail(u, tl) } else { 0.0 };
+    let tail_h = if fh > 0.0 { eval_one_tail(-u, th) } else { 0.0 };
+    (1.0 - fl - fh) * gauss + fl * tail_l + fh * tail_h
+}
+
+fn bilateral_hypermet_fwhm_f64(
+    sigma: f64,
+    tail_frac: f64,
+    tau: f64,
+    high_tail_frac: f64,
+    high_tau: f64,
+) -> f64 {
+    let sig = sigma.max(1e-12);
+    let fl = tail_frac.clamp(0.0, 1.0);
+    let fh = high_tail_frac.clamp(0.0, (1.0 - fl).max(0.0));
+    let tl = tau.max(1e-12);
+    let th = high_tau.max(1e-12);
+    let gauss_fwhm = 2.0 * (2.0 * std::f64::consts::LN_2).sqrt() * sig;
+    if fl <= 1e-12 && fh <= 1e-12 {
+        return gauss_fwhm;
+    }
+
+    // Locate the composite mode in [-(sig + 2*tl), +(sig + 2*th)] via golden-section search.
+    let mut a = -(sig + 2.0 * tl).min(20.0 * sig);
+    let mut b = (sig + 2.0 * th).min(20.0 * sig);
+    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut c = b - phi * (b - a);
+    let mut d = a + phi * (b - a);
+    let mut fc = bilateral_hypermet_peak_unit_f64(c, sig, fl, tl, fh, th);
+    let mut fd = bilateral_hypermet_peak_unit_f64(d, sig, fl, tl, fh, th);
+    for _ in 0..64 {
+        if fc < fd {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + phi * (b - a);
+            fd = bilateral_hypermet_peak_unit_f64(d, sig, fl, tl, fh, th);
+        } else {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - phi * (b - a);
+            fc = bilateral_hypermet_peak_unit_f64(c, sig, fl, tl, fh, th);
+        }
+    }
+    let u_max = 0.5 * (a + b);
+    let h_max = bilateral_hypermet_peak_unit_f64(u_max, sig, fl, tl, fh, th);
+    if !h_max.is_finite() || h_max <= 0.0 {
+        return gauss_fwhm;
+    }
+    let half = 0.5 * h_max;
+
+    let mut step_l = 2.0 * sig + 2.0 * tl;
+    let mut lo_l = u_max - step_l;
+    for _ in 0..40 {
+        if bilateral_hypermet_peak_unit_f64(lo_l, sig, fl, tl, fh, th) <= half {
+            break;
+        }
+        step_l *= 2.0;
+        lo_l = u_max - step_l;
+    }
+    let mut hi_l = u_max;
+    for _ in 0..64 {
+        let mid = 0.5 * (lo_l + hi_l);
+        if bilateral_hypermet_peak_unit_f64(mid, sig, fl, tl, fh, th) <= half {
+            lo_l = mid;
+        } else {
+            hi_l = mid;
+        }
+    }
+    let u_left = 0.5 * (lo_l + hi_l);
+
+    let mut step_r = 2.0 * sig + 2.0 * th;
+    let mut hi_r = u_max + step_r;
+    for _ in 0..40 {
+        if bilateral_hypermet_peak_unit_f64(hi_r, sig, fl, tl, fh, th) <= half {
+            break;
+        }
+        step_r *= 2.0;
+        hi_r = u_max + step_r;
+    }
+    let mut lo_r = u_max;
+    for _ in 0..64 {
+        let mid = 0.5 * (lo_r + hi_r);
+        if bilateral_hypermet_peak_unit_f64(mid, sig, fl, tl, fh, th) >= half {
+            lo_r = mid;
+        } else {
+            hi_r = mid;
+        }
+    }
+    let u_right = 0.5 * (lo_r + hi_r);
+    (u_right - u_left).max(0.0)
+}
+
+fn eval_bhm_gaussian_area(p: &[f64]) -> f64 {
+    p[0] * (1.0 - p[3] - p[5])
+}
+
+fn grad_bhm_gaussian_area(p: &[f64], g: &mut [f64]) {
+    g.fill(0.0);
+    g[0] = 1.0 - p[3] - p[5];
+    g[3] = -p[0];
+    g[5] = -p[0];
+}
+
+fn eval_bhm_low_tail_area(p: &[f64]) -> f64 {
+    p[0] * p[3]
+}
+
+fn grad_bhm_low_tail_area(p: &[f64], g: &mut [f64]) {
+    g.fill(0.0);
+    g[0] = p[3];
+    g[3] = p[0];
+}
+
+fn eval_bhm_high_tail_area(p: &[f64]) -> f64 {
+    p[0] * p[5]
+}
+
+fn grad_bhm_high_tail_area(p: &[f64], g: &mut [f64]) {
+    g.fill(0.0);
+    g[0] = p[5];
+    g[5] = p[0];
+}
+
+fn eval_bhm_fwhm(p: &[f64]) -> f64 {
+    bilateral_hypermet_fwhm_f64(p[2], p[3], p[4], p[5], p[6])
+}
+
+fn grad_bhm_fwhm(p: &[f64], g: &mut [f64]) {
+    g.fill(0.0);
+    let sig = p[2].max(1e-12);
+    let fl = p[3].clamp(0.0, 1.0);
+    let tl = p[4].max(1e-12);
+    let fh = p[5].clamp(0.0, (1.0 - fl).max(0.0));
+    let th = p[6].max(1e-12);
+
+    let h_sig = (1e-5 * sig).max(1e-9);
+    let sig_lo = (sig - h_sig).max(1e-12);
+    g[2] = (bilateral_hypermet_fwhm_f64(sig + h_sig, fl, tl, fh, th)
+        - bilateral_hypermet_fwhm_f64(sig_lo, fl, tl, fh, th))
+        / (sig + h_sig - sig_lo);
+
+    let h_f = 1e-5_f64;
+    let fl_hi = (fl + h_f).min(1.0 - fh);
+    let fl_lo = (fl - h_f).max(0.0);
+    if fl_hi > fl_lo {
+        g[3] = (bilateral_hypermet_fwhm_f64(sig, fl_hi, tl, fh, th)
+            - bilateral_hypermet_fwhm_f64(sig, fl_lo, tl, fh, th))
+            / (fl_hi - fl_lo);
+    }
+
+    let h_tl = (1e-5 * tl).max(1e-9);
+    let tl_lo = (tl - h_tl).max(1e-12);
+    g[4] = (bilateral_hypermet_fwhm_f64(sig, fl, tl + h_tl, fh, th)
+        - bilateral_hypermet_fwhm_f64(sig, fl, tl_lo, fh, th))
+        / (tl + h_tl - tl_lo);
+
+    let fh_hi = (fh + h_f).min(1.0 - fl);
+    let fh_lo = (fh - h_f).max(0.0);
+    if fh_hi > fh_lo {
+        g[5] = (bilateral_hypermet_fwhm_f64(sig, fl, tl, fh_hi, th)
+            - bilateral_hypermet_fwhm_f64(sig, fl, tl, fh_lo, th))
+            / (fh_hi - fh_lo);
+    }
+
+    let h_th = (1e-5 * th).max(1e-9);
+    let th_lo = (th - h_th).max(1e-12);
+    g[6] = (bilateral_hypermet_fwhm_f64(sig, fl, tl, fh, th + h_th)
+        - bilateral_hypermet_fwhm_f64(sig, fl, tl, fh, th_lo))
+        / (th + h_th - th_lo);
+}
+
+const BILATERAL_HYPERMET_DERIVED: [DerivedSpec; 5] = [
+    DerivedSpec {
+        name: "gaussian_area",
+        eval: eval_bhm_gaussian_area,
+        grad: grad_bhm_gaussian_area,
+    },
+    DerivedSpec {
+        name: "low_tail_area",
+        eval: eval_bhm_low_tail_area,
+        grad: grad_bhm_low_tail_area,
+    },
+    DerivedSpec {
+        name: "high_tail_area",
+        eval: eval_bhm_high_tail_area,
+        grad: grad_bhm_high_tail_area,
+    },
+    DerivedSpec {
+        name: "gaussian_fwhm",
+        eval: eval_hypermet_gaussian_fwhm,
+        grad: grad_hypermet_gaussian_fwhm,
+    },
+    DerivedSpec {
+        name: "fwhm",
+        eval: eval_bhm_fwhm,
+        grad: grad_bhm_fwhm,
+    },
+];
+
+#[inline]
+fn bilateral_hypermet_kernel_generic<S: Scalar>(x: S, p: &[S; 8]) -> S {
+    let area = p[0];
+    let center = p[1];
+    let sigma = p[2];
+    let fl = p[3];
+    let tl = p[4];
+    let fh = p[5];
+    let th = p[6];
+    let step_amp = p[7];
+
+    let d = x - center;
+    let inv_sqrt_2pi = S::constant(0.5 * FRAC_2_SQRT_PI * FRAC_1_SQRT_2);
+    let inv_s2_sig = S::constant(FRAC_1_SQRT_2) / sigma;
+    let z_step = d * inv_s2_sig;
+    let d_over_sig = d / sigma;
+    let g_exp = (S::constant(-0.5) * d_over_sig * d_over_sig).exp();
+    let gauss = (inv_sqrt_2pi / sigma) * g_exp;
+
+    let z_tl = z_step + sigma / (S::constant(SQRT_2) * tl);
+    let tl_pre = S::constant(0.5) / tl;
+    let tail_l = if z_tl.value() >= 0.0 {
+        tl_pre * g_exp * z_tl.erfcx()
+    } else {
+        let u = d / tl + (sigma * sigma) / (S::constant(2.0) * tl * tl);
+        tl_pre * u.exp() * z_tl.erfc()
+    };
+
+    let neg_d = S::constant(0.0) - d;
+    let z_th = (S::constant(0.0) - z_step) + sigma / (S::constant(SQRT_2) * th);
+    let th_pre = S::constant(0.5) / th;
+    let tail_h = if z_th.value() >= 0.0 {
+        th_pre * g_exp * z_th.erfcx()
+    } else {
+        let u = neg_d / th + (sigma * sigma) / (S::constant(2.0) * th * th);
+        th_pre * u.exp() * z_th.erfc()
+    };
+
+    let peak = (S::constant(1.0) - fl - fh) * gauss + fl * tail_l + fh * tail_h;
+    let step = S::constant(0.5) * z_step.erfc();
+    area * peak + step_amp * step
+}
+
+#[inline]
+fn bilateral_hypermet_kernel<S: Scalar>(x: f64, p: &[S; 8]) -> S {
+    bilateral_hypermet_kernel_generic(S::constant(x), p)
+}
+
+/// Two-sided Phillips & Marlow (1976) `HYPERMET` photopeak profile with both a low-energy
+/// incomplete-charge-collection exponential tail and a high-energy pulse pile-up exponential tail.
+///
+/// $$f(x) = A \left[(1 - f_- - f_+)\, G(x; \mu, \sigma) + f_-\, T_-(x; \mu, \sigma, \tau_-) + f_+\, T_+(x; \mu, \sigma, \tau_+)\right] + \frac{S_{\text{step}}}{2} \operatorname{erfc}\!\left(\frac{x - \mu}{\sqrt{2}\sigma}\right),$$
+///
+/// where $T_-(x; \mu, \sigma, \tau_-)$ and $T_+(x; \mu, \sigma, \tau_+) = T_-(2\mu - x; \mu, \sigma, \tau_+)$
+/// are exact unit-area `erfcx`-stabilized exponentially modified Gaussians. `area` ($A \ge 0$) is
+/// the exact total net photopeak count area, and both `area` and `step_amplitude` are
+/// [`ParamLinearity::Linear`] for analytic [`VarPro`](crate::solvers::VarPro) projection.
+///
+/// Use [`BilateralHypermet`] instead of single-sided [`Hypermet`] on high-count-rate or
+/// close-geometry semiconductor spectra exhibiting high-energy pulse pile-up or ballistic-deficit
+/// asymmetry.
+#[derive(Debug, Clone)]
+pub struct BilateralHypermet {
+    prefix: String,
+}
+
+impl BilateralHypermet {
+    /// Create a new [`BilateralHypermet`] component with the given parameter `prefix`.
+    pub fn new(prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+        }
+    }
+
+    /// Parameter handle for total net photopeak area $A \ge 0$ (Gaussian + both tails; linear).
+    pub fn area(&self) -> ParamId {
+        self.param_id("area")
+    }
+
+    /// Parameter handle for Gaussian photopeak center $\mu$.
+    pub fn center(&self) -> ParamId {
+        self.param_id("center")
+    }
+
+    /// Parameter handle for Gaussian core resolution width $\sigma > 0$.
+    pub fn sigma(&self) -> ParamId {
+        self.param_id("sigma")
+    }
+
+    /// Parameter handle for low-energy incomplete-charge tail fraction $f_- \in [0, 1]$.
+    pub fn tail_fraction(&self) -> ParamId {
+        self.param_id("tail_fraction")
+    }
+
+    /// Parameter handle for low-energy exponential tail decay constant $\tau_- > 0$.
+    pub fn tau(&self) -> ParamId {
+        self.param_id("tau")
+    }
+
+    /// Parameter handle for high-energy pulse pile-up tail fraction $f_+ \in [0, 1]$.
+    pub fn high_tail_fraction(&self) -> ParamId {
+        self.param_id("high_tail_fraction")
+    }
+
+    /// Parameter handle for high-energy pile-up tail decay constant $\tau_+ > 0$.
+    pub fn high_tau(&self) -> ParamId {
+        self.param_id("high_tau")
+    }
+
+    /// Parameter handle for low-energy Compton / escape step height $S_{\text{step}} \ge 0$ (linear).
+    pub fn step_amplitude(&self) -> ParamId {
+        self.param_id("step_amplitude")
+    }
+
+    /// Derived quantity handle for the prompt Gaussian core area $A (1 - f_- - f_+)$.
+    pub fn gaussian_area(&self) -> DerivedId {
+        self.derived_id("gaussian_area")
+    }
+
+    /// Derived quantity handle for the low-energy tail area $A f_-$.
+    pub fn low_tail_area(&self) -> DerivedId {
+        self.derived_id("low_tail_area")
+    }
+
+    /// Derived quantity handle for the high-energy pile-up tail area $A f_+$.
+    pub fn high_tail_area(&self) -> DerivedId {
+        self.derived_id("high_tail_area")
+    }
+
+    /// Derived quantity handle for the Gaussian core resolution $\text{FWHM}_{\text{G}} = 2\sqrt{2\ln 2}\,\sigma$.
+    pub fn gaussian_fwhm(&self) -> DerivedId {
+        self.derived_id("gaussian_fwhm")
+    }
+
+    /// Derived quantity handle for the exact composite photopeak FWHM (excluding Compton step).
+    pub fn fwhm(&self) -> DerivedId {
+        self.derived_id("fwhm")
+    }
+}
+
+impl Component<f64> for BilateralHypermet {
+    fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    fn kind_name(&self) -> &'static str {
+        "BilateralHypermet"
+    }
+
+    fn param_specs(&self) -> &[ParamSpec] {
+        &BILATERAL_HYPERMET_SPECS
+    }
+
+    fn derived_specs(&self) -> &[DerivedSpec] {
+        &BILATERAL_HYPERMET_DERIVED
+    }
+
+    fn guess(&self, x: &[f64], y: &[f64], params: &mut Parameters) {
+        let hm = Hypermet::new(self.prefix.clone());
+        hm.guess(x, y, params);
+        let sigma_est = params.value(self.sigma()).unwrap_or(1.0).max(1e-4);
+        drop(params.set(self.tail_fraction(), 0.08));
+        drop(params.set(self.high_tail_fraction(), 0.05));
+        drop(params.set(self.high_tau(), (1.5 * sigma_est).max(1e-4)));
+    }
+
+    fn eval_into(&self, x: &[f64], p: &[f64], out: &mut [f64]) {
+        let (area, center, sigma, fl, tl, fh, th, step_amp) =
+            (p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+        if !(area.is_finite()
+            && center.is_finite()
+            && sigma.is_finite()
+            && sigma > 0.0
+            && fl.is_finite()
+            && tl.is_finite()
+            && tl > 0.0
+            && fh.is_finite()
+            && th.is_finite()
+            && th > 0.0
+            && step_amp.is_finite())
+        {
+            let pf = [area, center, sigma, fl, tl, fh, th, step_amp];
+            for (&xi, oi) in x.iter().zip(out.iter_mut()) {
+                *oi = bilateral_hypermet_kernel(xi, &pf);
+            }
+            return;
+        }
+        let inv_sig = 1.0 / sigma;
+        let inv_s2_sig = FRAC_1_SQRT_2 * inv_sig;
+        let inv_sqrt_2pi_sig = (0.5 * FRAC_2_SQRT_PI * FRAC_1_SQRT_2) * inv_sig;
+        let inv_tl = 1.0 / tl;
+        let inv_th = 1.0 / th;
+        let sig_over_s2_tl = sigma * FRAC_1_SQRT_2 * inv_tl;
+        let sig_over_s2_th = sigma * FRAC_1_SQRT_2 * inv_th;
+        let sig2_over_2tl2 = 0.5 * sigma * sigma * inv_tl * inv_tl;
+        let sig2_over_2th2 = 0.5 * sigma * sigma * inv_th * inv_th;
+        let tl_pre = 0.5 * inv_tl;
+        let th_pre = 0.5 * inv_th;
+        let core_frac = 1.0 - fl - fh;
+
+        for (&xi, oi) in x.iter().zip(out.iter_mut()) {
+            let d = xi - center;
+            let z_step = d * inv_s2_sig;
+            let d_over_sig = d * inv_sig;
+            let g_exp = (-0.5 * d_over_sig * d_over_sig).exp();
+            let gauss = inv_sqrt_2pi_sig * g_exp;
+
+            let z_tl = z_step + sig_over_s2_tl;
+            let tail_l = if z_tl >= 0.0 {
+                tl_pre * g_exp * crate::special::erfcx(z_tl)
+            } else {
+                let u = d * inv_tl + sig2_over_2tl2;
+                tl_pre * u.exp() * crate::special::erfc(z_tl)
+            };
+
+            let z_th = -z_step + sig_over_s2_th;
+            let tail_h = if z_th >= 0.0 {
+                th_pre * g_exp * crate::special::erfcx(z_th)
+            } else {
+                let u = -d * inv_th + sig2_over_2th2;
+                th_pre * u.exp() * crate::special::erfc(z_th)
+            };
+
+            let peak = core_frac * gauss + fl * tail_l + fh * tail_h;
+            let step = 0.5 * crate::special::erfc(z_step);
+            *oi = area * peak + step_amp * step;
+        }
+    }
+
+    fn eval_and_jacobian_into(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        out_val: &mut [f64],
+        out_jac: &mut [f64],
+    ) -> bool {
+        let m = x.len();
+        let (area, center, sigma, fl, tl, fh, th, step_amp) =
+            (p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+        if !(area.is_finite()
+            && center.is_finite()
+            && sigma.is_finite()
+            && sigma > 0.0
+            && fl.is_finite()
+            && tl.is_finite()
+            && tl > 0.0
+            && fh.is_finite()
+            && th.is_finite()
+            && th > 0.0
+            && step_amp.is_finite())
+        {
+            eval_jacobian_fixed::<8, _>(x, p, out_val, out_jac, bilateral_hypermet_kernel);
+            return true;
+        }
+
+        let inv_sig = 1.0 / sigma;
+        let inv_s2_sig = FRAC_1_SQRT_2 * inv_sig;
+        let inv_sqrt_2pi_sig = (0.5 * FRAC_2_SQRT_PI * FRAC_1_SQRT_2) * inv_sig;
+        let core_frac = 1.0 - fl - fh;
+        let a_gauss = area * core_frac;
+        let a_tl = area * fl;
+        let a_th = area * fh;
+
+        let (j_area, rest) = out_jac.split_at_mut(m);
+        let (j_cen, rest) = rest.split_at_mut(m);
+        let (j_sig, rest) = rest.split_at_mut(m);
+        let (j_fl, rest) = rest.split_at_mut(m);
+        let (j_tl, rest) = rest.split_at_mut(m);
+        let (j_fh, rest) = rest.split_at_mut(m);
+        let (j_th, j_step) = rest.split_at_mut(m);
+
+        for i in 0..m {
+            let d = x[i] - center;
+            let z_step = d * inv_s2_sig;
+            let d_over_sig = d * inv_sig;
+            let d2_sig2 = d_over_sig * d_over_sig;
+            let g_exp = (-0.5 * d2_sig2).exp();
+            let gauss = inv_sqrt_2pi_sig * g_exp;
+            let d_gauss_d_mu = gauss * d_over_sig * inv_sig;
+            let d_gauss_d_sig = gauss * (d2_sig2 - 1.0) * inv_sig;
+
+            let step = 0.5 * crate::special::erfc(z_step);
+            let d_step_d_mu = gauss;
+            let d_step_d_sig = gauss * d_over_sig;
+
+            let (tail_l, d_tl_d_mu, d_tl_d_sig, d_tl_d_tau) =
+                emg_tail_and_derivs(d, sigma, inv_sig, inv_s2_sig, tl, g_exp, gauss);
+            let (tail_h, d_th_d_neg_mu, d_th_d_sig, d_th_d_tau) =
+                emg_tail_and_derivs(-d, sigma, inv_sig, inv_s2_sig, th, g_exp, gauss);
+            let d_th_d_mu = -d_th_d_neg_mu;
+
+            let peak = core_frac * gauss + fl * tail_l + fh * tail_h;
+            out_val[i] = area * peak + step_amp * step;
+            j_area[i] = peak;
+            j_cen[i] = a_gauss * d_gauss_d_mu
+                + a_tl * d_tl_d_mu
+                + a_th * d_th_d_mu
+                + step_amp * d_step_d_mu;
+            j_sig[i] = a_gauss * d_gauss_d_sig
+                + a_tl * d_tl_d_sig
+                + a_th * d_th_d_sig
+                + step_amp * d_step_d_sig;
+            j_fl[i] = area * (tail_l - gauss);
+            j_tl[i] = a_tl * d_tl_d_tau;
+            j_fh[i] = area * (tail_h - gauss);
+            j_th[i] = a_th * d_th_d_tau;
+            j_step[i] = step;
+        }
+        true
+    }
+
+    fn eval_jet2_into(&self, x: &[f64], local_jets: &[Jet2], out: &mut [Jet2]) -> bool {
+        eval_jet2_fixed::<8, _>(x, local_jets, out, bilateral_hypermet_kernel);
+        true
+    }
+
+    fn eval_x_deriv_into(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        out: &mut [f64],
+        df_dx_out: &mut [f64],
+    ) -> bool {
+        let pd = [
+            Dual::constant(p[0]),
+            Dual::constant(p[1]),
+            Dual::constant(p[2]),
+            Dual::constant(p[3]),
+            Dual::constant(p[4]),
+            Dual::constant(p[5]),
+            Dual::constant(p[6]),
+            Dual::constant(p[7]),
+        ];
+        for ((&xi, oi), di) in x.iter().zip(out.iter_mut()).zip(df_dx_out.iter_mut()) {
+            let r = bilateral_hypermet_kernel_generic(Dual::variable(xi), &pd);
+            *oi = r.re;
+            *di = r.eps;
+        }
+        true
+    }
+}
+
+impl_model_ops!(BilateralHypermet);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Linear;
+    use crate::objective::Objective;
+    use crate::solvers::{PoissonFisher, VarPro};
+
+    #[test]
+    fn bilateral_hypermet_area_jacobian_jet2_and_poisson_fit() {
+        let bhm = BilateralHypermet::new("bhm_");
+        let x: Vec<f64> = (-250..=250).map(|i| i as f64 * 0.2).collect();
+        let p = [1000.0, 2.5, 1.3, 0.15, 2.2, 0.08, 3.1, 0.0];
+        let mut vals = vec![0.0; x.len()];
+        bhm.eval_into(&x, &p, &mut vals);
+        // Trapezoidal integral over [-50, 50] must equal exact area = 1000.0
+        let area_int: f64 = vals.windows(2).map(|w| 0.5 * (w[0] + w[1]) * 0.2).sum();
+        assert!(
+            (area_int - 1000.0).abs() < 1e-2,
+            "BilateralHypermet area integral={area_int:.6} vs 1000.0"
+        );
+
+        // Verify analytic Jacobian matches Dual kernel to machine precision
+        let x_test = [-8.0, -2.0, 0.5, 2.5, 4.0, 9.5, 25.0];
+        let p_test = [120.0, 2.5, 1.15, 0.14, 1.8, 0.09, 2.7, 15.0];
+        let mut out_a = vec![0.0; x_test.len()];
+        let mut jac_a = vec![0.0; x_test.len() * 8];
+        let mut out_d = vec![0.0; x_test.len()];
+        let mut jac_d = vec![0.0; x_test.len() * 8];
+        assert!(bhm.eval_and_jacobian_into(&x_test, &p_test, &mut out_a, &mut jac_a));
+        eval_jacobian_fixed::<8, _>(&x_test, &p_test, &mut out_d, &mut jac_d, bilateral_hypermet_kernel);
+        for i in 0..x_test.len() {
+            assert!((out_a[i] - out_d[i]).abs() < 1e-11 * out_d[i].abs().max(1.0));
+        }
+        for k in 0..jac_a.len() {
+            assert!(
+                (jac_a[k] - jac_d[k]).abs() < 1e-9 * jac_d[k].abs().max(1.0),
+                "jac mismatch at {k}: analytic={} vs dual={}",
+                jac_a[k],
+                jac_d[k]
+            );
+        }
+
+        // Verify PoissonFisher + VarPro recover true pile-up parameters cleanly
+        let x_fit: Vec<f64> = (0..60).map(|i| i as f64).collect();
+        let bkg = Linear::new("bkg_");
+        let model = bhm.clone() + bkg.clone();
+        let mut truth = model.make_params().expect("params");
+        truth.set(bhm.area(), 50_000.0).unwrap();
+        truth.set(bhm.center(), 30.2).unwrap();
+        truth.set(bhm.sigma(), 1.25).unwrap();
+        truth.set(bhm.tail_fraction(), 0.12).unwrap();
+        truth.set(bhm.tau(), 2.5).unwrap();
+        truth.set(bhm.high_tail_fraction(), 0.07).unwrap();
+        truth.set(bhm.high_tau(), 3.2).unwrap();
+        truth.set(bhm.step_amplitude(), 40.0).unwrap();
+        truth.set(bkg.intercept(), 120.0).unwrap();
+        truth.set(bkg.slope(), -0.5).unwrap();
+        let y_fit = model.eval(&truth, &x_fit).expect("eval");
+
+        let mut init = model.make_params().expect("params");
+        init.set(bhm.area(), 40_000.0).unwrap().bounds(0.0, f64::INFINITY).unwrap();
+        init.set(bhm.center(), 29.8).unwrap().bounds(10.0, 50.0).unwrap();
+        init.set(bhm.sigma(), 1.5).unwrap().bounds(0.3, 10.0).unwrap();
+        init.set(bhm.tail_fraction(), 0.05).unwrap().bounds(0.0, 0.45).unwrap();
+        init.set(bhm.tau(), 1.5).unwrap().bounds(0.4, 15.0).unwrap();
+        init.set(bhm.high_tail_fraction(), 0.03).unwrap().bounds(0.0, 0.45).unwrap();
+        init.set(bhm.high_tau(), 1.5).unwrap().bounds(0.4, 15.0).unwrap();
+        init.set(bhm.step_amplitude(), 20.0).unwrap().bounds(0.0, f64::INFINITY).unwrap();
+        init.set(bkg.intercept(), 100.0).unwrap();
+        init.set(bkg.slope(), 0.0).unwrap();
+
+        let rep = model
+            .fit(&init, &x_fit, &y_fit)
+            .objective(Objective::PoissonCash)
+            .solver(PoissonFisher::default())
+            .run()
+            .expect("PoissonFisher fit");
+        assert!(rep.converged());
+        assert!((rep.value(bhm.area()).unwrap() - 50_000.0).abs() < 1.0);
+        assert!((rep.value(bhm.high_tail_fraction()).unwrap() - 0.07).abs() < 1e-4);
+        assert!((rep.value(bhm.high_tau()).unwrap() - 3.2).abs() < 1e-3);
+
+        let vp = model
+            .fit(&init, &x_fit, &y_fit)
+            .solver(VarPro::default())
+            .run()
+            .expect("VarPro fit");
+        assert!(vp.converged());
+        assert!((vp.value(bhm.area()).unwrap() - 50_000.0).abs() < 1.0);
+    }
+}

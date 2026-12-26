@@ -29,15 +29,19 @@ fn classify_param_domain(model: &Model<f64>, full_name: &str) -> ParamDomain {
                 ("SkewedGaussian", "gamma") => ParamDomain::Free,
                 ("DoniachSunjic", "alpha")
                 | ("PseudoVoigt", "fraction")
-                | ("Hypermet", "tail_fraction") => ParamDomain::UnitInterval,
+                | ("Hypermet", "tail_fraction")
+                | ("BilateralHypermet", "tail_fraction" | "high_tail_fraction") => {
+                    ParamDomain::UnitInterval
+                }
                 ("CrystalBall", "n") => ParamDomain::AboveOne,
                 ("BoseEinstein", "mu") => ParamDomain::Negative,
                 ("Gaussian" | "Lorentzian", "amplitude") => ParamDomain::Positive,
                 (
                     _,
                     "sigma" | "sigma_left" | "sigma_right" | "gamma" | "hwhm" | "alpha" | "tau"
-                    | "width" | "temperature" | "kt" | "k_half" | "k_m" | "n" | "beta" | "m"
-                    | "nu" | "a" | "b" | "c" | "frequency" | "decay" | "decay_1" | "decay_2",
+                    | "high_tau" | "width" | "temperature" | "kt" | "k_half" | "k_m" | "n"
+                    | "beta" | "m" | "nu" | "a" | "b" | "c" | "frequency" | "decay" | "decay_1"
+                    | "decay_2",
                 ) => ParamDomain::Positive,
                 _ => ParamDomain::Free,
             };

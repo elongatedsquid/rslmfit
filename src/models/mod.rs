@@ -20,7 +20,8 @@ pub use periodic::{DampedSine, Sine};
 pub use physics::{BiExponential, Exponential, LogPolynomial, PowerLaw, ResolutionCurve};
 pub use polynomial::{Chebyshev, Constant, Linear, Polynomial, Quadratic};
 pub use spectroscopy::{
-    CrystalBall, DoniachSunjic, Fano, Hypermet, Moffat, PearsonVII, StudentsTPeak,
+    BilateralHypermet, CrystalBall, DoniachSunjic, Fano, Hypermet, Moffat, PearsonVII,
+    StudentsTPeak,
 };
 pub use spline::{BSpline, BoundaryMode, TensorBSpline2D};
 pub use step::{ErfcStep, LogisticStep};

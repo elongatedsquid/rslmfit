@@ -3,8 +3,9 @@
 
 use arbitrary::Unstructured;
 use rslmfit::models::{
-    BSpline, BiExponential, Bortel, BoseEinstein, BoundaryMode, Chebyshev, Constant, CrystalBall,
-    DampedSine, DoniachSunjic, ErfcStep, Exponential, Fano, FermiDirac, Gaussian, Hill, Hypermet,
+    BSpline, BiExponential, BilateralHypermet, Bortel, BoseEinstein, BoundaryMode, Chebyshev,
+    Constant, CrystalBall, DampedSine, DoniachSunjic, ErfcStep, Exponential, Fano, FermiDirac,
+    Gaussian, Hill, Hypermet,
     Linear, LogPolynomial, LogisticStep, Lorentzian, MichaelisMenten, Moffat, PearsonVII, Planck,
     Polynomial, PowerLaw, PseudoVoigt, Quadratic, ResolutionCurve, Sine, SkewedGaussian,
     SplitGaussian, StretchedExponential, StudentsTPeak, Voigt,
@@ -114,6 +115,7 @@ enum LeafKind1D {
     Moffat,
     CrystalBall,
     Hypermet,
+    BilateralHypermet,
     BSpline {
         degree: usize,
         n_basis: usize,
@@ -168,6 +170,7 @@ impl LeafKind1D {
             Self::Moffat => Model::leaf(Moffat::new(prefix)),
             Self::CrystalBall => Model::leaf(CrystalBall::new(prefix)),
             Self::Hypermet => Model::leaf(Hypermet::new(prefix)),
+            Self::BilateralHypermet => Model::leaf(BilateralHypermet::new(prefix)),
             Self::BSpline {
                 degree,
                 n_basis,
@@ -211,10 +214,13 @@ fn draw_smooth_leaf_param(
         (
             _,
             "sigma" | "sigma_left" | "sigma_right" | "gamma" | "hwhm" | "alpha" | "tau"
-            | "width" | "temperature" | "kt" | "k_half" | "k_m",
+            | "high_tau" | "width" | "temperature" | "kt" | "k_half" | "k_m",
         ) => draw_smooth_f64(u, 0.25, 4.0),
         (LeafKind1D::PseudoVoigt, "fraction")
         | (LeafKind1D::Hypermet, "tail_fraction") => draw_smooth_f64(u, 0.1, 0.9),
+        (LeafKind1D::BilateralHypermet, "tail_fraction" | "high_tail_fraction") => {
+            draw_smooth_f64(u, 0.05, 0.4)
+        }
         (LeafKind1D::CrystalBall, "n") => draw_smooth_f64(u, 1.35, 5.0),
         (LeafKind1D::Hill, "n") => draw_smooth_f64(u, 0.5, 3.5),
         (LeafKind1D::StretchedExponential, "beta") => draw_smooth_f64(u, 0.4, 2.5),
@@ -236,9 +242,13 @@ fn draw_smooth_leaf_param(
             LeafKind1D::Polynomial { .. } | LeafKind1D::Chebyshev { .. },
             name,
         ) if name.starts_with('c') => draw_smooth_f64(u, -0.6, 0.6),
-        (LeafKind1D::Bortel | LeafKind1D::Voigt | LeafKind1D::Hypermet, "area") => {
-            draw_smooth_f64(u, 0.5, 6.0)
-        }
+        (
+            LeafKind1D::Bortel
+            | LeafKind1D::Voigt
+            | LeafKind1D::Hypermet
+            | LeafKind1D::BilateralHypermet,
+            "area",
+        ) => draw_smooth_f64(u, 0.5, 6.0),
         (
             LeafKind1D::Gaussian
             | LeafKind1D::SplitGaussian
@@ -254,7 +264,9 @@ fn draw_smooth_leaf_param(
             | LeafKind1D::CrystalBall,
             "amplitude",
         )
-        | (LeafKind1D::Hypermet, "step_amplitude") => draw_smooth_f64(u, 0.5, 6.0),
+        | (LeafKind1D::Hypermet | LeafKind1D::BilateralHypermet, "step_amplitude") => {
+            draw_smooth_f64(u, 0.5, 6.0)
+        }
         (_, "center" | "mu") => draw_smooth_f64(u, -2.5, 2.5),
         (LeafKind1D::Fano, "q") => draw_smooth_f64(u, -3.0, 3.0),
         _ => draw_smooth_f64(u, -3.0, 3.0),
@@ -267,7 +279,7 @@ fn draw_leaf_spec_1d(
     regime: Regime,
     tag: u8,
 ) -> arbitrary::Result<LeafSpec1D> {
-    let kind = match tag % 35 {
+    let kind = match tag % 36 {
         0 => LeafKind1D::Bortel,
         1 => LeafKind1D::Gaussian,
         2 => LeafKind1D::SplitGaussian,
@@ -329,6 +341,7 @@ fn draw_leaf_spec_1d(
         28 => LeafKind1D::Moffat,
         29 => LeafKind1D::CrystalBall,
         30 => LeafKind1D::Hypermet,
+        35 => LeafKind1D::BilateralHypermet,
         31 => {
             let degree = u.int_in_range(0_usize..=3)?;
             let n_basis = degree + 1 + u.int_in_range(0_usize..=3)?;

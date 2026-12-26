@@ -6,7 +6,7 @@ Covers all 11 built-in model families (`models/*`, including `TensorBSpline2D`),
 flowchart TD
     subgraph BUILTIN["Built-In Model Families, Baselines, ODEs & Spatial PDEs"]
         M_PEAK["Peak Shapes: gaussian.rs (Gaussian · SplitGaussian · erfc-stabilized SkewedGaussian · Gaussian2D) · lorentzian.rs · voigt.rs · bortel.rs"]
-        M_SPEC["Spectroscopy: spectroscopy.rs (DoniachSunjic · Fano · PearsonVII · StudentsTPeak · Moffat · CrystalBall · Phillips-Marlow Hypermet)"]
+        M_SPEC["Spectroscopy: spectroscopy.rs (DoniachSunjic · Fano · PearsonVII · StudentsTPeak · Moffat · CrystalBall · Phillips-Marlow Hypermet & BilateralHypermet)"]
         M_BKG["Baselines & Steps: polynomial.rs · step.rs · baseline.rs (Ryan-Morhac snip · Baek arpls pentadiagonal Whittaker)"]
         M_PHYS["Physics, Kinetics, Periodic & ODEs/PDEs: physics.rs · kinetics.rs · periodic.rs · ode.rs (OdeComponent) · pde.rs (Pde1DComponent · Pde2DComponent)"]
         M_SPL["Splines: spline.rs (1D Cox-de Boor BSpline + guess_baseline · 2D anisotropic TensorBSpline2D + SmoothnessGrid2D P-Splines)"]
