@@ -29,7 +29,7 @@ Every module, compiler layer, solver backend, statistical inference engine, and 
 ```mermaid
 flowchart TD
     subgraph API["1. Modeling, Baselines, ODEs/PDEs, GPs & Parameterization"]
-        MOD["models/* (11 families incl. Hypermet · BSpline · TensorBSpline2D) + baseline.rs + ode.rs + pde.rs (Pde1D & Pde2D) + gp.rs (FixedGpComponent) + PCHIP FixedCurve"]
+        MOD["models/* (11 families incl. Hypermet · BilateralHypermet · BSpline · TensorBSpline2D) + baseline.rs + ode.rs + pde.rs (Pde1D & Pde2D) + gp.rs (FixedGpComponent) + PCHIP FixedCurve"]
         EXPR["expr.rs (Model DAG: + - * / scalar ops · 1D & 2D convolve / convolve_grid FFT · 1D & 2D integrate_bins · warp_x · sum)"]
         PAR["params.rs (Parameters · Tie / tie_expr! · BoundTransform · ParamMapping + log_jacobian_det_and_grad)"]
         CON["prior.rs (serializable Prior variants incl. SmoothnessL2 & SmoothnessGrid2D / prior_expr!) + constraints.rs (Constraint · AugmentedLagrangian)"]
@@ -44,7 +44,7 @@ flowchart TD
     subgraph SOLVE["3. Objectives, Auto-Smoothing & Optimization Engine"]
         OBJ["objective.rs (8 Objective variants incl. PoissonCash & PoissonWStat · Weights / GLS · Loss)"]
         FBLD["solver.rs (FitBuilder · FitProblem · Solver trait · IterationCallback) + smoothing.rs (fit_auto_smooth REML / GCV / AICc)"]
-        COM["solvers/common.rs (cost/grad · normal eqs · Moré-Sorensen SVD/sym/indefinite cubic secular solver · Poisson/W-stat Fisher · penalized EDF · Cholesky/SVD build_report)"]
+        COM["solvers/common.rs (cost/grad · normal eqs · Moré-Sorensen equilibrated Chan R-SVD/sym/indefinite cubic secular solver · dnrm2 scaled_l2_norm · unsquared Poisson/W-stat Fisher · penalized EDF · Cholesky/SVD build_report)"]
         SLVS["solvers/* (TrustRegionLm · Trf · Dogbox · CubicRegularization · PoissonFisher · SparseLm · NnlsLasso · VarPro · Lbfgs · LbfgsB · NelderMead · DfoLs · Sqp · DiffEvol · CmaEs · DualAnnealing · BayesOpt · MultiStart · BasinHopping)"]
     end
 
