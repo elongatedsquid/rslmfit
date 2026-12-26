@@ -10,6 +10,7 @@
 use nalgebra::{DMatrix, DVector};
 
 use crate::error::{FitError, Result};
+use crate::objective::Objective;
 use crate::prior::count_effective_prior_terms;
 use crate::report::{FitReport, TerminationReason};
 use crate::solver::{CallbackAction, FitProblem, IterationInfo, Solver};
@@ -219,9 +220,26 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
         } else {
             DMatrix::<f64>::zeros(0, 0)
         };
+        let geodesic_eligible = quad_priors
+            && problem.objective == Objective::LeastSquares
+            && problem.loss.is_linear()
+            && problem.priors.is_empty();
+        let mut ra_vec = if self.step_strategy == TrustRegionStep::MoreSorensen && geodesic_eligible
+        {
+            DVector::<f64>::zeros(n_rows)
+        } else {
+            DVector::<f64>::zeros(0)
+        };
+        let mut ga_rhs = if self.step_strategy == TrustRegionStep::MoreSorensen && geodesic_eligible
+        {
+            DVector::<f64>::zeros(p)
+        } else {
+            DVector::<f64>::zeros(0)
+        };
         let mut niter = 0_usize;
         let mut nfev = 0_usize;
         let mut njev = 0_usize;
+        let mut init_grad_norm: Option<f64> = None;
         let mut termination = TerminationReason::MaxIterations;
         let mut cost_history = Vec::new();
 
@@ -281,6 +299,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                 0.0
             };
             let mut max_kkt_cos = 0.0_f64;
+            let mut max_kkt_grad = 0.0_f64;
             for j in 0..p {
                 let col_norm = if quad_priors {
                     jw_mat.column(j).norm()
@@ -305,10 +324,14 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                 let at_hi = hi[j].is_finite()
                     && x[j] >= 1e-15f64 * -hi[j].abs().max(1.0) + hi[j]
                     && g_min[j] <= 0.0;
-                if !(at_lo || at_hi) && cost > 1e-300 && col_norm > 1e-300 {
-                    max_kkt_cos = max_kkt_cos.max(grad[j].abs() / (col_norm * r_norm));
+                if !(at_lo || at_hi) {
+                    max_kkt_grad = max_kkt_grad.max(grad[j].abs());
+                    if cost > 1e-300 && col_norm > 1e-300 {
+                        max_kkt_cos = max_kkt_cos.max(grad[j].abs() / (col_norm * r_norm));
+                    }
                 }
             }
+            let g0_scale = *init_grad_norm.get_or_insert(max_kkt_grad);
             if problem.record_history {
                 cost_history.push(cost);
             }
@@ -325,7 +348,9 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                     break;
                 }
             }
-            if max_kkt_cos <= self.gtol {
+            if max_kkt_cos <= self.gtol
+                || (iter > 0 && max_kkt_grad <= self.gtol * g0_scale.min(1.0))
+            {
                 termination = TerminationReason::GradientTolerance;
                 break;
             }
@@ -413,6 +438,63 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                         d_hat[j] = ms.step[j] * eff_scale[j];
                     }
 
+                    // Transtrum–Sethna (2012) geodesic acceleration along curved canyons:
+                    // cancel the exact second-order directional derivative 0.5 * f_vv using
+                    // the existing Moré–Sorensen factorization at zero refactorization cost.
+                    let mut used_geodesic = false;
+                    if geodesic_eligible && ms.on_boundary {
+                        let v_norm = ms.step.norm();
+                        if v_norm > 0.0
+                            && let Ok(Some(_)) = raw_compiled.eval_directional_d2(
+                                &mut raw_scratch,
+                                problem.x,
+                                &x,
+                                d_hat.as_slice(),
+                            )
+                        {
+                            nfev += 1;
+                            let f_vv = &raw_scratch.fd_plus[..m];
+                            let rhs_ok = if let Some(l) = problem.cov_cholesky {
+                                let fvv_vec = DVector::from_column_slice(f_vv);
+                                l.solve_lower_triangular(&fvv_vec).is_some_and(|z_vv| {
+                                    for i in 0..m {
+                                        ra_vec[i] = -0.5 * z_vv[i];
+                                    }
+                                    true
+                                })
+                            } else {
+                                for i in 0..m {
+                                    let swi = problem.sqrt_weights.map_or(1.0, |sw| sw[i]);
+                                    ra_vec[i] = -0.5 * swi * f_vv[i];
+                                }
+                                true
+                            };
+                            if rhs_ok {
+                                for i in m..n_rows {
+                                    ra_vec[i] = 0.0;
+                                }
+                                let a_scaled = if !has_cl_curv {
+                                    factor.solve_damped_residual(ms.alpha_norm, &ra_vec)
+                                } else {
+                                    ga_rhs.gemv_tr(1.0, &jw_mat, &ra_vec, 0.0);
+                                    for j in 0..p {
+                                        ga_rhs[j] *= eff_scale[j];
+                                    }
+                                    factor.solve_damped_rhs(ms.alpha_norm, &ga_rhs)
+                                };
+                                if let Some(a_s) = a_scaled {
+                                    let a_norm = a_s.norm();
+                                    if a_norm.is_finite() && a_norm <= 0.75 * v_norm {
+                                        for j in 0..p {
+                                            d_hat[j] += a_s[j] * eff_scale[j];
+                                        }
+                                        used_geodesic = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     let mut crossed = false;
                     for j in 0..p {
                         let raw = x[j] + d_hat[j];
@@ -481,14 +563,18 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Trf {
                     };
 
                     let actual_red = cost - cost_try;
-                    let s_vec = DVector::from_column_slice(&step_buf);
-                    let quad_term = if quad_priors {
-                        let js = &jw_mat * &s_vec;
-                        js.norm_squared()
+                    let pred_red = if used_geodesic && !crossed && ms.pred_red > 0.0 {
+                        ms.pred_red
                     } else {
-                        s_vec.dot(&(&h_mat * &s_vec))
+                        let s_vec = DVector::from_column_slice(&step_buf);
+                        let quad_term = if quad_priors {
+                            let js = &jw_mat * &s_vec;
+                            js.norm_squared()
+                        } else {
+                            s_vec.dot(&(&h_mat * &s_vec))
+                        };
+                        0.5f64 * -quad_term + grad.dot(&s_vec)
                     };
-                    let pred_red = 0.5f64 * -quad_term + grad.dot(&s_vec);
 
                     if actual_red > 0.0 {
                         let rho = if pred_red > 0.0 {
@@ -903,5 +989,75 @@ mod tests {
         assert!(brep.converged(), "BrownDennis bounded failed: {:?}", brep.termination);
         assert!(brep.rss <= 2.11e5, "BrownDennis bounded rss={:e}", brep.rss);
         assert!(brep.at_boundary.iter().any(|n| n == "bd_x1"));
+    }
+
+    #[test]
+    fn trf_geodesic_acceleration_solves_bard_100x_and_powell_badly_scaled_100x() {
+        use crate::{ParamLinearity, ParamSpec, dual_component};
+
+        // Bard (MGH #08) from 100x stretched start (f* ~ 8.214877e-3)
+        const BARD_Y: [f64; 15] = [
+            0.14, 0.18, 0.22, 0.25, 0.29, 0.32, 0.35, 0.39, 0.37, 0.58, 0.73, 0.96, 1.34, 2.10,
+            4.39,
+        ];
+        let bard = dual_component!(
+            "bd8_",
+            "Bard",
+            [
+                ParamSpec::new("x1", 100.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x2", 100.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x3", 100.0, ParamLinearity::Nonlinear),
+            ],
+            |x: f64, p| {
+                let u = x + 1.0;
+                let v = 16.0 - u;
+                let w = u.min(v);
+                p[0] + S::constant(u) / (S::constant(v) * p[1] + S::constant(w) * p[2])
+            }
+        );
+        let bmod = Model::leaf(bard);
+        let bparams = bmod.make_params().unwrap();
+        let bx: Vec<f64> = (0..15).map(|i| i as f64).collect();
+        let brep = bmod
+            .fit(&bparams, &bx, &BARD_Y)
+            .solver(Trf::default().with_max_iter(500))
+            .run()
+            .unwrap();
+        assert!(brep.converged(), "Bard[100x] failed: {:?}", brep.termination);
+        assert!(
+            (brep.rss - 8.214_877_306_58e-3).abs() < 1e-6,
+            "Bard[100x] rss={:e}",
+            brep.rss
+        );
+
+        // Powell Badly Scaled (MGH #03) from 100x start [0.0, 100.0]
+        let pbs = dual_component!(
+            "pbs_",
+            "PowellBadlyScaled",
+            [
+                ParamSpec::new("x1", 0.0, ParamLinearity::Nonlinear),
+                ParamSpec::new("x2", 100.0, ParamLinearity::Nonlinear),
+            ],
+            |x: f64, p| {
+                if (x as usize) == 0 {
+                    S::constant(1.0e4) * p[0] * p[1] - S::constant(1.0)
+                } else {
+                    (-p[0]).exp() + (-p[1]).exp() - S::constant(1.0001)
+                }
+            }
+        );
+        let pmod = Model::leaf(pbs);
+        let pparams = pmod.make_params().unwrap();
+        let prep = pmod
+            .fit(&pparams, &[0.0, 1.0], &[0.0, 0.0])
+            .solver(Trf::default().with_max_iter(500))
+            .run()
+            .unwrap();
+        assert!(
+            prep.converged() && prep.rss < 1e-7,
+            "PowellBadlyScaled[100x] failed: term={:?}, rss={:e}",
+            prep.termination,
+            prep.rss
+        );
     }
 }

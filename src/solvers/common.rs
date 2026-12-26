@@ -51,6 +51,8 @@ pub struct MoreSorensenStep {
     /// Trust-region Lagrange multiplier $\alpha \ge 0$ (`0.0` for interior Gauss–Newton steps).
     #[allow(dead_code)]
     pub alpha: f64,
+    /// Normalized Lagrange multiplier $\tilde{\alpha} = \alpha / \lambda_{\max} \ge 0$.
+    pub alpha_norm: f64,
     /// `true` if the step reached the trust-region boundary ($\|p\|_2 \approx \Delta$).
     pub on_boundary: bool,
     /// Quadratic model predicted reduction $g^T p - \frac{1}{2} p^T H p \ge 0$.
@@ -68,6 +70,12 @@ pub struct MoreSorensenStep {
 pub struct MoreSorensenFactor {
     /// Orthonormal columns $V \in \mathbb{R}^{p \times k}$ (right singular vectors or eigenvectors).
     basis: DMatrix<f64>,
+    /// Left singular vectors $U \in \mathbb{R}^{m \times k}$ when factored via [`from_svd`](Self::from_svd).
+    u_basis: Option<DMatrix<f64>>,
+    /// Normalized singular values $\tilde{\sigma}_i = \sigma_i / s_{\max} \in [0, 1]$ for SVD factors.
+    sigmas_norm: Vec<f64>,
+    /// Maximum singular value $s_{\max} > 0$ for SVD factors (`0.0` otherwise).
+    s_max: f64,
     /// Normalized non-negative spectral curvature $\tilde{\lambda}_i = \lambda_i / \lambda_{\max} \in [0, 1]$.
     eigvals_norm: Vec<f64>,
     /// Normalized spectral RHS $\tilde{b}_i = b_i / \lambda_{\max}$ so unconstrained step is $\tilde{b}_i / \tilde{\lambda}_i$.
@@ -106,6 +114,9 @@ impl MoreSorensenFactor {
         if s_max <= 1e-300 {
             return Some(Self {
                 basis: DMatrix::zeros(p, 0),
+                u_basis: None,
+                sigmas_norm: Vec::new(),
+                s_max: 0.0,
                 eigvals_norm: Vec::new(),
                 rhs_norm: Vec::new(),
                 scale_max: 0.0,
@@ -118,16 +129,21 @@ impl MoreSorensenFactor {
             return None;
         }
         let inv_s_max = 1.0 / s_max;
+        let mut sigmas_norm = Vec::with_capacity(k);
         let mut eigvals_norm = Vec::with_capacity(k);
         let mut rhs_norm = Vec::with_capacity(k);
         for i in 0..k {
             let sn = s[i] * inv_s_max;
+            sigmas_norm.push(sn);
             eigvals_norm.push(sn * sn);
             rhs_norm.push(sn * (uf[i] * inv_s_max));
         }
         let scale_max = if s_max < 1e150 { s_max * s_max } else { f64::MAX };
         Some(Self {
             basis: vt.transpose(),
+            u_basis: Some(u),
+            sigmas_norm,
+            s_max,
             eigvals_norm,
             rhs_norm,
             scale_max,
@@ -156,6 +172,9 @@ impl MoreSorensenFactor {
         if ev_max <= 1e-300 {
             return Some(Self {
                 basis: DMatrix::zeros(p, 0),
+                u_basis: None,
+                sigmas_norm: Vec::new(),
+                s_max: 0.0,
                 eigvals_norm: Vec::new(),
                 rhs_norm: Vec::new(),
                 scale_max: 0.0,
@@ -176,6 +195,9 @@ impl MoreSorensenFactor {
         }
         Some(Self {
             basis: eig.eigenvectors,
+            u_basis: None,
+            sigmas_norm: Vec::new(),
+            s_max: 0.0,
             eigvals_norm,
             rhs_norm,
             scale_max: ev_max,
@@ -218,6 +240,9 @@ impl MoreSorensenFactor {
         if scale_max <= 1e-300 {
             return Some(Self {
                 basis: DMatrix::zeros(p, 0),
+                u_basis: None,
+                sigmas_norm: Vec::new(),
+                s_max: 0.0,
                 eigvals_norm: Vec::new(),
                 rhs_norm: Vec::new(),
                 scale_max: 0.0,
@@ -238,6 +263,9 @@ impl MoreSorensenFactor {
         }
         Some(Self {
             basis: eig.eigenvectors,
+            u_basis: None,
+            sigmas_norm: Vec::new(),
+            s_max: 0.0,
             eigvals_norm,
             rhs_norm,
             scale_max,
@@ -258,6 +286,7 @@ impl MoreSorensenFactor {
             return MoreSorensenStep {
                 step: DVector::zeros(self.p),
                 alpha: 0.0,
+                alpha_norm: 0.0,
                 on_boundary: false,
                 pred_red: 0.0,
             };
@@ -267,6 +296,7 @@ impl MoreSorensenFactor {
             return MoreSorensenStep {
                 step: DVector::zeros(self.p),
                 alpha: 0.0,
+                alpha_norm: 0.0,
                 on_boundary: false,
                 pred_red: 0.0,
             };
@@ -420,6 +450,7 @@ impl MoreSorensenFactor {
         MoreSorensenStep {
             step,
             alpha,
+            alpha_norm: alpha_n,
             on_boundary: true,
             pred_red,
         }
@@ -433,6 +464,7 @@ impl MoreSorensenFactor {
             return MoreSorensenStep {
                 step: DVector::zeros(self.p),
                 alpha: 0.0,
+                alpha_norm: 0.0,
                 on_boundary: false,
                 pred_red: 0.0,
             };
@@ -465,9 +497,89 @@ impl MoreSorensenFactor {
         MoreSorensenStep {
             step,
             alpha,
+            alpha_norm,
             on_boundary,
             pred_red,
         }
+    }
+
+    /// Solve the damped least-squares problem $\min_a \|J_s a - r_a\|_2^2 + \alpha \|a\|_2^2$
+    /// reusing the existing SVD factorization without squaring the condition number.
+    ///
+    /// Used by Transtrum–Sethna geodesic acceleration on the same damping `alpha_norm`
+    /// returned by [`solve`](Self::solve).
+    pub fn solve_damped_residual(
+        &self,
+        alpha_norm: f64,
+        rw_rhs: &DVector<f64>,
+    ) -> Option<DVector<f64>> {
+        let u = self.u_basis.as_ref()?;
+        let k = self.sigmas_norm.len();
+        if k == 0
+            || self.s_max <= 1e-300
+            || !alpha_norm.is_finite()
+            || alpha_norm < 0.0
+            || rw_rhs.len() != u.nrows()
+            || !rw_rhs.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let uf = u.transpose() * rw_rhs;
+        if !uf.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let inv_s_max = 1.0 / self.s_max;
+        let mut p_spec = DVector::<f64>::zeros(k);
+        for i in 0..k {
+            let ui = uf[i] * inv_s_max;
+            if alpha_norm > 0.0 {
+                let denom = self.eigvals_norm[i] + alpha_norm;
+                if denom > 0.0 {
+                    p_spec[i] = (self.sigmas_norm[i] * ui) / denom;
+                }
+            } else if self.eigvals_norm[i] > self.eig_tol {
+                p_spec[i] = ui / self.sigmas_norm[i];
+            }
+        }
+        let sol = &self.basis * &p_spec;
+        sol.iter().all(|v| v.is_finite()).then_some(sol)
+    }
+
+    /// Solve $(H_s + \alpha I) a = b_s$ reusing the existing spectral factorization.
+    pub fn solve_damped_rhs(
+        &self,
+        alpha_norm: f64,
+        rhs_scaled: &DVector<f64>,
+    ) -> Option<DVector<f64>> {
+        let k = self.eigvals_norm.len();
+        if k == 0
+            || self.scale_max <= 1e-300
+            || !alpha_norm.is_finite()
+            || alpha_norm < 0.0
+            || rhs_scaled.len() != self.p
+            || !rhs_scaled.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let qt_b = self.basis.transpose() * rhs_scaled;
+        if !qt_b.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let inv_s = 1.0 / self.scale_max;
+        let mut p_spec = DVector::<f64>::zeros(k);
+        for i in 0..k {
+            let bi = qt_b[i] * inv_s;
+            if alpha_norm > 0.0 {
+                let denom = self.eigvals_norm[i] + alpha_norm;
+                if denom > 0.0 {
+                    p_spec[i] = bi / denom;
+                }
+            } else if self.eigvals_norm[i] > self.eig_tol {
+                p_spec[i] = bi / self.eigvals_norm[i];
+            }
+        }
+        let sol = &self.basis * &p_spec;
+        sol.iter().all(|v| v.is_finite()).then_some(sol)
     }
 }
 

@@ -28,7 +28,7 @@ flowchart TD
         VP["VarPro: split Linear vs Nonlinear params -> Golub-Pereyra/Kaufman SVD + O'Leary-Rust BVLS covar"]
         VP_OK{"Jointly linear local params, Linear loss, LeastSquares (OLS/WLS/GLS), quadratic priors & non-empty split?"}
         LASSO["NnlsLasso (FISTA + adaptive restart + active-set Gauss-Newton · exact L1/NNLS zeros)"]
-        TRF["Trf (Coleman-Li physical theta bounds · explicit MoreSorensen SVD/sym trust-region radius · TrustRegionScale · all MAP priors)"]
+        TRF["Trf (Coleman-Li physical theta bounds · explicit MoreSorensen SVD/sym trust-region radius · Jet2 boundary geodesic accel · TrustRegionScale · all MAP priors)"]
         DOG["Dogbox (Voglis-Lagaris rectangular L_inf dogleg in physical theta · Cholesky-first GN + SVD fallback)"]
         ARC["CubicRegularization (Cartis-Gould-Toint ARC · indefinite hard-case saddle escape · optional NL2SOL)"]
         SQP["Sqp (Powell-damped BFGS Lagrangian · active-set SVD KKT · l1 merit + SOC · active q_rank covar)"]

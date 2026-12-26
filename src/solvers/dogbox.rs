@@ -193,6 +193,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
         let mut niter = 0_usize;
         let mut nfev = 0_usize;
         let mut njev = 0_usize;
+        let mut init_grad_norm: Option<f64> = None;
         let mut termination = TerminationReason::MaxIterations;
         let mut cost_history = Vec::new();
 
@@ -274,6 +275,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
                 0.0
             };
             let mut max_kkt_cos = 0.0_f64;
+            let mut max_kkt_grad = 0.0_f64;
             for j in 0..p {
                 let col_norm = h_mat[(j, j)].max(0.0).sqrt();
                 match self.scale {
@@ -295,10 +297,14 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
                     && x[j] >= hi[j] - 1e-15 * hi[j].abs().max(1.0)
                     && grad[j] >= 0.0;
                 active_mask[j] = at_lo || at_hi;
-                if !active_mask[j] && cost > 1e-300 && col_norm > 1e-300 {
-                    max_kkt_cos = max_kkt_cos.max(grad[j].abs() / (col_norm * r_norm));
+                if !active_mask[j] {
+                    max_kkt_grad = max_kkt_grad.max(grad[j].abs());
+                    if cost > 1e-300 && col_norm > 1e-300 {
+                        max_kkt_cos = max_kkt_cos.max(grad[j].abs() / (col_norm * r_norm));
+                    }
                 }
             }
+            let g0_scale = *init_grad_norm.get_or_insert(max_kkt_grad);
 
             if problem.record_history {
                 cost_history.push(cost);
@@ -316,7 +322,9 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
                     break;
                 }
             }
-            if max_kkt_cos <= self.gtol {
+            if max_kkt_cos <= self.gtol
+                || (iter > 0 && max_kkt_grad <= self.gtol * g0_scale.min(1.0))
+            {
                 termination = TerminationReason::GradientTolerance;
                 break;
             }
@@ -395,6 +403,41 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for Dogbox {
                                     .fold(0.0_f64, f64::max);
                                 let tol = s_max * (n_rows.max(nf) as f64) * f64::EPSILON;
                                 if let Ok(sol) = svd.solve(&rw_vec, tol.max(1e-300))
+                                    && sol.iter().all(|v| v.is_finite())
+                                {
+                                    for (c, &orig_j) in free_idx.iter().enumerate() {
+                                        p_gn[orig_j] = sol[c] / diag_scale[orig_j];
+                                    }
+                                    gn_valid = true;
+                                }
+                            }
+                        } else if !use_jw && problem.priors.is_empty() && m > 0 {
+                            // Unsquared thin SVD directly on weighted Jacobian J_f (avoids
+                            // squaring condition number in H_f = J_f^T J_f on ill-conditioned NLLS).
+                            let vals = &raw_scratch.reg_vals[..m];
+                            let jac = &raw_scratch.reg_jacs[..m * p];
+                            let mut jf = DMatrix::<f64>::zeros(m, nf);
+                            let mut rf = DVector::<f64>::zeros(m);
+                            for i in 0..m {
+                                let swi = problem.sqrt_weights.map_or(1.0, |s| s[i]);
+                                let r = swi * (problem.y[i] - vals[i]);
+                                let (_, rho_p) = problem.loss.eval_rho_and_deriv(r * r);
+                                let ws = swi * rho_p.max(0.0).sqrt();
+                                rf[i] = ws * (problem.y[i] - vals[i]);
+                                for (c, &orig_j) in free_idx.iter().enumerate() {
+                                    jf[(i, c)] = ws * jac[orig_j * m + i] / diag_scale[orig_j];
+                                }
+                            }
+                            if jf.iter().all(|v| v.is_finite()) && rf.iter().all(|v| v.is_finite())
+                            {
+                                let svd = jf.svd(true, true);
+                                let s_max = svd
+                                    .singular_values
+                                    .iter()
+                                    .copied()
+                                    .fold(0.0_f64, f64::max);
+                                let tol = s_max * (m.max(nf) as f64) * f64::EPSILON;
+                                if let Ok(sol) = svd.solve(&rf, tol.max(1e-300))
                                     && sol.iter().all(|v| v.is_finite())
                                 {
                                     for (c, &orig_j) in free_idx.iter().enumerate() {

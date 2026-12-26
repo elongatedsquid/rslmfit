@@ -20,12 +20,12 @@ flowchart TD
     subgraph COMMON["Shared Assembly & Diagnostics (solvers/common.rs)"]
         COST["eval_scalar_cost & _gls · eval_problem_cost & _and_grad · cash_deviance · wstat_deviance"]
         ASM["assemble_problem_weighted_system · assemble_normal_equations · assemble_poisson_fisher (Cash & Schur WStat) · prior normal eqs"]
-        STOP["MoreSorensenFactor (SVD/sym trust-region & indefinite ARC solve_cubic · TrustRegionScale · TrustRegionStep) · scaled_gradient_cos_norm · is_step_converged · project_active_free_columns_covariance · build_report & _with_gram (SPD Cholesky fast path · penalized EDF · AIC/AICc/BIC)"]
+        STOP["MoreSorensenFactor (SVD/sym trust-region · damped geodesic solve · indefinite ARC solve_cubic · TrustRegionScale · TrustRegionStep) · scaled_gradient_cos_norm · is_step_converged · project_active_free_columns_covariance · build_report & _with_gram (SPD Cholesky fast path · penalized EDF · AIC/AICc/BIC)"]
     end
 
     subgraph LOCAL["Local, Derivative-Free & Structured Solvers"]
         LM["trust_region_lm.rs (TrustRegionLm · physical-unit Moré scaling · opt-in MoreSorensen & TrustRegionScale · KKT bound projection & clipping · PSD bound curvature · Jet2 accel · Broyden · NL2SOL)"]
-        TRF["trf.rs (Trf · physical theta · explicit MoreSorensen SVD/sym trust-region radius · TrustRegionScale · Coleman-Li scaling · all MAP priors · active-bound covar projection)"]
+        TRF["trf.rs (Trf · physical theta · explicit MoreSorensen SVD/sym trust-region radius · Jet2 boundary geodesic accel · TrustRegionScale · Coleman-Li scaling · all MAP priors · active-bound covar projection)"]
         DOG["dogbox.rs (Dogbox · Voglis-Lagaris rectangular L_inf dogleg in physical theta · Cholesky-first GN + SVD fallback · active-bound covar projection)"]
         ARC["arc.rs (CubicRegularization · Cartis-Gould-Toint ARC · indefinite hard-case saddle escape · optional NL2SOL curvature)"]
         PF["poisson_fisher.rs (PoissonFisher · Cash & WStat damped Fisher scoring + MAP priors · physical-unit Moré scaling · fraction-to-boundary latent step clipping)"]

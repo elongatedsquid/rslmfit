@@ -182,6 +182,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CubicRegularization {
         let mut niter = 0_usize;
         let mut nfev = 0_usize;
         let mut njev = 0_usize;
+        let mut init_grad_norm: Option<f64> = None;
         let mut termination = TerminationReason::MaxIterations;
         let mut cost_history = Vec::new();
 
@@ -325,6 +326,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CubicRegularization {
                 0.0
             };
             let mut g_cos = 0.0_f64;
+            let mut max_kkt_grad = 0.0_f64;
             for j in 0..p {
                 let col_norm = h_mat[(j, j)].max(0.0).sqrt();
                 match self.scale {
@@ -353,15 +355,17 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CubicRegularization {
                         };
                     }
                 }
-                if cost > 1e-300
-                    && col_norm > 1e-300
-                    && !compiled
-                        .mapping()
-                        .is_free_active_bound_kkt(j, phi[j], grad[j])
+                if !compiled
+                    .mapping()
+                    .is_free_active_bound_kkt(j, phi[j], grad[j])
                 {
-                    g_cos = g_cos.max(grad[j].abs() / (col_norm * r_norm));
+                    max_kkt_grad = max_kkt_grad.max(grad[j].abs());
+                    if cost > 1e-300 && col_norm > 1e-300 {
+                        g_cos = g_cos.max(grad[j].abs() / (col_norm * r_norm));
+                    }
                 }
             }
+            let g0_scale = *init_grad_norm.get_or_insert(max_kkt_grad);
 
             if problem.record_history {
                 cost_history.push(cost);
@@ -379,7 +383,7 @@ impl<X: Copy + Send + Sync + 'static> Solver<X> for CubicRegularization {
                     break;
                 }
             }
-            if g_cos <= self.gtol {
+            if g_cos <= self.gtol || (iter > 0 && max_kkt_grad <= self.gtol * g0_scale.min(1.0)) {
                 termination = TerminationReason::GradientTolerance;
                 break;
             }
