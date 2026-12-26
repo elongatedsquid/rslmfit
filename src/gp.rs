@@ -1414,131 +1414,6 @@ impl<const D: usize> GaussianProcess<D> {
                 eta0.push(fixed_log_noise);
             }
 
-            let mut exact_ws = ExactGpWorkspace::new(n, if opt_k { n_k } else { 0 }, y);
-
-            let mut eval_nlml = |eta: &[f64], grad_opt: Option<&mut [f64]>| -> Option<f64> {
-                let mut k_cand = self.kernel.clone();
-                let offset = if opt_k {
-                    k_cand.set_log_hyperparams(&eta[..n_k]);
-                    n_k
-                } else {
-                    0_usize
-                };
-                let noise_cand = if opt_n {
-                    eta[offset].clamp(LOG_HYPER_MIN, LOG_HYPER_MAX).exp()
-                } else {
-                    self.config.noise_variance
-                };
-
-                if let Some(ref u_pts) = inducing_opt {
-                    let stage1 = build_fitc_kernel_state(&k_cand, &coords, self.config.jitter, u_pts)?;
-                    let f0 = eval_fitc_from_state(
-                        &stage1,
-                        &exact_ws.y_vec,
-                        &extra_var,
-                        noise_cand,
-                        self.config.jitter,
-                        drift_mat.as_ref(),
-                    )?;
-                    if let Some(grad) = grad_opt {
-                        let h_fd = 1e-5_f64;
-                        let mut eta_p = eta.to_vec();
-                        for j in 0..eta.len() {
-                            let orig = eta_p[j];
-                            let hi = (orig + h_fd).clamp(LOG_HYPER_MIN, LOG_HYPER_MAX);
-                            let lo = (orig - h_fd).clamp(LOG_HYPER_MIN, LOG_HYPER_MAX);
-                            let span = hi - lo;
-                            if opt_n && j == offset {
-                                // Noise variance does not affect K_uu, K_uf, or V = L_u^{-1} K_uf.
-                                let fp = eval_fitc_from_state(
-                                    &stage1,
-                                    &exact_ws.y_vec,
-                                    &extra_var,
-                                    hi.exp(),
-                                    self.config.jitter,
-                                    drift_mat.as_ref(),
-                                )?;
-                                let fm = eval_fitc_from_state(
-                                    &stage1,
-                                    &exact_ws.y_vec,
-                                    &extra_var,
-                                    lo.exp(),
-                                    self.config.jitter,
-                                    drift_mat.as_ref(),
-                                )?;
-                                grad[j] = if span > 0.0 { (fp - fm) / span } else { 0.0 };
-                                continue;
-                            }
-                            eta_p[j] = hi;
-                            let mut kp = self.kernel.clone();
-                            if opt_k {
-                                kp.set_log_hyperparams(&eta_p[..n_k]);
-                            }
-                            let fp = eval_fitc_nlml(
-                                &kp,
-                                &coords,
-                                &exact_ws.y_vec,
-                                &extra_var,
-                                noise_cand,
-                                self.config.jitter,
-                                drift_mat.as_ref(),
-                                u_pts,
-                            )?;
-                            eta_p[j] = lo;
-                            let mut km = self.kernel.clone();
-                            if opt_k {
-                                km.set_log_hyperparams(&eta_p[..n_k]);
-                            }
-                            let fm = eval_fitc_nlml(
-                                &km,
-                                &coords,
-                                &exact_ws.y_vec,
-                                &extra_var,
-                                noise_cand,
-                                self.config.jitter,
-                                drift_mat.as_ref(),
-                                u_pts,
-                            )?;
-                            grad[j] = if span > 0.0 { (fp - fm) / span } else { 0.0 };
-                            eta_p[j] = orig;
-                        }
-                    }
-                    Some(f0)
-                } else if let Some(grad) = grad_opt {
-                    let mut g_n = 0.0_f64;
-                    let f0 = eval_exact_nlml_and_grad_ws(
-                        &k_cand,
-                        &coords,
-                        &extra_var,
-                        noise_cand,
-                        self.config.jitter,
-                        drift_mat.as_ref(),
-                        opt_k.then_some(&mut grad[..n_k]),
-                        opt_n.then_some(&mut g_n),
-                        &mut exact_ws,
-                    )?;
-                    if opt_n {
-                        grad[offset] = g_n;
-                    }
-                    Some(f0)
-                } else {
-                    eval_exact_nlml_and_grad_ws(
-                        &k_cand,
-                        &coords,
-                        &extra_var,
-                        noise_cand,
-                        self.config.jitter,
-                        drift_mat.as_ref(),
-                        None,
-                        None,
-                        &mut exact_ws,
-                    )
-                }
-            };
-
-            let mut best_eta = eta0.clone();
-            let mut best_f = f64::INFINITY;
-
             // Build candidate starting points: user's initial hyperparams + deterministic data-scaled restarts
             let y_mean = y.iter().sum::<f64>() / (n as f64);
             let y_var = (y
@@ -1550,28 +1425,169 @@ impl<const D: usize> GaussianProcess<D> {
             let coord_span = average_coord_span(&coords).max(1e-3);
 
             let total_starts = 1 + self.config.n_restarts;
-            for start_idx in 0..total_starts {
-                let mut start_eta = eta0.clone();
-                if start_idx > 0 {
-                    for (j, val) in start_eta.iter_mut().enumerate() {
-                        // Deterministic Roberts quasi-random sequence around data-scaled center
-                        let phase = ((start_idx * 7 + j * 13 + 3) as f64) * 1.324_717_957_244_746;
-                        let shift = phase.sin() * 1.8;
-                        let base = if opt_n && j + 1 == eta0.len() {
-                            (0.05 * y_var / ((start_idx as f64) * 3.0 + 1.0)).ln()
-                        } else if j == 0 {
-                            y_var.ln()
-                        } else {
-                            (coord_span / ((start_idx as f64) * 2.0 + 1.0)).ln()
-                        };
-                        *val = (0.5f64 * (*val + base) + shift)
-                            .clamp(LOG_HYPER_MIN + 1.0, LOG_HYPER_MAX - 1.0);
+            let starts: Vec<Vec<f64>> = (0..total_starts)
+                .map(|start_idx| {
+                    let mut start_eta = eta0.clone();
+                    if start_idx > 0 {
+                        for (j, val) in start_eta.iter_mut().enumerate() {
+                            // Deterministic Roberts quasi-random sequence around data-scaled center
+                            let phase =
+                                ((start_idx * 7 + j * 13 + 3) as f64) * 1.324_717_957_244_746;
+                            let shift = phase.sin() * 1.8;
+                            let base = if opt_n && j + 1 == eta0.len() {
+                                (0.05 * y_var / ((start_idx as f64) * 3.0 + 1.0)).ln()
+                            } else if j == 0 {
+                                y_var.ln()
+                            } else {
+                                (coord_span / ((start_idx as f64) * 2.0 + 1.0)).ln()
+                            };
+                            *val = (0.5f64 * (*val + base) + shift)
+                                .clamp(LOG_HYPER_MIN + 1.0, LOG_HYPER_MAX - 1.0);
+                        }
                     }
-                }
-                if let Some((cand_eta, cand_f)) =
-                    minimize_box_lbfgs(&start_eta, self.config.max_iter, &mut eval_nlml)
-                    && cand_f < best_f
-                {
+                    start_eta
+                })
+                .collect();
+
+            let run_start = |start_eta: &Vec<f64>| -> Option<(Vec<f64>, f64)> {
+                let mut exact_ws = ExactGpWorkspace::new(n, if opt_k { n_k } else { 0 }, y);
+                let mut eval_nlml = |eta: &[f64], grad_opt: Option<&mut [f64]>| -> Option<f64> {
+                    let mut k_cand = self.kernel.clone();
+                    let offset = if opt_k {
+                        k_cand.set_log_hyperparams(&eta[..n_k]);
+                        n_k
+                    } else {
+                        0_usize
+                    };
+                    let noise_cand = if opt_n {
+                        eta[offset].clamp(LOG_HYPER_MIN, LOG_HYPER_MAX).exp()
+                    } else {
+                        self.config.noise_variance
+                    };
+
+                    if let Some(ref u_pts) = inducing_opt {
+                        let stage1 =
+                            build_fitc_kernel_state(&k_cand, &coords, self.config.jitter, u_pts)?;
+                        let f0 = eval_fitc_from_state(
+                            &stage1,
+                            &exact_ws.y_vec,
+                            &extra_var,
+                            noise_cand,
+                            self.config.jitter,
+                            drift_mat.as_ref(),
+                        )?;
+                        if let Some(grad) = grad_opt {
+                            let h_fd = 1e-5_f64;
+                            let mut eta_p = eta.to_vec();
+                            for j in 0..eta.len() {
+                                let orig = eta_p[j];
+                                let hi = (orig + h_fd).clamp(LOG_HYPER_MIN, LOG_HYPER_MAX);
+                                let lo = (orig - h_fd).clamp(LOG_HYPER_MIN, LOG_HYPER_MAX);
+                                let span = hi - lo;
+                                if opt_n && j == offset {
+                                    // Noise variance does not affect K_uu, K_uf, or V = L_u^{-1} K_uf.
+                                    let fp = eval_fitc_from_state(
+                                        &stage1,
+                                        &exact_ws.y_vec,
+                                        &extra_var,
+                                        hi.exp(),
+                                        self.config.jitter,
+                                        drift_mat.as_ref(),
+                                    )?;
+                                    let fm = eval_fitc_from_state(
+                                        &stage1,
+                                        &exact_ws.y_vec,
+                                        &extra_var,
+                                        lo.exp(),
+                                        self.config.jitter,
+                                        drift_mat.as_ref(),
+                                    )?;
+                                    grad[j] = if span > 0.0 { (fp - fm) / span } else { 0.0 };
+                                    continue;
+                                }
+                                eta_p[j] = hi;
+                                let mut kp = self.kernel.clone();
+                                if opt_k {
+                                    kp.set_log_hyperparams(&eta_p[..n_k]);
+                                }
+                                let fp = eval_fitc_nlml(
+                                    &kp,
+                                    &coords,
+                                    &exact_ws.y_vec,
+                                    &extra_var,
+                                    noise_cand,
+                                    self.config.jitter,
+                                    drift_mat.as_ref(),
+                                    u_pts,
+                                )?;
+                                eta_p[j] = lo;
+                                let mut km = self.kernel.clone();
+                                if opt_k {
+                                    km.set_log_hyperparams(&eta_p[..n_k]);
+                                }
+                                let fm = eval_fitc_nlml(
+                                    &km,
+                                    &coords,
+                                    &exact_ws.y_vec,
+                                    &extra_var,
+                                    noise_cand,
+                                    self.config.jitter,
+                                    drift_mat.as_ref(),
+                                    u_pts,
+                                )?;
+                                grad[j] = if span > 0.0 { (fp - fm) / span } else { 0.0 };
+                                eta_p[j] = orig;
+                            }
+                        }
+                        Some(f0)
+                    } else if let Some(grad) = grad_opt {
+                        let mut g_n = 0.0_f64;
+                        let f0 = eval_exact_nlml_and_grad_ws(
+                            &k_cand,
+                            &coords,
+                            &extra_var,
+                            noise_cand,
+                            self.config.jitter,
+                            drift_mat.as_ref(),
+                            opt_k.then_some(&mut grad[..n_k]),
+                            opt_n.then_some(&mut g_n),
+                            &mut exact_ws,
+                        )?;
+                        if opt_n {
+                            grad[offset] = g_n;
+                        }
+                        Some(f0)
+                    } else {
+                        eval_exact_nlml_and_grad_ws(
+                            &k_cand,
+                            &coords,
+                            &extra_var,
+                            noise_cand,
+                            self.config.jitter,
+                            drift_mat.as_ref(),
+                            None,
+                            None,
+                            &mut exact_ws,
+                        )
+                    }
+                };
+                minimize_box_lbfgs(start_eta, self.config.max_iter, &mut eval_nlml)
+            };
+
+            #[cfg(feature = "parallel")]
+            let results: Vec<Option<(Vec<f64>, f64)>> = if total_starts > 1 && n >= 24 {
+                use rayon::prelude::*;
+                starts.par_iter().map(run_start).collect()
+            } else {
+                starts.iter().map(run_start).collect()
+            };
+            #[cfg(not(feature = "parallel"))]
+            let results: Vec<Option<(Vec<f64>, f64)>> = starts.iter().map(run_start).collect();
+
+            let mut best_eta = eta0;
+            let mut best_f = f64::INFINITY;
+            for (cand_eta, cand_f) in results.into_iter().flatten() {
+                if cand_f < best_f {
                     best_f = cand_f;
                     best_eta = cand_eta;
                 }
