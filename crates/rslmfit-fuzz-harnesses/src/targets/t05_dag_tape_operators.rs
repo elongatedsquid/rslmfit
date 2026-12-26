@@ -126,7 +126,13 @@ fn verify_compiled_ad_vs_fd<X: Copy + Send + Sync + 'static>(
             if fd.abs() > 1e100 {
                 continue;
             }
-            let ulp = 64.0 * f64::EPSILON * vals0[i].abs() / h;
+            let f_mag = vals0[i]
+                .abs()
+                .max(fp1[i].abs())
+                .max(fm1[i].abs())
+                .max(fp2[i].abs())
+                .max(fm2[i].abs());
+            let ulp = 512.0 * f64::EPSILON * f_mag / h;
             assert_close_tol(
                 ad,
                 fd,

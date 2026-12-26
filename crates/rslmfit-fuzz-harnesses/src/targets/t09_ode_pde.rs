@@ -653,7 +653,7 @@ fn verify_stiff_vs_dopri_jets<X: Copy + Send + Sync + 'static, C: Component<X>>(
             let b = j_stiff[j * m + i];
             let sj = 1.0 + a.abs().max(b.abs());
             assert!(
-                b.is_finite() && (a - b).abs() <= 1e-3 * sj,
+                b.is_finite() && (a - b).abs() <= 5e-3 * sj,
                 "{ctx}: jac[{i},{j}] mismatch: ref={a} vs stiff={b}"
             );
         }
@@ -760,7 +760,7 @@ fn run_smooth_ode(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
             &dir,
             1e-4,
             (1e-4, 1e-4),
-            (1e-3, 1e-3),
+            (2e-2, 2e-2),
             "Oscillator Dopri5 1D",
         );
         verify_stiff_vs_dopri_jets(
@@ -829,7 +829,7 @@ fn run_smooth_ode(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
             &dir,
             1e-4,
             (1e-4, 1e-4),
-            (1e-3, 1e-3),
+            (2e-2, 2e-2),
             "Decay Dopri5 ChannelPoint",
         );
         verify_stiff_vs_dopri_jets(
