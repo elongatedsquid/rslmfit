@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{FitError, Result};
 use crate::objective::{Objective, ResolvedWeights};
-use crate::params::Parameters;
 use crate::prior::{Prior, count_effective_prior_terms};
 use crate::report::FitReport;
 use crate::solver::{FitBuilder, FitProblem, Solver};
@@ -284,16 +283,30 @@ fn fellner_schall_step<X: Copy + Send + Sync + 'static>(
         1.0
     };
 
-    // Compute ln |H_unscaled| = -sum_{ev > tol} ln(ev(H_unscaled^{-1}))
-    let eig = h_inv.symmetric_eigen();
-    let ev_max = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
-    let ev_tol = ev_max * 1e-13;
-    let mut log_det_h = 0.0_f64;
-    for &ev in &eig.eigenvalues {
-        if ev > ev_tol {
-            log_det_h -= ev.ln();
-        }
-    }
+    // Compute ln |H_unscaled| = -ln |H_unscaled^{-1}| via O(p^3/3) Cholesky when SPD,
+    // falling back to symmetric eigendecomposition for rank-deficient / near-singular H^{-1}.
+    let log_det_h = nalgebra::Cholesky::new(h_inv.clone()).map_or_else(
+        || {
+            let eig = h_inv.symmetric_eigen();
+            let ev_max = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+            let ev_tol = ev_max * 1e-13;
+            let mut ld = 0.0_f64;
+            for &ev in &eig.eigenvalues {
+                if ev > ev_tol {
+                    ld -= ev.ln();
+                }
+            }
+            ld
+        },
+        |chol| {
+            let l_dirty = chol.l_dirty();
+            let mut ld = 0.0_f64;
+            for i in 0..p {
+                ld += l_dirty[(i, i)].ln();
+            }
+            -2.0 * ld
+        },
+    );
 
     let reml_val = if report.objective == Objective::LeastSquares && report.scale_covar {
         let joint_stat = (report.objective_cost / n_minus_p0).max(1e-300);
@@ -577,9 +590,13 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
             _ => Box::new(TrustRegionLm::default()),
         });
 
-    let solve_at = |trial_lambdas: &[f64],
-                    warm_params: &Parameters,
-                    work_priors: &mut [Prior]|
+    let mut compiled = base_compiled;
+    let mut scratch = EvalScratch::new(&compiled, builder.x.len());
+    let init_phi = compiled.initial_phi().to_vec();
+
+    let mut solve_at = |trial_lambdas: &[f64],
+                        warm_phi: &[f64],
+                        work_priors: &mut [Prior]|
      -> Result<FitReport<X>> {
         for (term, &lam) in terms.iter().zip(trial_lambdas.iter()) {
             match &mut work_priors[term.prior_idx] {
@@ -590,7 +607,7 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                 _ => {}
             }
         }
-        let compiled = builder.model.compile(warm_params)?;
+        compiled.mapping.initial_phi.copy_from_slice(warm_phi);
         let problem = FitProblem {
             x: builder.x,
             y: builder.y,
@@ -603,15 +620,14 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
             callback: builder.callback.clone(),
             record_history: builder.record_history,
         };
-        let mut scratch = EvalScratch::new(&compiled, builder.x.len());
         solver.solve(&compiled, &problem, &mut scratch)
     };
 
     match config.criterion {
         SmoothCriterion::RemlFellnerSchall => {
-            let mut warm = builder.params.clone();
+            let mut warm = init_phi;
             let mut cur_report = solve_at(&lambdas, &warm, &mut priors)?;
-            warm = cur_report.params.clone();
+            warm.copy_from_slice(&cur_report.phi);
             let (mut cur_reml, mut proposed) =
                 fellner_schall_step(&cur_report, &terms, &lambdas, config);
             let mut outer_iters = 1_usize;
@@ -635,7 +651,7 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                             fellner_schall_step(&rep, &terms, &probe_lams, config);
                         if probe_reml < cur_reml {
                             lambdas = probe_lams;
-                            warm = rep.params.clone();
+                            warm.copy_from_slice(&rep.phi);
                             let edf_now = rep.effective_dof;
                             let n_now = rep.n_active as f64;
                             cur_report = rep;
@@ -700,7 +716,7 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                     .map(|(&a, &b)| (b.ln() - a.ln()).abs())
                     .fold(0.0_f64, f64::max);
                 lambdas = new_lams;
-                warm = new_rep.params.clone();
+                warm.copy_from_slice(&new_rep.phi);
                 cur_report = new_rep;
                 cur_reml = new_reml;
                 proposed = next_prop;
@@ -724,7 +740,7 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
             let ln_min = config.min_lambda.ln();
             let ln_max = config.max_lambda.ln();
             let mut outer_iters = 0_usize;
-            let mut warm = builder.params.clone();
+            let mut warm = init_phi;
             let mut best: Option<(FitReport<X>, Vec<f64>, f64)> = None;
             let mut last_err: Option<FitError> = None;
 
@@ -736,7 +752,7 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                     Ok(mut rep) => {
                         outer_iters += 1;
                         let cv = eval_criterion_from_report(&rep, config.criterion);
-                        warm = rep.params.clone();
+                        warm.copy_from_slice(&rep.phi);
                         best = Some((rep.clone(), lambdas.clone(), cv));
                         for _ in 0..2 {
                             if outer_iters >= config.max_outer_iter {
@@ -749,7 +765,7 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                                     outer_iters += 1;
                                     let cv2 = eval_criterion_from_report(&r2, config.criterion);
                                     lambdas = next_l;
-                                    warm = r2.params.clone();
+                                    warm.copy_from_slice(&r2.phi);
                                     if best.as_ref().is_none_or(|(_, _, bv)| cv2 < *bv) {
                                         best = Some((r2.clone(), lambdas.clone(), cv2));
                                     }
@@ -803,7 +819,7 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                                 if cv < best_v {
                                     best_v = cv;
                                     best_idx = g;
-                                    warm = rep.params.clone();
+                                    warm.copy_from_slice(&rep.phi);
                                 }
                                 if best.as_ref().is_none_or(|(_, _, bv)| cv < *bv) {
                                     best = Some((rep, trial.clone(), cv));
@@ -866,7 +882,7 @@ pub(crate) fn run_auto_smooth<X: Copy + Send + Sync + 'static>(
                     outer_iters += b_evals;
                     lambdas[k] = opt_u.exp().clamp(config.min_lambda, config.max_lambda);
                     if let Some((ref rep, _, _)) = best {
-                        warm = rep.params.clone();
+                        warm.copy_from_slice(&rep.phi);
                     }
                 }
             }
