@@ -1450,7 +1450,15 @@ impl<const D: usize> GaussianProcess<D> {
                 .collect();
 
             let run_start = |start_eta: &Vec<f64>| -> Option<(Vec<f64>, f64)> {
-                let mut exact_ws = ExactGpWorkspace::new(n, if opt_k { n_k } else { 0 }, y);
+                let mut exact_ws = ExactGpWorkspace::new(
+                    n,
+                    if inducing_opt.is_none() && opt_k {
+                        n_k
+                    } else {
+                        0
+                    },
+                    y,
+                );
                 let mut eval_nlml = |eta: &[f64], grad_opt: Option<&mut [f64]>| -> Option<f64> {
                     let mut k_cand = self.kernel.clone();
                     let offset = if opt_k {
@@ -1466,80 +1474,38 @@ impl<const D: usize> GaussianProcess<D> {
                     };
 
                     if let Some(ref u_pts) = inducing_opt {
-                        let stage1 =
-                            build_fitc_kernel_state(&k_cand, &coords, self.config.jitter, u_pts)?;
-                        let f0 = eval_fitc_from_state(
-                            &stage1,
-                            &exact_ws.y_vec,
-                            &extra_var,
-                            noise_cand,
-                            self.config.jitter,
-                            drift_mat.as_ref(),
-                        )?;
                         if let Some(grad) = grad_opt {
-                            let h_fd = 1e-5_f64;
-                            let mut eta_p = eta.to_vec();
-                            for j in 0..eta.len() {
-                                let orig = eta_p[j];
-                                let hi = (orig + h_fd).clamp(LOG_HYPER_MIN, LOG_HYPER_MAX);
-                                let lo = (orig - h_fd).clamp(LOG_HYPER_MIN, LOG_HYPER_MAX);
-                                let span = hi - lo;
-                                if opt_n && j == offset {
-                                    // Noise variance does not affect K_uu, K_uf, or V = L_u^{-1} K_uf.
-                                    let fp = eval_fitc_from_state(
-                                        &stage1,
-                                        &exact_ws.y_vec,
-                                        &extra_var,
-                                        hi.exp(),
-                                        self.config.jitter,
-                                        drift_mat.as_ref(),
-                                    )?;
-                                    let fm = eval_fitc_from_state(
-                                        &stage1,
-                                        &exact_ws.y_vec,
-                                        &extra_var,
-                                        lo.exp(),
-                                        self.config.jitter,
-                                        drift_mat.as_ref(),
-                                    )?;
-                                    grad[j] = if span > 0.0 { (fp - fm) / span } else { 0.0 };
-                                    continue;
-                                }
-                                eta_p[j] = hi;
-                                let mut kp = self.kernel.clone();
-                                if opt_k {
-                                    kp.set_log_hyperparams(&eta_p[..n_k]);
-                                }
-                                let fp = eval_fitc_nlml(
-                                    &kp,
-                                    &coords,
-                                    &exact_ws.y_vec,
-                                    &extra_var,
-                                    noise_cand,
-                                    self.config.jitter,
-                                    drift_mat.as_ref(),
-                                    u_pts,
-                                )?;
-                                eta_p[j] = lo;
-                                let mut km = self.kernel.clone();
-                                if opt_k {
-                                    km.set_log_hyperparams(&eta_p[..n_k]);
-                                }
-                                let fm = eval_fitc_nlml(
-                                    &km,
-                                    &coords,
-                                    &exact_ws.y_vec,
-                                    &extra_var,
-                                    noise_cand,
-                                    self.config.jitter,
-                                    drift_mat.as_ref(),
-                                    u_pts,
-                                )?;
-                                grad[j] = if span > 0.0 { (fp - fm) / span } else { 0.0 };
-                                eta_p[j] = orig;
+                            let mut g_n = 0.0_f64;
+                            let f0 = eval_fitc_nlml_and_grad(
+                                &k_cand,
+                                &coords,
+                                &exact_ws.y_vec,
+                                &extra_var,
+                                noise_cand,
+                                self.config.jitter,
+                                drift_mat.as_ref(),
+                                u_pts,
+                                opt_k.then_some(&mut grad[..n_k]),
+                                opt_n.then_some(&mut g_n),
+                            )?;
+                            if opt_n {
+                                grad[offset] = g_n;
                             }
+                            Some(f0)
+                        } else {
+                            eval_fitc_nlml_and_grad(
+                                &k_cand,
+                                &coords,
+                                &exact_ws.y_vec,
+                                &extra_var,
+                                noise_cand,
+                                self.config.jitter,
+                                drift_mat.as_ref(),
+                                u_pts,
+                                None,
+                                None,
+                            )
                         }
-                        Some(f0)
                     } else if let Some(grad) = grad_opt {
                         let mut g_n = 0.0_f64;
                         let f0 = eval_exact_nlml_and_grad_ws(
@@ -2677,19 +2643,26 @@ fn eval_exact_nlml_and_grad_ws<const D: usize>(
     nlml.is_finite().then_some(nlml)
 }
 
-struct FitcKernelState {
-    v_mat: DMatrix<f64>,
-    q_res_diag: Vec<f64>,
-}
-
-fn build_fitc_kernel_state<const D: usize>(
+/// Evaluate FITC sparse GP negative log marginal likelihood (or REML when `drift_mat` is `Some`)
+/// and exact $O(N M^2)$ analytical log-hyperparameter gradients without forming any $N \times N$ matrix.
+#[expect(clippy::too_many_arguments, reason = "internal FITC NLML + analytical gradient evaluator")]
+fn eval_fitc_nlml_and_grad<const D: usize>(
     kernel: &GpKernel<D>,
     coords: &[[f64; D]],
+    y_vec: &DVector<f64>,
+    extra_var: &[f64],
+    noise_var: f64,
     jitter: f64,
+    drift_mat: Option<&DMatrix<f64>>,
     inducing: &[[f64; D]],
-) -> Option<FitcKernelState> {
+    grad_kernel: Option<&mut [f64]>,
+    grad_noise: Option<&mut f64>,
+) -> Option<f64> {
     let n = coords.len();
     let m = inducing.len();
+    let n_k = kernel.num_hyperparams();
+    let need_k_grad = grad_kernel.is_some();
+    let need_any_grad = need_k_grad || grad_noise.is_some();
 
     let mut kuu = DMatrix::zeros(m, m);
     let mut tr_kuu = 0.0_f64;
@@ -2723,37 +2696,22 @@ fn build_fitc_kernel_state<const D: usize>(
     }
     let v_mat = l_u.solve_lower_triangular(&kuf)?;
 
-    let mut q_res_diag = Vec::with_capacity(n);
+    let mut lambda_diag = Vec::with_capacity(n);
+    let mut diag_active = Vec::with_capacity(n);
+    let mut log_det_lam = 0.0_f64;
     for (j, pt) in coords.iter().enumerate() {
         let k_jj = kernel.eval(pt, pt);
         let col = v_mat.column(j);
         let q_jj: f64 = col.iter().map(|&v| v * v).sum();
-        q_res_diag.push((k_jj - q_jj).max(0.0));
-    }
-
-    Some(FitcKernelState { v_mat, q_res_diag })
-}
-
-fn eval_fitc_from_state(
-    state: &FitcKernelState,
-    y_vec: &DVector<f64>,
-    extra_var: &[f64],
-    noise_var: f64,
-    jitter: f64,
-    drift_mat: Option<&DMatrix<f64>>,
-) -> Option<f64> {
-    let m = state.v_mat.nrows();
-    let n = state.v_mat.ncols();
-
-    let mut lambda_diag = Vec::with_capacity(n);
-    let mut log_det_lam = 0.0_f64;
-    for j in 0..n {
-        let lam_j = state.q_res_diag[j] + noise_var + extra_var[j] + jitter;
+        let diff = k_jj - q_jj;
+        let active = diff > 0.0;
+        let lam_j = if active { diff } else { 0.0 } + noise_var + extra_var[j] + jitter;
         log_det_lam += lam_j.ln();
         lambda_diag.push(lam_j);
+        diag_active.push(active);
     }
 
-    let mut v_tilde = state.v_mat.clone();
+    let mut v_tilde = v_mat.clone();
     for j in 0..n {
         let inv_sqrt = 1.0 / lambda_diag[j].sqrt();
         for r in 0..m {
@@ -2774,48 +2732,146 @@ fn eval_fitc_from_state(
     }
     log_det_b *= 2.0;
 
-    let (quad, log_det_reml, n_eff) = if let Some(h_mat) = drift_mat {
+    let (alpha, quad, log_det_reml, u_h_opt, n_eff) = if let Some(h_mat) = drift_mat {
         let p = h_mat.ncols();
-        let sig_inv_h = apply_fitc_inv_mat(&state.v_mat, &l_b, &lambda_diag, h_mat);
+        let sig_inv_h = apply_fitc_inv_mat(&v_mat, &l_b, &lambda_diag, h_mat);
         let mut a_mat = h_mat.transpose() * &sig_inv_h;
         for d in 0..p {
             a_mat[(d, d)] += 1e-12;
         }
-        let chol_a = Cholesky::new(a_mat)?;
-        let la_dirty = chol_a.l_dirty();
+        let l_a = Cholesky::new(a_mat)?.unpack();
         let mut ld_a = 0.0_f64;
         for d in 0..p {
-            ld_a += la_dirty[(d, d)].ln();
+            ld_a += l_a[(d, d)].ln();
         }
         ld_a *= 2.0;
         let ht_sig_inv_y = sig_inv_h.transpose() * y_vec;
-        let beta = chol_a.solve(&ht_sig_inv_y);
+        let beta = chol_solve_vec(&l_a, &ht_sig_inv_y);
         let r_vec = y_vec - h_mat * beta;
-        let sig_inv_r = apply_fitc_inv_vec(&state.v_mat, &l_b, &lambda_diag, &r_vec);
-        (r_vec.dot(&sig_inv_r), ld_a, n - p)
+        let alpha_v = apply_fitc_inv_vec(&v_mat, &l_b, &lambda_diag, &r_vec);
+        let u_h = if need_any_grad {
+            // U_H = (Sigma^{-1} H) L_A^{-T}  <=>  U_H^T = L_A^{-1} (Sigma^{-1} H)^T
+            Some(chol_forward_mat(&l_a, &sig_inv_h.transpose()).transpose())
+        } else {
+            None
+        };
+        (alpha_v.clone(), r_vec.dot(&alpha_v), ld_a, u_h, n - p)
     } else {
-        let sig_inv_y = apply_fitc_inv_vec(&state.v_mat, &l_b, &lambda_diag, y_vec);
-        (y_vec.dot(&sig_inv_y), 0.0, n)
+        let alpha_v = apply_fitc_inv_vec(&v_mat, &l_b, &lambda_diag, y_vec);
+        let q = y_vec.dot(&alpha_v);
+        (alpha_v, q, 0.0, None, n)
     };
 
-    let nlml =
-        0.5 * ((n_eff as f64) * TAU.ln() + quad + log_det_lam + log_det_b + log_det_reml);
-    nlml.is_finite().then_some(nlml)
-}
+    let nlml = 0.5 * ((n_eff as f64) * TAU.ln() + quad + log_det_lam + log_det_b + log_det_reml);
+    if !nlml.is_finite() {
+        return None;
+    }
 
-#[expect(clippy::too_many_arguments, reason = "internal FITC marginal likelihood evaluator")]
-fn eval_fitc_nlml<const D: usize>(
-    kernel: &GpKernel<D>,
-    coords: &[[f64; D]],
-    y_vec: &DVector<f64>,
-    extra_var: &[f64],
-    noise_var: f64,
-    jitter: f64,
-    drift_mat: Option<&DMatrix<f64>>,
-    inducing: &[[f64; D]],
-) -> Option<f64> {
-    let state = build_fitc_kernel_state(kernel, coords, jitter, inducing)?;
-    eval_fitc_from_state(&state, y_vec, extra_var, noise_var, jitter, drift_mat)
+    if need_any_grad {
+        // T = L_B^{-1} (V * Lambda^{-1})  in R^{M x N}, so Sigma^{-1} = Lambda^{-1} - T^T T
+        let mut v_lam_inv = v_mat.clone();
+        for j in 0..n {
+            let inv_lam = 1.0 / lambda_diag[j];
+            for r in 0..m {
+                v_lam_inv[(r, j)] *= inv_lam;
+            }
+        }
+        let t_mat = chol_forward_mat(&l_b, &v_lam_inv);
+
+        // Diagonal of W = P - alpha * alpha^T in O(N M)
+        let mut w_diag = vec![0.0_f64; n];
+        for j in 0..n {
+            let t_col = t_mat.column(j);
+            let t_sq: f64 = t_col.iter().map(|&v| v * v).sum();
+            let uh_sq: f64 = u_h_opt
+                .as_ref()
+                .map_or(0.0, |uh| uh.row(j).iter().map(|&v| v * v).sum());
+            w_diag[j] = 1.0 / lambda_diag[j] - t_sq - uh_sq - alpha[j] * alpha[j];
+        }
+
+        if let Some(gn) = grad_noise {
+            let tr_diag: f64 = w_diag.iter().sum();
+            *gn = 0.5 * noise_var * tr_diag;
+        }
+
+        if let Some(gk) = grad_kernel {
+            // G = K_uu^{-1} K_uf = L_u^{-T} V  in R^{M x N}
+            let g_mat = l_u.tr_solve_lower_triangular(&v_mat)?;
+
+            // A = G * (W - diag(w_diag * diag_active)) in R^{M x N}, computed in O(N M^2):
+            //   G * W = G * Lambda^{-1} - (G * T^T) * T - (G * U_H) * U_H^T - (G * alpha) * alpha^T
+            let mut a_mat = g_mat.clone();
+            for j in 0..n {
+                let eff_diag = 1.0 / lambda_diag[j]
+                    - if diag_active[j] { w_diag[j] } else { 0.0 };
+                for r in 0..m {
+                    a_mat[(r, j)] *= eff_diag;
+                }
+            }
+            let gt_t = &g_mat * t_mat.transpose();
+            a_mat -= gt_t * &t_mat;
+            if let Some(ref u_h) = u_h_opt {
+                let g_uh = &g_mat * u_h;
+                a_mat -= g_uh * u_h.transpose();
+            }
+            let g_alpha = &g_mat * &alpha;
+            for j in 0..n {
+                let aj = alpha[j];
+                for r in 0..m {
+                    a_mat[(r, j)] -= g_alpha[r] * aj;
+                }
+            }
+
+            // C = A * G^T in R^{M x M}
+            let c_mat = &a_mat * g_mat.transpose();
+
+            for slot in gk.iter_mut().take(n_k) {
+                *slot = 0.0;
+            }
+            let mut g_buf = vec![0.0_f64; n_k];
+
+            // 1. Diagonal kernel derivative contribution: sum_j (diag_active[j] ? w_diag[j] : 0) * dk_jj
+            for (j, pt) in coords.iter().enumerate() {
+                if diag_active[j] {
+                    let _ = kernel.eval_with_hyper_grad(pt, pt, &mut g_buf);
+                    let wj = w_diag[j];
+                    for idx in 0..n_k {
+                        gk[idx] += wj * g_buf[idx];
+                    }
+                }
+            }
+            // 2. Cross-covariance contribution: 2 * tr(A * dK_fu) = 2 * sum_{a,j} A[a,j] * dK_uf[a,j]
+            for (j, xj) in coords.iter().enumerate() {
+                for (a, ua) in inducing.iter().enumerate() {
+                    let _ = kernel.eval_with_hyper_grad(ua, xj, &mut g_buf);
+                    let w = 2.0 * a_mat[(a, j)];
+                    for idx in 0..n_k {
+                        gk[idx] += w * g_buf[idx];
+                    }
+                }
+            }
+            // 3. Inducing covariance contribution: -tr(C * dK_uu)
+            for (a, ua) in inducing.iter().enumerate() {
+                let _ = kernel.eval_with_hyper_grad(ua, ua, &mut g_buf);
+                let caa = c_mat[(a, a)];
+                for idx in 0..n_k {
+                    gk[idx] -= caa * g_buf[idx];
+                }
+                for (b, ub) in inducing.iter().enumerate().skip(a + 1) {
+                    let _ = kernel.eval_with_hyper_grad(ua, ub, &mut g_buf);
+                    let cab = c_mat[(a, b)] + c_mat[(b, a)];
+                    for idx in 0..n_k {
+                        gk[idx] -= cab * g_buf[idx];
+                    }
+                }
+            }
+            for slot in gk.iter_mut().take(n_k) {
+                *slot *= 0.5;
+            }
+        }
+    }
+
+    Some(nlml)
 }
 
 fn apply_fitc_inv_vec(
@@ -3599,6 +3655,134 @@ mod tests {
                 assert!(
                     (gn - fd_n).abs() <= 1e-5 * fd_n.abs().max(1.0),
                     "NLML noise-grad mismatch for {mean:?}: ad={gn}, fd={fd_n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fitc_nlml_analytical_gradients_match_finite_differences_for_all_kernels_and_means() {
+        use super::eval_fitc_nlml_and_grad;
+        let coords: Vec<[f64; 2]> = (0..18)
+            .map(|i| {
+                let t = (i as f64) * 0.23;
+                [t, (t * 1.3).sin()]
+            })
+            .collect();
+        let inducing: Vec<[f64; 2]> = (0..6).map(|i| coords[i * 3]).collect();
+        let y: Vec<f64> = coords
+            .iter()
+            .map(|&[a, b]| (1.4 * a).cos() + 0.5 * b + 0.2 * a)
+            .collect();
+        let y_vec = nalgebra::DVector::from_column_slice(&y);
+        let extra = vec![0.02; coords.len()];
+        let noise_var = 0.15_f64;
+        let jitter = 1e-8_f64;
+
+        let kernels = vec![
+            GpKernel::rbf(1.3, 0.9),
+            GpKernel::matern52(1.1, 0.7),
+            GpKernel::ard_rbf(1.2, [0.8, 1.4]),
+            GpKernel::ard_matern52(0.9, [1.1, 0.6]),
+        ];
+        for kernel in kernels {
+            let n_k = kernel.num_hyperparams();
+            let mut eta = Vec::with_capacity(n_k);
+            kernel.write_log_hyperparams(&mut eta);
+            for mean in [GpMean::Zero, GpMean::Constant, GpMean::LinearTrend] {
+                let drift = build_drift_matrix(&coords, mean);
+                let mut gk = vec![0.0_f64; n_k];
+                let mut gn = 0.0_f64;
+                let _f0 = eval_fitc_nlml_and_grad(
+                    &kernel,
+                    &coords,
+                    &y_vec,
+                    &extra,
+                    noise_var,
+                    jitter,
+                    drift.as_ref(),
+                    &inducing,
+                    Some(&mut gk),
+                    Some(&mut gn),
+                )
+                .unwrap();
+
+                let h = 1e-6_f64;
+                for j in 0..n_k {
+                    let mut ep = eta.clone();
+                    ep[j] += h;
+                    let mut kp = kernel.clone();
+                    kp.set_log_hyperparams(&ep);
+                    let fp = eval_fitc_nlml_and_grad(
+                        &kp,
+                        &coords,
+                        &y_vec,
+                        &extra,
+                        noise_var,
+                        jitter,
+                        drift.as_ref(),
+                        &inducing,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+
+                    let mut em = eta.clone();
+                    em[j] -= h;
+                    let mut km = kernel.clone();
+                    km.set_log_hyperparams(&em);
+                    let fm = eval_fitc_nlml_and_grad(
+                        &km,
+                        &coords,
+                        &y_vec,
+                        &extra,
+                        noise_var,
+                        jitter,
+                        drift.as_ref(),
+                        &inducing,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+
+                    let fd = (fp - fm) / (2.0 * h);
+                    assert!(
+                        (gk[j] - fd).abs() <= 1e-4 * fd.abs().max(1.0),
+                        "FITC kernel-grad mismatch for {mean:?} idx={j}: ad={}, fd={fd}",
+                        gk[j]
+                    );
+                }
+
+                let fp = eval_fitc_nlml_and_grad(
+                    &kernel,
+                    &coords,
+                    &y_vec,
+                    &extra,
+                    (noise_var.ln() + h).exp(),
+                    jitter,
+                    drift.as_ref(),
+                    &inducing,
+                    None,
+                    None,
+                )
+                .unwrap();
+                let fm = eval_fitc_nlml_and_grad(
+                    &kernel,
+                    &coords,
+                    &y_vec,
+                    &extra,
+                    (noise_var.ln() - h).exp(),
+                    jitter,
+                    drift.as_ref(),
+                    &inducing,
+                    None,
+                    None,
+                )
+                .unwrap();
+                let fd_n = (fp - fm) / (2.0 * h);
+                assert!(
+                    (gn - fd_n).abs() <= 1e-4 * fd_n.abs().max(1.0),
+                    "FITC noise-grad mismatch for {mean:?}: ad={gn}, fd={fd_n}"
                 );
             }
         }
