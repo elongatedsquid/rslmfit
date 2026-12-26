@@ -1344,6 +1344,53 @@ pub fn build_report<X: Copy + Send + Sync + 'static>(
     )
 }
 
+/// Invert a diagonally equilibrated symmetric Gram matrix via $O(p^3/3)$ Cholesky when
+/// well-conditioned SPD (`l_min > 1e-6`), falling back to symmetric eigendecomposition
+/// (with `1e-13 * ev_max` truncation) when near-singular or rank-deficient.
+fn invert_scaled_gram_fast(h_scaled: DMatrix<f64>, p: usize) -> (f64, DMatrix<f64>) {
+    if let Some(chol) = nalgebra::Cholesky::new(h_scaled.clone()) {
+        let l_dirty = chol.l_dirty();
+        let mut l_min = f64::INFINITY;
+        for i in 0..p {
+            l_min = l_min.min(l_dirty[(i, i)]);
+        }
+        if l_min.is_finite() && l_min > 1e-6 {
+            let c_inv = chol.inverse();
+            if c_inv.iter().all(|v| v.is_finite()) {
+                let norm_h = (0..p)
+                    .map(|r| (0..p).map(|c| h_scaled[(r, c)].abs()).sum::<f64>())
+                    .fold(0.0_f64, f64::max);
+                let norm_inv = (0..p)
+                    .map(|r| (0..p).map(|c| c_inv[(r, c)].abs()).sum::<f64>())
+                    .fold(0.0_f64, f64::max);
+                let cond_est = (norm_h * norm_inv).max(1.0).sqrt();
+                return (cond_est, c_inv);
+            }
+        }
+    }
+    let eig = h_scaled.symmetric_eigen();
+    let ev_max = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+    let ev_min = eig
+        .eigenvalues
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let cond = if ev_min > 0.0 {
+        (ev_max / ev_min).sqrt()
+    } else {
+        f64::INFINITY
+    };
+    let tol = ev_max * 1e-13;
+    let inv_ev = DVector::from_iterator(
+        p,
+        eig.eigenvalues
+            .iter()
+            .map(|&ev| if ev > tol { 1.0 / ev } else { 0.0 }),
+    );
+    let c_mat = &eig.eigenvectors * DMatrix::from_diagonal(&inv_ev) * eig.eigenvectors.transpose();
+    (cond, c_mat)
+}
+
 /// Build a [`FitReport<X>`] optionally reusing a precomputed $p \times p$ [`PrecomputedGram`]
 /// (used by [`SparseLm`](crate::solvers::SparseLm) to avoid allocating any dense $m \times p$ matrix).
 #[allow(clippy::too_many_arguments)]
@@ -1390,27 +1437,7 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
         if !h_scaled.iter().all(|v| v.is_finite()) {
             return Err(FitError::NonFiniteEvaluation);
         }
-        let eig = h_scaled.symmetric_eigen();
-        let ev_max = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
-        let ev_min = eig
-            .eigenvalues
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min);
-        let cond = if ev_min > 0.0 {
-            (ev_max / ev_min).sqrt()
-        } else {
-            f64::INFINITY
-        };
-        let tol = ev_max * 1e-13;
-        let inv_ev = DVector::from_iterator(
-            p,
-            eig.eigenvalues
-                .iter()
-                .map(|&ev| if ev > tol { 1.0 / ev } else { 0.0 }),
-        );
-        let mut c_mat =
-            &eig.eigenvectors * DMatrix::from_diagonal(&inv_ev) * eig.eigenvectors.transpose();
+        let (cond, mut c_mat) = invert_scaled_gram_fast(h_scaled, p);
         for r in 0..p {
             for c in 0..p {
                 c_mat[(r, c)] *= d_inv[r] * d_inv[c];
@@ -1520,34 +1547,71 @@ pub fn build_report_with_gram<X: Copy + Send + Sync + 'static>(
             if !jw_mat.iter().all(|v| v.is_finite()) {
                 return Err(FitError::NonFiniteEvaluation);
             }
-            let svd = jw_mat.svd(false, true);
-            let s = &svd.singular_values;
-            let s_max = s.iter().copied().fold(0.0_f64, f64::max);
-            let s_min = s.iter().copied().fold(f64::INFINITY, f64::min);
-            let cond = if s_min > 0.0 {
-                s_max / s_min
-            } else {
-                f64::INFINITY
-            };
-
-            let c_phi = if let Some(vt) = &svd.v_t {
-                let tol = s_max * 1e-13;
-                let s_inv2 = DVector::from_iterator(
-                    s.len(),
-                    s.iter()
-                        .map(|&sv| if sv > tol { 1.0 / (sv * sv) } else { 0.0 }),
-                );
-                let mut c_mat = vt.transpose() * DMatrix::from_diagonal(&s_inv2) * vt;
-                for r in 0..p {
-                    for c in 0..p {
-                        c_mat[(r, c)] *= d_inv[r] * d_inv[c];
+            // Fast Cholesky inverse on equilibrated Gram matrix J^T J for medium/large well-conditioned
+            // problems (p >= 12), falling back to thin SVD whenever near-singular (l_min <= 1e-5).
+            let fast_chol = if p >= 12 {
+                let h_scaled = jw_mat.transpose() * &jw_mat;
+                nalgebra::Cholesky::new(h_scaled.clone()).and_then(|chol| {
+                    let l_dirty = chol.l_dirty();
+                    let mut l_min = f64::INFINITY;
+                    for i in 0..p {
+                        l_min = l_min.min(l_dirty[(i, i)]);
                     }
-                }
-                c_mat
+                    if l_min.is_finite() && l_min > 1e-5 {
+                        let mut c_mat = chol.inverse();
+                        if c_mat.iter().all(|v| v.is_finite()) {
+                            let norm_h = (0..p)
+                                .map(|r| (0..p).map(|c| h_scaled[(r, c)].abs()).sum::<f64>())
+                                .fold(0.0_f64, f64::max);
+                            let norm_inv = (0..p)
+                                .map(|r| (0..p).map(|c| c_mat[(r, c)].abs()).sum::<f64>())
+                                .fold(0.0_f64, f64::max);
+                            let cond_est = (norm_h * norm_inv).max(1.0).sqrt();
+                            for r in 0..p {
+                                for c in 0..p {
+                                    c_mat[(r, c)] *= d_inv[r] * d_inv[c];
+                                }
+                            }
+                            return Some((cond_est, c_mat));
+                        }
+                    }
+                    None
+                })
             } else {
-                return Err(FitError::SingularCovariance);
+                None
             };
-            (cond, c_phi)
+            if let Some((cond_est, c_mat)) = fast_chol {
+                (cond_est, c_mat)
+            } else {
+                let svd = jw_mat.svd(false, true);
+                let s = &svd.singular_values;
+                let s_max = s.iter().copied().fold(0.0_f64, f64::max);
+                let s_min = s.iter().copied().fold(f64::INFINITY, f64::min);
+                let cond = if s_min > 0.0 {
+                    s_max / s_min
+                } else {
+                    f64::INFINITY
+                };
+
+                let c_phi = if let Some(vt) = &svd.v_t {
+                    let tol = s_max * 1e-13;
+                    let s_inv2 = DVector::from_iterator(
+                        s.len(),
+                        s.iter()
+                            .map(|&sv| if sv > tol { 1.0 / (sv * sv) } else { 0.0 }),
+                    );
+                    let mut c_mat = vt.transpose() * DMatrix::from_diagonal(&s_inv2) * vt;
+                    for r in 0..p {
+                        for c in 0..p {
+                            c_mat[(r, c)] *= d_inv[r] * d_inv[c];
+                        }
+                    }
+                    c_mat
+                } else {
+                    return Err(FitError::SingularCovariance);
+                };
+                (cond, c_phi)
+            }
         } else {
             let mut h_full = jw_mat.transpose() * &jw_mat;
             let mut dummy_rhs = DVector::<f64>::zeros(p);
