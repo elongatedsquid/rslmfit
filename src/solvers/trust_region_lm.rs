@@ -330,6 +330,18 @@ impl TrustRegionLm {
         } else {
             DMatrix::<f64>::zeros(0, 0)
         };
+        let ms_geodesic_eligible = self.geodesic_acceleration
+            && !self.large_residual
+            && use_qr
+            && problem.objective == Objective::LeastSquares
+            && problem.loss.is_linear()
+            && prior_zero_d2;
+        let mut ra_vec =
+            if self.step_strategy == TrustRegionStep::MoreSorensen && ms_geodesic_eligible {
+                DVector::<f64>::zeros(n_rows)
+            } else {
+                DVector::<f64>::zeros(0)
+            };
         let mut niter = 0_usize;
         let mut nfev = 0_usize;
         let mut njev = 0_usize;
@@ -665,6 +677,62 @@ impl TrustRegionLm {
                         dphi[j] = ms.step[j] / diag_scale[j];
                     }
 
+                    let mut used_geodesic = false;
+                    if ms_geodesic_eligible && ms.on_boundary && !used_broyden {
+                        let v_norm = ms.step.norm();
+                        if v_norm > 0.0
+                            && let Ok(Some(_)) = compiled.eval_directional_d2(
+                                scratch,
+                                problem.x,
+                                &phi,
+                                dphi.as_slice(),
+                            )
+                        {
+                            nfev += 1;
+                            let f_vv = &scratch.fd_plus[..m];
+                            let rhs_ok = if let Some(l) = problem.cov_cholesky {
+                                let fvv_vec = DVector::from_column_slice(f_vv);
+                                l.solve_lower_triangular(&fvv_vec).is_some_and(|z_vv| {
+                                    for i in 0..m {
+                                        ra_vec[i] = -0.5 * z_vv[i];
+                                    }
+                                    true
+                                })
+                            } else {
+                                for i in 0..m {
+                                    let swi = problem.sqrt_weights.map_or(1.0, |sw| sw[i]);
+                                    ra_vec[i] = -0.5 * swi * f_vv[i];
+                                }
+                                true
+                            };
+                            if rhs_ok {
+                                for i in m..n_rows {
+                                    ra_vec[i] = 0.0;
+                                }
+                                let a_scaled = if !has_bound_curv {
+                                    factor.solve_damped_residual(ms.alpha_norm, &ra_vec)
+                                } else {
+                                    rhs_a.gemv_tr(1.0, &jw_mat, &ra_vec, 0.0);
+                                    for j in 0..p {
+                                        rhs_a[j] /= diag_scale[j];
+                                    }
+                                    factor.solve_damped_rhs(ms.alpha_norm, &rhs_a)
+                                };
+                                if let Some(a_s) = a_scaled {
+                                    let a_norm = a_s.norm();
+                                    if a_norm.is_finite()
+                                        && a_norm <= self.max_accel_ratio * v_norm
+                                    {
+                                        for j in 0..p {
+                                            dphi[j] += a_s[j] / diag_scale[j];
+                                        }
+                                        used_geodesic = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     let truncated = compiled.mapping().clip_step_to_boundary(
                         &phi,
                         dphi.as_mut_slice(),
@@ -704,18 +772,23 @@ impl TrustRegionLm {
                     };
                     let actual_red = cost - cost_try;
 
-                    let g_dot_d: f64 = (0..p).map(|j| grad[j] * dphi[j]).sum();
-                    let j_d_sq = if use_qr {
-                        let jd = &jw_mat * &dphi;
-                        jd.norm_squared()
+                    let pred_red = if used_geodesic && !truncated && ms.pred_red > 0.0 {
+                        ms.pred_red
                     } else {
-                        let hd = &h_mat * &dphi;
-                        dphi.dot(&hd)
+                        let g_dot_d: f64 = (0..p).map(|j| grad[j] * dphi[j]).sum();
+                        let j_d_sq = if use_qr {
+                            let jd = &jw_mat * &dphi;
+                            jd.norm_squared()
+                        } else {
+                            let hd = &h_mat * &dphi;
+                            dphi.dot(&hd)
+                        };
+                        let mut pr = g_dot_d - 0.5 * j_d_sq;
+                        if pr <= 0.0 && g_dot_d > 0.0 {
+                            pr = 0.5 * g_dot_d;
+                        }
+                        pr
                     };
-                    let mut pred_red = g_dot_d - 0.5 * j_d_sq;
-                    if pred_red <= 0.0 && g_dot_d > 0.0 {
-                        pred_red = 0.5 * g_dot_d;
-                    }
 
                     if actual_red > 0.0 && pred_red > 0.0 {
                         let rho = actual_red / pred_red;
