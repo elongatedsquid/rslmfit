@@ -8,6 +8,7 @@ pub mod periodic;
 pub mod physics;
 pub mod polynomial;
 pub mod spectroscopy;
+pub mod spectroscopy_ext;
 pub mod spline;
 pub mod step;
 pub mod voigt;
@@ -23,6 +24,9 @@ pub use spectroscopy::{
     BilateralHypermet, CrystalBall, DoniachSunjic, Fano, Hypermet, Moffat, PearsonVII,
     StudentsTPeak,
 };
+pub use spectroscopy_ext::{
+    DoubleSidedCrystalBall, ExpGaussExp, GaussPlusBortel, VoigtPlusBortel,
+};
 pub use spline::{BSpline, BoundaryMode, TensorBSpline2D};
-pub use step::{ErfcStep, LogisticStep};
+pub use step::{BiLinearStep, ErfcStep, LogisticStep};
 pub use voigt::Voigt;
